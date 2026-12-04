@@ -48,6 +48,7 @@ python = "python -m pytest -q {tests}"   # how hs verify runs Python tests
 # cpp_build = "cmake -S . -B ../build -G Ninja && cmake --build ../build"
 # cpp       = "..\build\unit_tests.exe --gtest_filter={tests}"
 # cpp_join  = ":"   # default ":" if cpp mentions gtest, else ","
+# cpp_tests = ["test_*"]  # plain C/C++ test functions, including those beside production code
 impact_depth = 3  # verify also runs the tests of callers up to this many levels away (0 = off)
 
 [history]
@@ -149,8 +150,9 @@ void Repo::load_config() {
     else if (key == "publish.remote") config_.publish_remote = unquote(val);
     else if (key == "publish.branch") config_.publish_branch = unquote(val);
     else if (key == "publish.on_push") config_.publish_on_push = unquote(val) == "true";
-    else if ((key == "import.ignore" || key == "tests.exempt") && val.size() >= 2 && val.front() == '[') {
-      auto& list = key == "import.ignore" ? config_.ignore : config_.tests_exempt;
+    else if ((key == "import.ignore" || key == "tests.exempt" || key == "tests.cpp_tests") && val.size() >= 2 && val.front() == '[') {
+      auto& list = key == "import.ignore" ? config_.ignore : key == "tests.cpp_tests" ? config_.cpp_tests : config_.tests_exempt;
+      list.clear();
       std::string body = val.substr(1, val.rfind(']') - 1);
       size_t i = 0;
       while (i < body.size()) {
@@ -193,8 +195,10 @@ void Repo::set_work_ns(const Namespace& ns, const std::string& step, const std::
 void Repo::set_work_ns_hash(const Hash& h, const std::string& step, const std::string& message) {
   store_->transaction([&] {
     bool changed = work_ns_hash() != h;
+    if (!changed) return;
+    Namespace previous = work_ns();
     store_->set_ref("work/" + branch(), h);
-    rebuild_index(*this);
+    rebuild_index(*this, &previous);
     if (changed) record(step, h, "", message);
   });
 }

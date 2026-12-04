@@ -336,9 +336,7 @@ WorkCommit commit_work(Repo& repo, const std::string& message, const std::vector
   // hand a lock to a requester whose change was just made.
   out.result = commit(repo, message, true);
   for (auto& r : to_resolve) out.resolved.push_back(coord->update_request(r.id, "resolve", repo.agent(), "", out.result.commit));
-  if (!keep_locks)
-    for (auto& l : list_locks(repo))
-      if (l.holder == repo.agent() && touched.count(l.target)) out.result.locks_released += release_lock(repo, l.target);
+  if (!keep_locks) out.result.locks_released += release_all(repo);
   return out;
 }
 

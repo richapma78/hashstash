@@ -21,7 +21,7 @@
 namespace hs {
 
 bool is_test_file(const std::string& file);
-bool is_test_def(const std::string& file, const std::string& qname);
+bool is_test_def(const std::string& file, const std::string& qname, const Config* config = nullptr);
 // Does this definition need linked tests under the project's policy?
 bool needs_tests(const Config& c, const std::string& file, const std::string& qname,
                  const std::string& kind);
@@ -40,7 +40,7 @@ void unlink_tests(Repo& repo, const std::string& def, const std::vector<std::str
 // Test definitions that call def directly, per the call graph.
 std::vector<std::string> suggest_tests(Repo& repo, const std::string& def);
 // Links suggested tests to every definition that has none. Returns links made.
-int autolink_tests(Repo& repo);
+int autolink_tests(Repo& repo, const std::vector<std::string>* changed_files = nullptr);
 
 Hash suite_hash(Repo& repo, const Namespace& ns, const std::string& qname);
 

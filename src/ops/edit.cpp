@@ -279,6 +279,7 @@ EditOutcome replace_def(Repo& repo, Namespace& ns_io, const std::string& qname,
                         const std::string& text, const std::string& base, const std::string& reason) {
   return guarded([&](EditOutcome& o) {
     Store& s = repo.store();
+    o.base_namespace = put_namespace(s, ns_io);
     Namespace ns = ns_io;
     QName q = parse_qname(qname);
     const Language& lang = lang_of_file(ns, s, q.file);
@@ -339,7 +340,7 @@ EditOutcome replace_def(Repo& repo, Namespace& ns_io, const std::string& qname,
         if (f.parent == container_q) heir = &f;
     std::string old_lineage = lineage_of(ns, qname);
     if (heir) move_lineage(ns, qname, heir->qname);
-    fix_lineage(s, ns);
+    fix_lineage(s, ns, &ns_io);
     if (heir && !old_lineage.empty()) {
       remap_notes(s, ns, old_lineage, old_text, render_def(s, heir->hash));
       if (!trim(reason).empty()) note_context(repo, ns, old_lineage, "change", reason, heir->hash);
@@ -357,6 +358,7 @@ EditOutcome add_def(Repo& repo, Namespace& ns_io, const std::string& file,
                     const std::string& text, const std::string& reason) {
   return guarded([&](EditOutcome& o) {
     Store& s = repo.store();
+    o.base_namespace = put_namespace(s, ns_io);
     Namespace ns = ns_io;
     std::string clean = clean_text(text);
     if (clean.empty()) throw std::runtime_error("no code given");
@@ -418,7 +420,7 @@ EditOutcome add_def(Repo& repo, Namespace& ns_io, const std::string& file,
       analyze_file(s, e.hash, trail);
       ns.files[file] = e;
     }
-    fix_lineage(s, ns);
+    fix_lineage(s, ns, &ns_io);
     auto fresh = defs_with_hashes(s, ns, file, container_q, new_defs);
     if (!trim(reason).empty())
       for (auto& f : fresh)
@@ -432,6 +434,7 @@ EditOutcome add_def(Repo& repo, Namespace& ns_io, const std::string& file,
 EditOutcome delete_def(Repo& repo, Namespace& ns_io, const std::string& qname) {
   return guarded([&](EditOutcome& o) {
     Store& s = repo.store();
+    o.base_namespace = put_namespace(s, ns_io);
     Namespace ns = ns_io;
     QName q = parse_qname(qname);
     const Language& lang = lang_of_file(ns, s, q.file);
@@ -464,7 +467,7 @@ EditOutcome delete_def(Repo& repo, Namespace& ns_io, const std::string& qname) {
     FileEntry e{"file", put_file(s, trail)};
     analyze_file(s, e.hash, trail);
     ns.files[q.file] = e;
-    fix_lineage(s, ns);
+    fix_lineage(s, ns, &ns_io);
     o.removed.push_back(qname);
     ns_io = std::move(ns);
   });
@@ -479,7 +482,15 @@ void commit_edits(Repo& repo, const Namespace& ns, std::vector<EditOutcome*> out
     for (auto& q : o->removed) summary += (summary.empty() ? "" : "; ") + std::string("removed ") + q;
   }
   if (summary.size() > 500) summary = summary.substr(0, 497) + "...";
-  repo.set_work_ns(ns, "update", summary);
+  repo.store().transaction([&] {
+    for (auto* outcome : outcomes) {
+      if (!outcome->ok) continue;
+      if (!outcome->base_namespace.empty() && outcome->base_namespace != repo.work_ns_hash())
+        throw std::runtime_error("working store changed during this edit; reload the stored definitions and retry");
+      break;
+    }
+    repo.set_work_ns(ns, "update", summary);
+  });
   renew_locks(repo);
   for (auto* o : outcomes) {
     if (!o->ok) continue;

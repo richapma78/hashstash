@@ -111,8 +111,14 @@ void renew_locks(Repo& repo) {
       }
     return;
   }
-  Stmt st(repo.store().db(), "UPDATE lock SET expires = ? WHERE holder = ? AND expires > ?");
-  st.bind(1, until).bind(2, repo.agent()).bind(3, now).run();
+  Stmt st(repo.store().db(), "UPDATE lock SET expires = ? WHERE target = ? AND holder = ?");
+  for (auto& l : list_locks(repo)) {
+    if (l.holder != repo.agent()) continue;
+    l.expires = until;
+    if (g_hook) g_hook(repo, l, true, false);  // renew the authoritative server lease too
+    st.bind(1, until).bind(2, l.target).bind(3, repo.agent()).run();
+    st.reset();
+  }
 }
 
 int release_all(Repo& repo) {

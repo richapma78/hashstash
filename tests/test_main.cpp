@@ -1222,8 +1222,18 @@ TEST(roundtrip_corpus) {
   fs::remove_all(tmp);
 }
 
-int main() {
+int main(int argc, char** argv) {
+  std::set<std::string> selected;
+  for (int i=1;i<argc;++i) {
+    std::string arg=argv[i];
+    if(arg=="--filter") continue;
+    size_t start=0;
+    do { size_t end=arg.find(',',start); selected.insert(arg.substr(start,end-start)); if(end==std::string::npos) break; start=end+1; } while(start<arg.size());
+  }
+  size_t ran=0;
   for (auto& t : tests()) {
+    if(!selected.empty() && !selected.count(t.name)) continue;
+    ++ran;
     int before = g_failed;
     try {
       t.fn();
@@ -1234,5 +1244,334 @@ int main() {
     std::cerr << (g_failed == before ? "ok   " : "FAIL ") << t.name << "\n";
   }
   std::cerr << g_passed << " checks passed, " << g_failed << " failed\n";
+  if(!selected.empty() && ran!=selected.size()) { std::cerr << "unknown test filter\n"; return 2; }
   return g_failed ? 1 : 0;
+}
+
+
+#include "ops/index.h"
+
+static void store_test_code(Repo& repo, const std::string& file, const std::string& code) {
+  Namespace ns=repo.work_ns();
+  auto result=add_def(repo,ns,file,"","",code,"regression fixture through the store");
+  if(!result.ok) throw std::runtime_error(result.error);
+  commit_edits(repo,ns,{&result});
+}
+
+TEST(incremental_dependencies) {
+  fs::path dir=temp_dir("incremental");
+  {
+    auto repo=Repo::init(dir,"incremental");
+    store_test_code(*repo,"caller.py","def caller():\n    return added()\n");
+    store_test_code(*repo,"alias.py","from dep import added as chosen\ndef via_alias():\n    return chosen()\n");
+    store_test_code(*repo,"quiet.py","def quiet():\n    return outside()\n");
+    Store& s=repo->store();
+    s.exec("CREATE TEMP TRIGGER protect_name BEFORE INSERT ON name_index WHEN NEW.qname='quiet.py:quiet' BEGIN SELECT RAISE(ABORT,'unrelated definition rebuilt'); END;"
+           "CREATE TEMP TRIGGER protect_edge BEFORE DELETE ON edge WHEN OLD.caller='quiet.py:quiet' BEGIN SELECT RAISE(ABORT,'unrelated dependency rebuilt'); END;");
+    store_test_code(*repo,"dep.py","def added():\n    return 1\n");
+    CHECK(callees(*repo,"caller.py:caller")[0]["callee"]=="dep.py:added");
+    CHECK(callees(*repo,"alias.py:via_alias")[0]["callee"]=="dep.py:added");
+    store_test_code(*repo,"other.py","def added():\n    return 2\n");
+    CHECK(callees(*repo,"caller.py:caller").size()==2);
+    CHECK(callees(*repo,"caller.py:caller")[0]["confidence"]=="ambiguous");
+    Namespace ns=repo->work_ns();
+    auto removed=delete_def(*repo,ns,"other.py:added");
+    CHECK(removed.ok);
+    commit_edits(*repo,ns,{&removed});
+    CHECK(callees(*repo,"caller.py:caller").size()==1);
+    CHECK(callees(*repo,"caller.py:caller")[0]["callee"]=="dep.py:added");
+    fs::path out=dir/"out";
+    render_to(*repo,out);
+    auto quiet_time=fs::last_write_time(out/"quiet.py");
+    auto dep_time=fs::last_write_time(out/"dep.py");
+    auto nothing=render_to(*repo,out);
+    CHECK(nothing.written==0 && nothing.reused==5);
+    CHECK(fs::last_write_time(out/"dep.py")==dep_time);
+    ns=repo->work_ns();
+    auto changed=replace_def(*repo,ns,"dep.py:added","def added():\n    return 3\n","","change through store");
+    CHECK(changed.ok);
+    commit_edits(*repo,ns,{&changed});
+    auto rendered=render_to(*repo,out);
+    CHECK(rendered.written==1 && rendered.reused==4);
+    CHECK(fs::last_write_time(out/"quiet.py")==quiet_time);
+    CHECK(read_file(out/"dep.py").find("return 3")!=std::string::npos);
+    auto before=callees(*repo,"alias.py:via_alias");
+    s.exec("DROP TRIGGER protect_name; DROP TRIGGER protect_edge;");
+    rebuild_index(*repo);
+    CHECK(callees(*repo,"alias.py:via_alias")==before);
+    CHECK(callees(*repo,"caller.py:caller")[0]["callee"]=="dep.py:added");
+  }
+  fs::remove_all(dir);
+}
+
+TEST(local_agents_and_scratch) {
+  fs::path dir=temp_dir("agents");
+  {
+    auto repo=Repo::init(dir,"agents");
+    store_test_code(*repo,"a.py","def first():\n    return 1\ndef second():\n    return 2\n");
+    CHECK(!coordinated_by_hub(*repo));
+    repo->set_agent("agent-a");
+    auto a=open_for_edit(*repo,{"a.py:first"});
+    repo->set_agent("agent-b");
+    bool blocked=false;
+    try { open_for_edit(*repo,{"a.py:first"}); } catch(const LockedError&) { blocked=true; }
+    CHECK(blocked);
+    auto b=open_for_edit(*repo,{"a.py:second"});
+    CHECK(a.size()==1 && b.size()==1 && a[0]!=b[0]);
+    CHECK(scratch_files(*repo)==b);
+    repo->set_agent("agent-a");
+    CHECK(scratch_files(*repo)==a);
+    auto text=read_file(a[0]);
+    auto pos=text.find("return 1");
+    text.replace(pos,8,"return 9");
+    write_file(a[0],text);  // Only Hashstash-issued scratch is edited.
+    auto applied=apply_scratch(*repo,"agent a edits its own checkout");
+    CHECK(applied.size()==1 && applied[0].outcome.ok);
+    CHECK(fs::exists(b[0]));
+    CHECK(render_def(repo->store(),resolve_name(*repo,"a.py:first").hash).find("return 9")!=std::string::npos);
+    CHECK(render_def(repo->store(),resolve_name(*repo,"a.py:second").hash).find("return 2")!=std::string::npos);
+  }
+  fs::remove_all(dir);
+}
+
+TEST(import_preserves_tracked_sources) {
+  fs::path dir=temp_dir("import_paths"),src=dir/"source";
+  fs::create_directories(src);
+  write_file(src/".gitignore","*.sln\nx86/\ndist/\n");
+  write_file(src/"x86"/"a.c","int arch() { return 1; }\n");
+  write_file(src/"solution.sln","synthetic solution");
+  write_file(src/"misc"/"dist"/"source.txt","distribution source");
+  write_file(src/"assets"/".godot"/"fixture.txt","not a project cache");
+  write_file(src/"demo"/"project.godot","config_version=5\n");
+  write_file(src/"demo"/".godot"/"cache.txt","generated");
+  write_file(src/"build"/"object.txt","generated");
+  CHECK(run_command(src,"git init -q").code==0);
+  CHECK(run_command(src,"git add -f x86/a.c solution.sln misc/dist/source.txt").code==0);
+  {
+    auto repo=Repo::init(dir/"store","paths");
+    auto result=import_path(*repo,src);
+    auto ns=repo->work_ns();
+    CHECK(ns.files.count("x86/a.c")==1);
+    CHECK(ns.files.count("solution.sln")==1);
+    CHECK(ns.files.count("misc/dist/source.txt")==1);
+    CHECK(ns.files.count("assets/.godot/fixture.txt")==1);
+    CHECK(ns.files.count("demo/.godot/cache.txt")==0);
+    CHECK(ns.files.count("build/object.txt")==0);
+    CHECK(result.skipped_paths.size()==(size_t)result.skipped);
+  }
+  for(auto& entry:fs::recursive_directory_iterator(dir))
+    if(entry.is_regular_file()) fs::permissions(entry.path(),fs::perms::owner_all,fs::perm_options::add);
+  fs::remove_all(dir);
+}
+
+TEST(cpp_split_conditional_braces) {
+  const Language* cpp=language_by_name("cpp");
+  std::string source="void a() {\n#ifdef X\n if (p) {\n } else {\n#endif\n f();\n#ifdef X\n }\n#endif\n}\nvoid b() {}\n";
+  auto chunks=cpp->split(source);
+  CHECK(chunks.size()==2);
+  if(chunks.size()==2) CHECK(chunks[0].name=="a" && chunks[1].name=="b" && chunks[0].end<=chunks[1].begin);
+  fs::path dir=temp_dir("cpp_conditional");
+  {
+    Store store(to_generic(dir/"store.db"));
+    CHECK(roundtrip_file(store,"source.cpp",source));
+    CHECK(roundtrip_file(store,"branches.cpp","#ifdef A\nvoid first() {}\n#else\nvoid second() {}\n#endif\n"));
+  }
+  fs::remove_all(dir);
+}
+
+TEST(transaction_preserves_original_error) {
+  fs::path dir=temp_dir("rollback");
+  {
+    Store store(to_generic(dir/"store.db"));
+    store.exec("CREATE TEMP TRIGGER fail_ref BEFORE INSERT ON ref WHEN NEW.name='explode' BEGIN SELECT RAISE(ROLLBACK,'synthetic disk failure'); END;");
+    std::string error;
+    try {store.transaction([&]{store.set_ref("before","changed");store.set_ref("explode","x");});}
+    catch(const std::exception& e){error=e.what();}
+    CHECK(error.find("synthetic disk failure")!=std::string::npos);
+    CHECK(!store.ref("before"));
+    store.transaction([&]{store.set_ref("after","works");});
+    CHECK(store.ref("after").value_or("")=="works");
+  }
+  fs::remove_all(dir);
+}
+
+TEST(cpp_tests_beside_code) {
+  if(run_command(fs::current_path(),"g++ --version").code!=0) throw std::runtime_error("C++ compiler required for regression");
+  fs::path dir=temp_dir("colocated_cpp");
+  {
+    auto repo=Repo::init(dir,"colocated");
+    std::string config=read_file(dir/".hs"/"config.toml");
+#ifdef _WIN32
+    std::string command=".\\check.exe {tests}";
+#else
+    std::string command="./check.exe {tests}";
+#endif
+    write_file(dir/".hs"/"config.toml",config+"\n[tests]\ncpp_tests = [\"test_*\"]\ncpp_build = \"g++ -std=c++17 family.cpp -o check.exe\"\ncpp = \""+command+"\"\n");
+    repo=Repo::open(dir);
+    store_test_code(*repo,"family.cpp","#include <string>\nint sum() { return 3; }\nvoid test_sum() { if(sum()!=3) throw 1; }\nint main(int argc,char** argv) { if(argc!=2 || std::string(argv[1])!=\"test_sum\") return 2; test_sum(); return 0; }\n");
+    CHECK(is_test_def("family.cpp","family.cpp:test_sum",&repo->config()));
+    CHECK(!is_test_def("family.py","family.py:test_sum",&repo->config()));
+    CHECK(autolink_tests(*repo)>=1);
+    auto report=verify(*repo,false);
+    CHECK(report["status"]=="passed");
+    CHECK(report["tests_run"].size()==1);
+    CHECK(fs::exists(dir/".hs"/"verify"/"tree"/"check.exe"));
+    Namespace ns=repo->work_ns();
+    auto broken=replace_def(*repo,ns,"family.cpp:sum","int sum() { return 4; }\n","","failure must fail verify");
+    CHECK(broken.ok);
+    commit_edits(*repo,ns,{&broken});
+    CHECK(verify(*repo,false)["status"]=="failed");
+  }
+  fs::remove_all(dir);
+}
+
+
+TEST(competing_local_updates) {
+  fs::path dir=temp_dir("competing");
+  {
+    auto a=Repo::init(dir,"competing");
+    store_test_code(*a,"shared.py","def first():\n    return 1\ndef second():\n    return 2\n");
+    auto b=Repo::open(dir);
+    a->set_agent("a"); b->set_agent("b");
+    Namespace na=a->work_ns(),nb=b->work_ns();
+    auto ea=replace_def(*a,na,"shared.py:first","def first():\n    return 10\n","","agent a");
+    auto eb=replace_def(*b,nb,"shared.py:second","def second():\n    return 20\n","","agent b");
+    CHECK(ea.ok && eb.ok);
+    commit_edits(*a,na,{&ea});
+    bool stale=false;
+    try {commit_edits(*b,nb,{&eb});} catch(const std::exception& e) {
+      stale=std::string(e.what()).find("working store changed")!=std::string::npos;
+    }
+    CHECK(stale);
+    CHECK(render_def(a->store(),resolve_name(*a,"shared.py:first").hash).find("return 10")!=std::string::npos);
+    nb=b->work_ns();
+    eb=replace_def(*b,nb,"shared.py:second","def second():\n    return 20\n","","retry against current store");
+    CHECK(eb.ok);
+    commit_edits(*b,nb,{&eb});
+    CHECK(render_def(a->store(),resolve_name(*a,"shared.py:first").hash).find("return 10")!=std::string::npos);
+    CHECK(render_def(a->store(),resolve_name(*a,"shared.py:second").hash).find("return 20")!=std::string::npos);
+  }
+  fs::remove_all(dir);
+}
+
+
+#include <future>
+#include <thread>
+#include <chrono>
+
+TEST(verification_waits_for_local_tree) {
+  fs::path dir = temp_dir("verify_serial");
+  {
+    auto a = Repo::init(dir, "serial");
+    store_test_code(*a, "tests/test_serial.py",
+      "def test_serial():\n"
+      "    import pathlib, time\n"
+      "    marker = pathlib.Path('active')\n"
+      "    with marker.open('x') as f:\n"
+      "        f.write('running')\n"
+      "    time.sleep(1)\n"
+      "    marker.unlink()\n");
+    auto b = Repo::open(dir);
+    auto first = std::async(std::launch::async, [&] { return verify(*a, true); });
+    for (int i = 0; i < 200 && !fs::exists(dir/".hs"/"verify"/"tree"/"active"); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    CHECK(fs::exists(dir/".hs"/"verify"/"tree"/"active"));
+    auto second = std::async(std::launch::async, [&] { return verify(*b, true); });
+    CHECK(second.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
+    auto one = first.get(), two = second.get();
+    if (one["status"] != "passed" || two["status"] != "passed")
+      std::cerr << one.dump(2) << "\n" << two.dump(2) << "\n";
+    CHECK(one["status"] == "passed" && two["status"] == "passed");
+    CHECK(one["tests_run"].size() == 1 && two["tests_run"].size() == 1);
+    CHECK(!fs::exists(dir/".hs"/"verify"/"tree"/"active"));
+  }
+  fs::remove_all(dir);
+}
+
+
+TEST(local_verify_before_server_push) {
+  fs::path dir = temp_dir("local_then_server");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir/"hub"));
+    HubService svc(*backend);
+    svc.handle("demo", "create", {});
+    InProcessHub hub(svc, "demo");
+    set_lock_transport_override(&hub);
+    struct ClearTransport { ~ClearTransport() { set_lock_transport_override(nullptr); } } clear_transport;
+    auto a = Repo::init(dir/"a", "demo");
+    a->set_agent("agent-a");
+    set_remote(*a, "origin", "http://unused/demo");
+    store_test_code(*a, "calc.py", "def add(a, b):\n    return a + b\n");
+    store_test_code(*a, "tests/test_calc.py",
+                    "from calc import add\ndef test_add():\n    assert add(2, 3) == 5\n");
+    autolink_tests(*a);
+    commit(*a, "initial");
+    CHECK(verify(*a, true)["status"] == "passed");
+    push(*a, hub);
+    Repo* shared = backend->project("demo", false)->native_repo();
+    Hash initial = *shared->head_commit();
+    auto b = Repo::init(dir/"b", "demo");
+    b->set_agent("agent-b");
+    set_remote(*b, "origin", "http://unused/demo");
+    pull(*b, hub);
+    IndexRow add = resolve_name(*a, "calc.py:add");
+    acquire_lock(*a, add.lineage, add.qname);
+    Request queued = make_request(*b, add.qname, "lock", "");
+    CHECK(throws([&] { acquire_lock(*b, add.lineage, add.qname); }));
+    Stmt shorten(shared->store().db(), "UPDATE lock SET expires = ? WHERE target = ?");
+    shorten.bind(1, now_seconds()+2).bind(2, add.lineage).run();
+    renew_locks(*a);
+    auto held = lock_on(*shared, add.lineage);
+    CHECK(held && held->expires > now_seconds()+60);
+    Namespace ns = a->work_ns();
+    auto edit = replace_def(*a, ns, add.qname,
+                            "def add(a, b):\n    return sum((a, b))\n", add.hash, "same arithmetic");
+    CHECK(edit.ok);
+    commit_edits(*a, ns, {&edit});
+    McpServer local(*a);
+    auto result = local.handle({{"jsonrpc","2.0"},{"id",1},{"method","tools/call"},
+        {"params",{{"name","hs_commit"},{"arguments",{{"message","verified local workflow"},{"keep_locks",true}}}}}});
+    CHECK(!result["result"].value("isError", false));
+    CHECK(*shared->head_commit() == initial);
+    CHECK(coordination(*b)->request(queued.id)->status != "granted");
+    CHECK(throws([&] { push(*a, hub); }));
+    auto verification = verify(*a, false);
+    CHECK(verification["status"] == "passed" && verification["tests_run"].size() == 1);
+    CHECK(*shared->head_commit() == initial);
+    CHECK(read_file(a->hs_dir()/"verify"/"tree"/"calc.py").find("sum((a, b))") != std::string::npos);
+    push(*a, hub);
+    CHECK(*shared->head_commit() == *a->head_commit());
+    CHECK(lock_on(*shared, add.lineage)->holder == "agent-a");
+    release_lock(*a, add.lineage);
+    CHECK(coordination(*b)->request(queued.id)->status == "granted");
+    pull(*b, hub);
+    CHECK(render_def(b->store(), resolve_name(*b, add.qname).hash).find("sum((a, b))") != std::string::npos);
+    CHECK(lock_on(*b, add.lineage)->holder == "agent-b");
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+TEST(commit_releases_unused_checkouts) {
+  fs::path dir = temp_dir("unused_checkouts");
+  {
+    auto repo = Repo::init(dir, "unused");
+    repo->set_agent("a");
+    store_test_code(*repo, "a.py", "def one():\n    return 1\ndef two():\n    return 2\n");
+    commit(*repo, "initial");
+    auto one = resolve_name(*repo, "one"), two = resolve_name(*repo, "two");
+    acquire_lock(*repo, one.lineage, one.qname);
+    acquire_lock(*repo, two.lineage, two.qname);
+    Namespace ns = repo->work_ns();
+    auto edit = replace_def(*repo, ns, one.qname, "def one():\n    return 3\n", one.hash);
+    commit_edits(*repo, ns, {&edit});
+    commit_work(*repo, "keep checkouts", {}, true);
+    CHECK(lock_on(*repo, one.lineage) && lock_on(*repo, two.lineage));
+    ns = repo->work_ns();
+    auto more = replace_def(*repo, ns, one.qname, "def one():\n    return 4\n", "");
+    commit_edits(*repo, ns, {&more});
+    commit_work(*repo, "done");
+    CHECK(list_locks(*repo).empty());
+  }
+  fs::remove_all(dir);
 }

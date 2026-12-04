@@ -161,9 +161,19 @@ static Adj adjacency(Repo& repo, bool reverse) {
 }
 
 json reach(Repo& repo, const std::string& qname, int depth, bool reverse) {
+  auto result = reach_many(repo, {qname}, depth, reverse);
+  result.erase("roots");
+  result["root"] = qname;
+  return result;
+}
+
+json reach_many(Repo& repo, const std::vector<std::string>& roots, int depth, bool reverse) {
   Adj adj = adjacency(repo, reverse);
-  std::map<std::string, int> seen{{qname, 0}};
-  std::deque<std::string> q{qname};
+  std::map<std::string, int> seen;
+  std::deque<std::string> q;
+  for (auto& root : roots)
+    if (seen.emplace(root, 0).second) q.push_back(root);
+  size_t seeds = seen.size();
   json levels = json::array();
   while (!q.empty()) {
     std::string n = q.front();
@@ -178,8 +188,8 @@ json reach(Repo& repo, const std::string& qname, int depth, bool reverse) {
       levels[d].push_back({{"name", m}, {"from", n}});
     }
   }
-  return {{"root", qname}, {"direction", reverse ? "callers" : "callees"}, {"levels", levels},
-          {"count", seen.size() - 1}};
+  return {{"roots", roots}, {"direction", reverse ? "callers" : "callees"}, {"levels", levels},
+          {"count", seen.size() - seeds}};
 }
 
 json call_path(Repo& repo, const std::string& from, const std::string& to, int max_depth) {
@@ -218,7 +228,7 @@ json unused(Repo& repo) {
   json out = json::array();
   for (auto& r : list_defs(repo, "")) {
     if (r.kind == "class" || called.count(r.qname)) continue;
-    if (is_dunder(r.short_name) || r.short_name == "main" || is_test_def(r.file, r.qname)) continue;
+    if (is_dunder(r.short_name) || r.short_name == "main" || is_test_def(r.file, r.qname, &repo.config())) continue;
     out.push_back({{"name", r.qname}, {"kind", r.kind}});
   }
   return out;

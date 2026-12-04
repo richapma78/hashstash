@@ -33,6 +33,7 @@ json callers(Repo& repo, const std::string& qname);
 json callees(Repo& repo, const std::string& qname);
 // Breadth-first from qname following callees (or callers when reverse) to depth.
 json reach(Repo& repo, const std::string& qname, int depth, bool reverse);
+json reach_many(Repo& repo, const std::vector<std::string>& roots, int depth, bool reverse);
 json call_path(Repo& repo, const std::string& from, const std::string& to, int max_depth = 12);
 json unused(Repo& repo);
 json cycles(Repo& repo);

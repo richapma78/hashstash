@@ -12,6 +12,22 @@
 #include "ops/query.h"
 #include "ops/tests.h"
 
+#include <chrono>
+#include <thread>
+#include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
+#include "lang/lang.h"
 namespace hs {
 
 namespace {
@@ -136,7 +152,13 @@ std::string cpp_test_id(const std::string& sig, const std::string& qname) {
 std::string signature_of(Store& s, const Hash& def) {
   Stmt st(s.db(), "SELECT signature FROM def_info WHERE hash = ?");
   st.bind(1, def);
-  return st.step() ? st.text(0) : "";
+  std::string signature = st.step() ? st.text(0) : "";
+  Def d = load_def(s, def);
+  // Older stores may have indexed a nested helper as the test signature.
+  if (d.lang == "cpp" && d.name.find('(') != std::string::npos &&
+      signature.find(d.name.substr(0, d.name.find('(')) + "(") != 0)
+    return language_by_name("cpp")->analyze(render_def(s, def)).signature;
+  return signature;
 }
 
 std::string command_for(const Repo& repo, const std::string& lang, const std::vector<std::string>& nodes) {
@@ -195,6 +217,49 @@ Hash verify_base(Repo& repo) {
   return empty_namespace(s);
 }
 
+    class VerificationLock {
+     public:
+      explicit VerificationLock(const fs::path& dir) {
+        fs::create_directories(dir);
+        fs::path path = dir / "run.lock";
+    #ifdef _WIN32
+        while (true) {
+          handle_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+          if (handle_ != INVALID_HANDLE_VALUE) break;
+          DWORD error = GetLastError();
+          if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION)
+            throw std::runtime_error("cannot lock local verification tree: " + std::to_string(error));
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    #else
+        fd_ = ::open(path.c_str(), O_CREAT | O_RDWR, 0600);
+        if (fd_ < 0) throw std::runtime_error("cannot open local verification lock");
+        while (::flock(fd_, LOCK_EX) != 0) {
+          if (errno == EINTR) continue;
+          ::close(fd_);
+          fd_ = -1;
+          throw std::runtime_error("cannot lock local verification tree");
+        }
+    #endif
+      }
+      ~VerificationLock() {
+    #ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+    #else
+        if (fd_ >= 0) { ::flock(fd_, LOCK_UN); ::close(fd_); }
+    #endif
+      }
+      VerificationLock(const VerificationLock&) = delete;
+      VerificationLock& operator=(const VerificationLock&) = delete;
+     private:
+    #ifdef _WIN32
+      HANDLE handle_ = INVALID_HANDLE_VALUE;
+    #else
+      int fd_ = -1;
+    #endif
+    };
+
 }  // namespace
 
 std::string verification_status(Repo& repo, const Hash& ns) {
@@ -204,6 +269,7 @@ std::string verification_status(Repo& repo, const Hash& ns) {
 }
 
 nlohmann::json verify(Repo& repo, bool all) {
+  VerificationLock verification_lock(repo.hs_dir() / "verify");
   Store& s = repo.store();
   Hash work_hash = repo.work_ns_hash();
   Namespace work = load_namespace(s, work_hash);
@@ -252,7 +318,7 @@ nlohmann::json verify(Repo& repo, bool all) {
   nlohmann::json impacted = nlohmann::json::array();
   auto add_tests_of = [&](const IndexRow& t) {
     if (!covered.insert(t.qname).second) return;
-    if (is_test_def(t.file, t.qname)) {
+    if (is_test_def(t.file, t.qname, &repo.config())) {
       test_rows[t.qname] = t;
       return;
     }
@@ -267,20 +333,27 @@ nlohmann::json verify(Repo& repo, bool all) {
   };
   for (auto& t : targets) add_tests_of(t);
   int depth = repo.config().tests_impact_depth;
-  if (depth > 0)
-    for (auto& t : targets) {
-      if (t.kind == "namespace" || is_test_def(t.file, t.qname)) continue;
-      nlohmann::json r = reach(repo, t.qname, depth, true);
+  bool has_tests = !work.tests.empty() || !test_rows.empty();
+  if (depth > 0 && !has_tests) {
+    Stmt defs(s.db(), "SELECT file,qname FROM name_index WHERE kind IN ('function','method')");
+    while (defs.step())
+      if (is_test_def(defs.text(0), defs.text(1), &repo.config())) { has_tests = true; break; }
+  }
+  if (depth > 0 && has_tests) {
+      std::vector<std::string> roots;
+      for (auto& t : targets)
+        if (t.kind != "namespace" && !is_test_def(t.file, t.qname, &repo.config())) roots.push_back(t.qname);
+      nlohmann::json r = reach_many(repo, roots, depth, true);
       for (auto& level : r["levels"])
         for (auto& e : level) {
           std::string caller = e["name"].get<std::string>();
           if (covered.count(caller)) continue;
           auto row = row_by_qname(repo, caller);
           if (!row) continue;
-          if (!is_test_def(row->file, row->qname)) impacted.push_back(caller);
+          if (!is_test_def(row->file, row->qname, &repo.config())) impacted.push_back(caller);
           add_tests_of(*row);
         }
-    }
+  }
   report["impacted"] = impacted;
 
   nlohmann::json ran = nlohmann::json::array();

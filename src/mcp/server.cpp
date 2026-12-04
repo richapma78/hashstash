@@ -183,6 +183,7 @@ json McpServer::tool_list() {
            "Refused while other agents' change requests are open on definitions you changed, unless "
            "resolves lists them (make their change first) or you decline them.",
            {{"message", prop("string", "Description of the change")},
+            {"keep_locks", prop("boolean", "Keep server checkouts through local testing and push; release explicitly when finished")},
             {"resolves", {{"type", "array"}, {"items", {{"type", "integer"}}},
                           {"description", "Ids of requests this commit makes the change for"}}}},
            {"message"}),
@@ -507,7 +508,7 @@ json McpServer::call_tool(const std::string& t, const json& a) {
   if (t == "hs_commit") {
     std::vector<long long> resolves;
     for (auto& id : a.value("resolves", json::array())) resolves.push_back(id.get<long long>());
-    auto wc = commit_work(r, need_str(a, "message"), resolves);
+    auto wc = commit_work(r, need_str(a, "message"), resolves, a.value("keep_locks", false));
     auto& c = wc.result;
     json j = {{"commit", short_hash(c.commit)}, {"changes", diff_to_json(r.store(), c.diff, true, 300)}};
     if (!wc.resolved.empty()) {

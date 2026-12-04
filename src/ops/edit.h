@@ -20,6 +20,7 @@ namespace hs {
 
 struct EditOutcome {
   bool ok = false;
+  Hash base_namespace;  // reject stale shared-store updates instead of losing another agent's changes
   std::string error;
   std::vector<std::string> changed;  // qualified names stored by this edit
   std::vector<std::string> removed;

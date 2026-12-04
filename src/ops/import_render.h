@@ -19,6 +19,9 @@ struct ImportResult {
   int blobs = 0;       // other files kept whole
   int defs = 0;
   int skipped = 0;     // ignored paths
+  std::vector<std::string> skipped_paths;
+  std::vector<std::string> changed_files;
+  std::vector<std::string> changed_defs;
   std::vector<SizeWarning> warnings;
 };
 

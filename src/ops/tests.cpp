@@ -5,6 +5,7 @@
 
 #include "ops/query.h"
 
+#include "lang/lang.h"
 namespace hs {
 
 static std::string basename(const std::string& file) { return file.substr(file.rfind('/') + 1); }
@@ -12,6 +13,7 @@ static std::string basename(const std::string& file) { return file.substr(file.r
 static std::string short_of(const std::string& qname) {
   std::string path = qname.substr(qname.find(':') + 1);
   std::string last = path.substr(path.rfind('.') + 1);
+  if (auto scope = last.rfind("::"); scope != std::string::npos) last = last.substr(scope + 2);
   return last.substr(0, last.find('~'));
 }
 
@@ -37,8 +39,14 @@ static bool is_test_macro(const std::string& s) {
   return macro.find("TEST") != std::string::npos || starts_with(macro, "SCENARIO");
 }
 
-bool is_test_def(const std::string& file, const std::string& qname) {
+bool is_test_def(const std::string& file, const std::string& qname, const Config* config) {
   std::string s = short_of(qname);
+  if (config && !config->cpp_tests.empty()) {
+    const Language* lang = language_for_path(file);
+    if (lang && lang->name() == "cpp")
+      for (auto& pattern : config->cpp_tests)
+        if (glob_match(pattern, s)) return true;
+  }
   return is_test_macro(s) || (is_test_file(file) && starts_with(s, "test"));
 }
 
@@ -48,7 +56,7 @@ bool needs_tests(const Config& c, const std::string& file, const std::string& qn
   if (kind != "function" && kind != "method") return false;
   if (is_test_file(file)) return false;
   std::string s = short_of(qname);
-  if (is_test_macro(s)) return false;
+  if (is_test_def(file, qname, &c)) return false;
   for (auto& p : c.tests_exempt)
     if (glob_match(p, s)) return false;
   return true;
@@ -106,14 +114,30 @@ std::vector<std::string> suggest_tests(Repo& repo, const std::string& def) {
           "WHERE e.callee = ? AND e.confidence IN ('exact','likely') ORDER BY e.caller");
   st.bind(1, def);
   while (st.step())
-    if (is_test_def(st.text(1), st.text(0))) out.push_back(st.text(0));
+    if (is_test_def(st.text(1), st.text(0), &repo.config())) out.push_back(st.text(0));
   return out;
 }
 
-int autolink_tests(Repo& repo) {
+int autolink_tests(Repo& repo, const std::vector<std::string>* changed_files) {
   Namespace ns = repo.work_ns();
+  if (repo.config().tests_require == "off") return 0;
+  std::set<std::string> candidates;
+  if (changed_files) {
+    for (auto& file : *changed_files) {
+      for (auto& row : list_defs(repo, file + ":")) candidates.insert(row.qname);
+      // A newly imported test can cover code in unchanged files.
+      Stmt calls(repo.store().db(), "SELECT DISTINCT e.callee FROM edge e JOIN name_index n ON n.qname=e.caller WHERE n.file=? AND e.callee!=''");
+      calls.bind(1, file);
+      while (calls.step()) candidates.insert(calls.text(0));
+    }
+  }
+  std::vector<IndexRow> rows;
+  if (changed_files) {
+    for (auto& name : candidates)
+      if (auto row = row_by_qname(repo, name)) rows.push_back(*row);
+  } else rows = list_defs(repo, "");
   int made = 0;
-  for (auto& r : list_defs(repo, "")) {
+  for (auto& r : rows) {
     if (!needs_tests(repo.config(), r.file, r.qname, r.kind)) continue;
     if (ns.tests.count(r.lineage) && !ns.tests[r.lineage].empty()) continue;
     for (auto& t : suggest_tests(repo, r.qname)) {
@@ -202,7 +226,7 @@ std::map<std::string, TestSummary> test_summaries(Repo& repo, const Namespace& n
   std::map<std::string, TestSummary> out;
   for (auto& f : flat) {
     if (only && !only->count(f.qname)) continue;
-    if (is_test_def(f.file, f.qname)) continue;
+    if (is_test_def(f.file, f.qname, &repo.config())) continue;
     TestSummary t;
     t.qname = f.qname;
     t.needs_tests = needs_tests(repo.config(), f.file, f.qname, f.def.kind);

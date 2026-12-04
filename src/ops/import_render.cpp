@@ -12,8 +12,7 @@ namespace {
 
 const std::set<std::string> kSkipDirs = {
     ".git", ".hs", ".hg", ".svn", "__pycache__", "node_modules", ".venv", "venv",
-    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".eggs", ".idea", ".vs", "build", "dist",
-    ".godot", ".import"};  // Godot 4 / Godot 3 editor caches (per-asset *.import files are kept)
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".eggs", ".idea", ".vs"};
 
 struct Ignore {
   std::vector<std::string> patterns;  // relative to the import root
@@ -69,17 +68,39 @@ ImportResult import_path(Repo& repo, const fs::path& src_in, const std::string& 
   while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
   if (!prefix.empty()) prefix += "/";
 
-  Ignore ig;
+  Ignore gitignore, ig;
   fs::path base = fs::is_directory(src) ? src : src.parent_path();
-  ig.load(base / ".gitignore");
+  gitignore.load(base / ".gitignore");
   ig.load(base / ".hsignore");
   for (auto& p : repo.config().ignore) ig.patterns.push_back(p);
+  // Git ignore rules exclude untracked files, not tracked source files such as
+  // Godot's x86 directories and Visual Studio solutions.
+  std::set<std::string> tracked;
+  auto git_files = run_command(base, "git ls-files -z -- .");
+  if (git_files.code == 0) {
+    size_t pos = 0;
+    while (pos < git_files.output.size()) {
+      size_t end = git_files.output.find('\0', pos);
+      if (end == std::string::npos) break;
+      tracked.insert(git_files.output.substr(pos, end - pos));
+      pos = end + 1;
+    }
+  }
+  auto tracked_path = [&](const std::string& rel, bool directory) {
+    if (!directory) return tracked.count(rel) != 0;
+    auto it = tracked.lower_bound(rel + "/");
+    return it != tracked.end() && starts_with(*it, rel + "/");
+  };
 
   Namespace ns = repo.work_ns();
+  Namespace previous = ns;
   std::vector<std::string> imported;
   auto take = [&](const fs::path& file, const std::string& rel) {
     std::string bytes = read_file(file);
     FileEntry e = store_file(s, prefix + rel, bytes);
+    auto old = ns.files.find(prefix + rel);
+    if (old == ns.files.end() || old->second.kind != e.kind || old->second.hash != e.hash)
+      res.changed_files.push_back(prefix + rel);
     ns.files[prefix + rel] = e;
     imported.push_back(prefix + rel);
     if (e.kind == "file") ++res.files;
@@ -96,20 +117,29 @@ ImportResult import_path(Repo& repo, const fs::path& src_in, const std::string& 
         const fs::path& p = it->path();
         std::string rel = to_generic(fs::relative(p, src));
         bool dir = it->is_directory();
-        if (dir && (kSkipDirs.count(to_generic(p.filename())) || p == hs_dir || ig.match(rel, true))) {
+        std::string name = to_generic(p.filename());
+        bool metadata = dir && (name == ".git" || name == ".hs" || p == hs_dir ||
+            ((name == ".godot" || name == ".import") && fs::exists(p.parent_path() / "project.godot")));
+        bool generated = dir && (kSkipDirs.count(name) ||
+            ((name == "build" || name == "dist") && p.parent_path() == src) ||
+            ((name == ".godot" || name == ".import") && fs::exists(p.parent_path() / "project.godot")));
+        bool ignored = ig.match(rel, dir) || (!tracked_path(rel, dir) && (generated || gitignore.match(rel, dir)));
+        if (dir && (metadata || ignored)) {
           it.disable_recursion_pending();
           ++res.skipped;
+          res.skipped_paths.push_back(rel + "/");
           continue;
         }
         if (dir || !it->is_regular_file()) continue;
-        if (ig.match(rel, false)) {
+        if (ignored) {
           ++res.skipped;
+          res.skipped_paths.push_back(rel);
           continue;
         }
         take(p, rel);
       }
     }
-    fix_lineage(s, ns);
+    fix_lineage(s, ns, &previous);
     repo.set_work_ns(ns, "import", "import " + to_generic(src_in));
   });
 
@@ -120,6 +150,8 @@ ImportResult import_path(Repo& repo, const fs::path& src_in, const std::string& 
     defs.insert(defs.end(), d.begin(), d.end());
   }
   res.warnings = size_warnings(repo, defs);
+  for (auto& path : res.changed_files)
+    for (auto& def : flatten_file(s, ns, path)) res.changed_defs.push_back(def.qname);
   return res;
 }
 

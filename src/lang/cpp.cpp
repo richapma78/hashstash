@@ -278,7 +278,60 @@ class Cpp : public Language {
       }
       return out;
     };
-    return split_block(t.root(), false);
+    auto original = split_block(t.root(), false);
+    if (!ts_node_has_error(t.root())) return original;
+    // Conditional directives may split an otherwise balanced function body.
+    // Parse a position-preserving view without those directives, retaining the
+    // original bytes for every stored definition and for rendering.
+    std::vector<std::pair<size_t,size_t>> literals;
+    std::function<void(TSNode)> protect = [&](TSNode n) {
+      if (is(n,"comment") || is(n,"string_literal") || is(n,"raw_string_literal") || is(n,"char_literal")) {
+        literals.push_back({ts_node_start_byte(n),ts_node_end_byte(n)});
+        return;
+      }
+      for (uint32_t i=0;i<ts_node_named_child_count(n);++i) protect(ts_node_named_child(n,i));
+    };
+    protect(t.root());
+    std::string masked(src);
+    bool changed=false, continuation=false;
+    for (size_t row=0;row<starts.size();++row) {
+      size_t begin=line_begin((uint32_t)row),end=line_end((uint32_t)row),pos=begin;
+      while(pos<end && (src[pos]==' ' || src[pos]=='\t')) ++pos;
+      bool literal=false;
+      for (auto& span:literals)
+        if(pos>=span.first && pos<span.second) {literal=true;break;}
+      bool directive=continuation;
+      if(!literal && pos<end && src[pos]=='#') {
+        ++pos;
+        while(pos<end && (src[pos]==' ' || src[pos]=='\t')) ++pos;
+        size_t first=pos;
+        while(pos<end && ((src[pos]>='a' && src[pos]<='z') || src[pos]=='_')) ++pos;
+        auto word=src.substr(first,pos-first);
+        directive=word=="if" || word=="ifdef" || word=="ifndef" || word=="elif" ||
+                  word=="elifdef" || word=="elifndef" || word=="else" || word=="endif";
+      }
+      continuation=false;
+      if(!directive || literal) continue;
+      size_t last=end;
+      while(last>begin && (src[last-1]=='\n' || src[last-1]=='\r')) --last;
+      continuation=last>begin && src[last-1]=='\\';
+      for(size_t i=begin;i<end;++i) if(masked[i]!='\n' && masked[i]!='\r') masked[i]=' ';
+      changed=true;
+    }
+    if(!changed) return original;
+    Tree recovered(masked);
+    auto candidate=split_block(recovered.root(),false);
+    std::function<size_t(const std::vector<Chunk>&)> count = [&](const std::vector<Chunk>& chunks) {
+      size_t result=0;
+      for(auto& chunk:chunks) {
+        if(chunk.kind=="function" || chunk.kind=="method") ++result;
+        result+=count(chunk.children);
+      }
+      return result;
+    };
+    // Ordinary #if/#else definitions keep the original parser's boundaries.
+    return count(candidate)>count(original) ? candidate : original;
+
   }
 
   Analysis analyze(std::string_view text) const override {
@@ -286,8 +339,28 @@ class Cpp : public Language {
     Analysis a;
     std::string tokens;
     bool sig_done = false;
+    if (!sig_done) {  // a macro body: its head, 'TEST_CASE("adds {1}")'
+      uint32_t c = ts_node_named_child_count(t.root());
+      for (uint32_t i = 0; i < c; ++i) {
+        TSNode k = ts_node_named_child(t.root(), i);
+        if (is(k, "comment")) continue;
+        TSNode args{};
+        if (!macro_call_head(k, text, &args).empty()) {
+          a.signature = collapse_ws(text_of(ts_node_named_child(k, 0), text));
+          sig_done = true;
+        }
+        break;
+      }
+    }
+
     std::function<void(TSNode)> visit = [&](TSNode n) {
       if (is(n, "comment")) return;
+      if (!sig_done && is(n, "function_definition")) {
+        TSNode body = field(n, "body");
+        size_t s = ts_node_start_byte(n), e = ts_node_is_null(body) ? ts_node_end_byte(n) : ts_node_start_byte(body);
+        a.signature = collapse_ws(text.substr(s, e - s));
+        sig_done = true;
+      }
       uint32_t count = ts_node_child_count(n);
       if (count == 0 || is(n, "string_literal") || is(n, "raw_string_literal") || is(n, "char_literal")) {
         tokens += text_of(n, text);
@@ -316,28 +389,10 @@ class Cpp : public Language {
           a.imports.push_back({m, "", "", 0});
         }
       }
-      if (!sig_done && is(n, "function_definition")) {
-        TSNode body = field(n, "body");
-        size_t s = ts_node_start_byte(n), e = ts_node_is_null(body) ? ts_node_end_byte(n) : ts_node_start_byte(body);
-        a.signature = collapse_ws(text.substr(s, e - s));
-        sig_done = true;
-      }
+
     };
     visit(t.root());
     a.norm = hash_bytes("norm", tokens);
-    if (!sig_done) {  // a macro body: its head, 'TEST_CASE("adds {1}")'
-      uint32_t c = ts_node_named_child_count(t.root());
-      for (uint32_t i = 0; i < c; ++i) {
-        TSNode k = ts_node_named_child(t.root(), i);
-        if (is(k, "comment")) continue;
-        TSNode args{};
-        if (!macro_call_head(k, text, &args).empty()) {
-          a.signature = collapse_ws(text_of(ts_node_named_child(k, 0), text));
-          sig_done = true;
-        }
-        break;
-      }
-    }
     if (!sig_done) {
       // Records: "class Foo : public Bar"
       size_t brace = text.find('{');

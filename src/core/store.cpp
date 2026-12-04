@@ -334,13 +334,15 @@ void Store::transaction(const std::function<void()>& fn) {
   ++tx_depth_;
   try {
     fn();
+    exec("COMMIT");
   } catch (...) {
     --tx_depth_;
-    exec("ROLLBACK");
+    // SQLITE_FULL/IOERR may already have rolled back. Preserve the original
+    // failure, and roll back failed COMMITs as well as failed statements.
+    if (!sqlite3_get_autocommit(db_)) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
     throw;
   }
   --tx_depth_;
-  exec("COMMIT");
 }
 
 Hash Store::put(const std::string& kind, const std::string& body) {

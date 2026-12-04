@@ -40,6 +40,7 @@ struct Config {
   // e.g. cpp = "..\build\unit_tests.exe --gtest_filter={tests}"
   std::string test_command_cpp, test_build_cpp;
   std::string test_join_cpp;  // "" = ":" when the command mentions gtest, else ","
+  std::vector<std::string> cpp_tests;  // short-name globs for tests beside C/C++ production code
   int tests_impact_depth = 3;              // verify also runs tests of callers this deep (0 = off)
   int history_keep = 500;                  // lifecycle entries kept per branch (0 = all)
   std::string review_approval = "both";    // where unreviewed commits are queued: local | hub | both | off
@@ -58,7 +59,7 @@ class Repo {
 
   const fs::path& root() const { return root_; }
   fs::path hs_dir() const { return root_ / ".hs"; }
-  fs::path scratch_dir() const { return hs_dir() / "scratch"; }
+  fs::path scratch_dir() const { return hs_dir() / "scratch" / short_hash(hash_bytes("agent", agent())); }
   Store& store() { return *store_; }
   const Config& config() const { return config_; }
 

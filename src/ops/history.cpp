@@ -35,12 +35,7 @@ CommitResult commit(Repo& repo, const std::string& message, bool keep_locks) {
     res.commit = put_commit(s, c);
     s.set_ref("branch/" + repo.branch(), res.commit);
     repo.record("commit", work, res.commit, c.message);
-    if (!keep_locks) {
-      std::set<std::string> touched;
-      for (auto& d : res.diff.defs) touched.insert(d.lineage);
-      for (auto& l : list_locks(repo))
-        if (l.holder == repo.agent() && touched.count(l.target)) res.locks_released += release_lock(repo, l.target);
-    }
+    if (!keep_locks) res.locks_released += release_all(repo);
   });
   return res;
 }

@@ -210,11 +210,11 @@ int cmd_init(const Args& a) {
 int cmd_import(Repo& repo, const Args& a) {
   need(a, 2, "import <path> [--prefix dir]");
   auto r = import_path(repo, a.pos[1], a.get("--prefix"));
-  int linked = autolink_tests(repo);
-  auto missing = missing_tests(repo, repo.work_ns());
+  int linked = autolink_tests(repo, &r.changed_files);
+  auto missing = missing_tests(repo, repo.work_ns(), &r.changed_defs);
   if (g_json) {
     out_json({{"files", r.files}, {"other_files", r.blobs}, {"definitions", r.defs}, {"skipped", r.skipped},
-              {"tests_linked", linked}, {"missing_tests", missing.size()},
+              {"skipped_paths", r.skipped_paths}, {"tests_linked", linked}, {"missing_tests", missing.size()},
               {"warnings", warnings_json(r.warnings, {})}});
     return 0;
   }
@@ -222,6 +222,7 @@ int cmd_import(Repo& repo, const Args& a) {
             << " other files";
   if (r.skipped) std::cout << "; skipped " << r.skipped << " ignored paths";
   std::cout << ".\n";
+  for (auto& path : r.skipped_paths) std::cout << "  skipped " << path << "\n";
   if (linked) std::cout << "Linked " << linked << " tests to the definitions they call.\n";
   size_t shown = 0;
   for (auto& w : r.warnings) {

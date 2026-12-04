@@ -11,11 +11,24 @@ namespace hs {
 
 std::string module_node(const std::string& file) { return file + ":<module>"; }
 
-void fix_lineage(const Store& s, Namespace& ns) {
+void fix_lineage(const Store& s, Namespace& ns, const Namespace* previous) {
   std::set<std::string> live;
-  for (auto& f : flatten(s, ns)) {
-    live.insert(f.qname);
-    if (!ns.lineage.count(f.qname)) ns.lineage[f.qname] = new_uuid();
+  std::set<std::string> unchanged;
+  if (previous) {
+    for (auto& [path, entry] : ns.files) {
+      auto old = previous->files.find(path);
+      if (old != previous->files.end() && old->second.kind == entry.kind && old->second.hash == entry.hash)
+        unchanged.insert(path);
+    }
+    for (auto& [name, id] : ns.lineage)
+      if (unchanged.count(name.substr(0, name.find(':')))) live.insert(name);
+  }
+  for (auto& [path, entry] : ns.files) {
+    if (unchanged.count(path)) continue;
+    for (auto& f : flatten_file(s, ns, path)) {
+      live.insert(f.qname);
+      if (!ns.lineage.count(f.qname)) ns.lineage[f.qname] = new_uuid();
+    }
   }
   for (auto it = ns.lineage.begin(); it != ns.lineage.end();)
     it = live.count(it->first) ? std::next(it) : ns.lineage.erase(it);
@@ -270,96 +283,188 @@ struct Resolver {
 
 }  // namespace
 
-void rebuild_index(Repo& repo) {
+void rebuild_index(Repo& repo, const Namespace* previous) {
   Store& s = repo.store();
   Namespace ns = repo.work_ns();
-  auto flat = flatten(s, ns);
+  const bool incremental = previous != nullptr;
+  std::set<std::string> changed_files, dirty, removed, symbols, modules, dependent_files;
+  std::map<std::string, Node> old_nodes;
+  std::map<std::string, std::pair<std::string, int>> old_meta;
+  std::vector<FlatDef> flat;
+  if (incremental) {
+    for (auto& [path, entry] : ns.files) {
+      auto old = previous->files.find(path);
+      if (old == previous->files.end() || old->second.kind != entry.kind || old->second.hash != entry.hash)
+        changed_files.insert(path);
+    }
+    for (auto& [path, entry] : previous->files)
+      if (!ns.files.count(path)) changed_files.insert(path);
+    for (auto& [name, id] : ns.lineage) {
+      auto old = previous->lineage.find(name);
+      if (old == previous->lineage.end() || old->second != id)
+        changed_files.insert(name.substr(0, name.find(':')));
+    }
+  } else for (auto& [path, entry] : ns.files) changed_files.insert(path);
+
+  auto glue = [&](const FileEntry& entry) {
+    std::string text;
+    if (entry.kind == "file")
+      for (auto& part : load_file(s, entry.hash).parts)
+        if (part.type == Part::Text) text += part.text;
+    return text;
+  };
+  for (auto& path : changed_files) {
+    if (incremental) {
+      Stmt old(s.db(), "SELECT qname,parent,kind,hash,lang,lineage,seq FROM name_index WHERE file=?");
+      old.bind(1, path);
+      while (old.step()) {
+        std::string name = old.text(0);
+        old_nodes[name] = {name, path, name.substr(path.size()+1), old.text(1), old.text(2), old.text(3), old.text(4)};
+        old_meta[name] = {old.text(5), (int)old.integer(6)};
+      }
+      auto before = previous->files.find(path);
+      auto after = ns.files.find(path);
+      bool was_source = before != previous->files.end() && before->second.kind == "file";
+      bool is_source = after != ns.files.end() && after->second.kind == "file";
+      if (was_source != is_source)
+        for (auto& name : module_names(path)) modules.insert(name);
+      if (was_source && is_source && glue(before->second) != glue(after->second))
+        dependent_files.insert(path);
+    }
+    auto defs = flatten_file(s, ns, path);
+    flat.insert(flat.end(), std::make_move_iterator(defs.begin()), std::make_move_iterator(defs.end()));
+  }
+  std::set<std::string> present;
+  for (auto& f : flat) {
+    present.insert(f.qname);
+    auto old = old_nodes.find(f.qname);
+    if (old == old_nodes.end() || old->second.kind != f.def.kind || old->second.lang != f.def.lang ||
+        old->second.parent != f.parent) symbols.insert(Resolver::cpp_short(f.path));
+    if (old == old_nodes.end() || old->second.hash != f.hash ||
+        old_meta[f.qname] != std::make_pair(f.lineage, f.seq)) dirty.insert(f.qname);
+  }
+  for (auto& [path, entry] : ns.files)
+    if (changed_files.count(path) && entry.kind == "file") {
+      present.insert(module_node(path));
+      dirty.insert(module_node(path));
+    }
+  for (auto& [name, old] : old_nodes)
+    if (!present.count(name)) {
+      removed.insert(name);
+      dirty.insert(name);
+      if (old.kind != "module") symbols.insert(Resolver::cpp_short(old.path));
+    }
+
+  // Re-resolve only references that could change: existing dependents, unresolved
+  // calls to added names, ambiguous calls, and aliases/imports of changed symbols.
+  if (incremental && (!symbols.empty() || !modules.empty())) {
+    Stmt refs(s.db(), "SELECT caller,name,callee FROM edge");
+    while (refs.step())
+      if (symbols.count(Resolver::cpp_short(refs.text(1))) || removed.count(refs.text(2)))
+        dirty.insert(refs.text(0));
+    Stmt imports(s.db(), "SELECT n.qname,n.file,n.kind,i.module,i.name,i.level FROM name_index n JOIN def_import i ON i.hash=n.hash");
+    while (imports.step()) {
+      bool affected = symbols.count(Resolver::cpp_short(imports.text(4))) != 0;
+      if (!modules.empty())
+        affected = affected || modules.count(imports.text(3)) ||
+            modules.count(imports.text(3)+"."+imports.text(4)) || imports.integer(5)>0;
+      if (!affected) continue;
+      if (imports.text(2) == "module") dependent_files.insert(imports.text(1));
+      else dirty.insert(imports.text(0));
+    }
+  }
+  for (auto& file : dependent_files) {
+    Stmt names(s.db(), "SELECT qname FROM name_index WHERE file=?");
+    names.bind(1, file);
+    while (names.step()) dirty.insert(names.text(0));
+  }
 
   s.transaction([&] {
-    s.exec("DELETE FROM name_index; DELETE FROM name_fts; DELETE FROM edge;");
-    Stmt ins(s.db(),
-             "INSERT OR REPLACE INTO name_index(qname, short, file, hash, lineage, kind, lang, parent, seq) "
-             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
-    Stmt fts(s.db(), "INSERT INTO name_fts(qname, short, signature, doc) VALUES (?, ?, ?, ?)");
-    Stmt info(s.db(), "SELECT signature, doc FROM def_info WHERE hash = ?");
-
-    Resolver r;
-    r.nodes.reserve(flat.size() + ns.files.size());
+    if (!incremental) s.exec("DELETE FROM name_index; DELETE FROM name_fts; DELETE FROM edge;");
+    Stmt drop_name(s.db(), "DELETE FROM name_index WHERE qname=?");
+    Stmt drop_fts(s.db(), "DELETE FROM name_fts WHERE qname=?");
+    Stmt drop_edges(s.db(), "DELETE FROM edge WHERE caller=?");
+    for (auto& name : dirty) {
+      drop_edges.bind(1,name).run(); drop_edges.reset();
+      if (old_nodes.count(name) || !incremental) {
+        drop_name.bind(1,name).run(); drop_name.reset();
+        drop_fts.bind(1,name).run(); drop_fts.reset();
+      }
+    }
+    Stmt ins(s.db(), "INSERT OR REPLACE INTO name_index(qname,short,file,hash,lineage,kind,lang,parent,seq) VALUES (?,?,?,?,?,?,?,?,?)");
+    Stmt fts(s.db(), "INSERT INTO name_fts(qname,short,signature,doc) VALUES (?,?,?,?)");
+    Stmt info(s.db(), "SELECT signature,doc FROM def_info WHERE hash=?");
     for (auto& f : flat) {
-      ensure_analyzed(s, f.hash, f.def);
-      ins.bind(1, f.qname).bind(2, f.def.name).bind(3, f.file).bind(4, f.hash).bind(5, f.lineage)
-          .bind(6, f.def.kind).bind(7, f.def.lang).bind(8, f.parent).bind(9, (long long)f.seq).run();
+      if (incremental && !dirty.count(f.qname)) continue;
+      ensure_analyzed(s,f.hash,f.def);
+      ins.bind(1,f.qname).bind(2,f.def.name).bind(3,f.file).bind(4,f.hash).bind(5,f.lineage)
+          .bind(6,f.def.kind).bind(7,f.def.lang).bind(8,f.parent).bind(9,(long long)f.seq).run();
       ins.reset();
-      std::string sig, doc;
-      info.bind(1, f.hash);
-      if (info.step()) {
-        sig = info.text(0);
-        doc = info.text(1);
-      }
+      std::string signature,doc;
+      info.bind(1,f.hash);
+      if (info.step()) { signature=info.text(0); doc=info.text(1); }
       info.reset();
-      fts.bind(1, f.qname).bind(2, f.def.name).bind(3, sig).bind(4, doc).run();
-      fts.reset();
-      r.nodes.push_back({f.qname, f.file, f.path, f.parent, f.def.kind, f.hash, f.def.lang});
+      fts.bind(1,f.qname).bind(2,f.def.name).bind(3,signature).bind(4,doc).run(); fts.reset();
     }
-    for (auto& [path, e] : ns.files) {
-      if (e.kind != "file") continue;
-      FileTrail ft = load_file(s, e.hash);
-      analyze_file(s, e.hash, ft);
-      std::string q = module_node(path);
-      ins.bind(1, q).bind(2, "<module>").bind(3, path).bind(4, e.hash).bind(5, "")
-          .bind(6, "module").bind(7, ft.lang).bind(8, "").bind(9, -1LL).run();
+    for (auto& path : changed_files) {
+      auto entry=ns.files.find(path);
+      if (entry==ns.files.end() || entry->second.kind!="file") continue;
+      FileTrail trail=load_file(s,entry->second.hash);
+      analyze_file(s,entry->second.hash,trail);
+      ins.bind(1,module_node(path)).bind(2,"<module>").bind(3,path).bind(4,entry->second.hash).bind(5,"")
+          .bind(6,"module").bind(7,trail.lang).bind(8,"").bind(9,-1LL).run();
       ins.reset();
-      r.nodes.push_back({q, path, "<module>", "", "module", e.hash, ft.lang});
-      for (auto& m : module_names(path)) r.files_by_module[m].push_back(path);
     }
+    auto mark = [&] {
+      Stmt done(s.db(), "INSERT OR REPLACE INTO meta(key,value) VALUES ('index_namespace',?)");
+      done.bind(1,repo.work_ns_hash()).run();
+    };
+    if (incremental && dirty.empty()) { mark(); return; }
+    Resolver r;
+    Stmt nodes(s.db(), "SELECT qname,file,parent,kind,hash,lang FROM name_index");
+    while (nodes.step()) {
+      std::string name=nodes.text(0),file=nodes.text(1);
+      r.nodes.push_back({name,file,name.substr(file.size()+1),nodes.text(2),nodes.text(3),nodes.text(4),nodes.text(5)});
+    }
+    for (auto& [path,entry] : ns.files)
+      if (entry.kind=="file")
+        for (auto& name : module_names(path)) r.files_by_module[name].push_back(path);
     for (auto& n : r.nodes) {
-      r.by_qname[n.qname] = &n;
-      if (n.kind == "module") continue;
-      r.by_file_path[{n.file, n.path}] = n.qname;
-      std::string shortname = n.path.substr(n.path.rfind('.') + 1);
-      if (n.lang == "cpp") {
-        if (n.kind != "namespace") r.cpp_by_short[r.cpp_short(n.path)].push_back(n.qname);
-        continue;
-      }
-      if (n.parent.empty()) r.top_by_short[n.path].push_back(n.qname);
-      else r.member_by_short[shortname].push_back(n.qname);
+      r.by_qname[n.qname]=&n;
+      if (n.kind=="module") continue;
+      r.by_file_path[{n.file,n.path}]=n.qname;
+      if (n.lang=="cpp") {
+        if (n.kind!="namespace") r.cpp_by_short[r.cpp_short(n.path)].push_back(n.qname);
+      } else if (n.parent.empty()) r.top_by_short[n.path].push_back(n.qname);
+      else r.member_by_short[n.path.substr(n.path.rfind('.')+1)].push_back(n.qname);
     }
-
-    // Imports per file (module-level) and per definition (local imports).
-    Stmt imp(s.db(), "SELECT module, name, alias, level FROM def_import WHERE hash = ?");
-    auto imports_of = [&](const std::string& h) {
+    Stmt imports(s.db(), "SELECT module,name,alias,level FROM def_import WHERE hash=?");
+    auto imports_of = [&](const std::string& hash) {
       std::vector<Import> out;
-      imp.bind(1, h);
-      while (imp.step()) out.push_back({imp.text(0), imp.text(1), imp.text(2), (int)imp.integer(3)});
-      imp.reset();
+      imports.bind(1,hash);
+      while (imports.step()) out.push_back({imports.text(0),imports.text(1),imports.text(2),(int)imports.integer(3)});
+      imports.reset();
       return out;
     };
-    std::unordered_map<std::string, std::vector<Import>> file_imports;
-    for (auto& [path, e] : ns.files)
-      if (e.kind == "file") file_imports[path] = imports_of(e.hash);
-
-    Stmt refs(s.db(), "SELECT name, line FROM def_ref WHERE hash = ?");
-    Stmt edge(s.db(), "INSERT INTO edge(caller, callee, name, line, confidence) VALUES (?, ?, ?, ?, ?)");
-    std::unordered_map<std::string, std::unordered_map<std::string, Resolver::Target>> file_alias;
+    Stmt refs(s.db(), "SELECT name,line FROM def_ref WHERE hash=?");
+    Stmt edge(s.db(), "INSERT INTO edge(caller,callee,name,line,confidence) VALUES (?,?,?,?,?)");
+    std::unordered_map<std::string,std::unordered_map<std::string,Resolver::Target>> aliases;
     for (auto& n : r.nodes) {
-      auto fa = file_alias.find(n.file);
-      if (fa == file_alias.end())
-        fa = file_alias.emplace(n.file, r.aliases(file_imports[n.file], n.file)).first;
-      auto local = imports_of(n.hash);
-      std::unordered_map<std::string, Resolver::Target> alias = fa->second;
-      if (!local.empty() && n.kind != "module")
-        for (auto& [k, v] : r.aliases(local, n.file)) alias[k] = v;
-      refs.bind(1, n.hash);
-      while (refs.step()) {
-        std::string name = refs.text(0);
-        long long line = refs.integer(1);
-        for (auto& hit : r.resolve(n, name, alias)) {
-          edge.bind(1, n.qname).bind(2, hit.callee).bind(3, name).bind(4, line).bind(5, hit.confidence).run();
+      if (incremental && !dirty.count(n.qname)) continue;
+      auto it=aliases.find(n.file);
+      if (it==aliases.end()) it=aliases.emplace(n.file,r.aliases(imports_of(ns.files.at(n.file).hash),n.file)).first;
+      auto local=it->second;
+      if (n.kind!="module")
+        for (auto& [key,value] : r.aliases(imports_of(n.hash),n.file)) local[key]=value;
+      refs.bind(1,n.hash);
+      while (refs.step())
+        for (auto& hit : r.resolve(n,refs.text(0),local)) {
+          edge.bind(1,n.qname).bind(2,hit.callee).bind(3,refs.text(0)).bind(4,refs.integer(1)).bind(5,hit.confidence).run();
           edge.reset();
         }
-      }
       refs.reset();
     }
+    mark();
   });
 }
 
