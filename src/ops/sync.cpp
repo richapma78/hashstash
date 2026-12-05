@@ -14,6 +14,7 @@
 #include "ops/tests.h"
 #include "ops/verify.h"
 
+#include "core/diagnostics.h"
 namespace hs {
 
 using json = nlohmann::json;
@@ -39,10 +40,13 @@ class HttpTransport : public HubTransport {
     if (const char* t = std::getenv("HS_TOKEN"); t && *t) client_->set_bearer_token_auth(t);
   }
   json call(const std::string& op, const json& req) override {
+    OperationLog audit({},"hub.call",{{"operation",op},{"project",project_}});
     httplib::Headers headers;
+    if(!current_trace_id().empty())headers.emplace("X-HS-Trace",current_trace_id());
     if (std::string k = access_key(); !k.empty()) headers.emplace("X-HS-Key", k);
     auto res = client_->Post("/api/p/" + project_ + "/" + op, headers, req.dump(), "application/json");
     if (!res) throw std::runtime_error("hub " + base_ + " unreachable (" + httplib::to_string(res.error()) + ")");
+    audit.annotate({{"http_status",res->status}});
     json body;
     try {
       body = json::parse(res->body);
@@ -225,6 +229,7 @@ std::unique_ptr<HubTransport> open_remote(Repo& repo, const std::string& name) {
 }
 
 json push(Repo& repo, HubTransport& hub, const std::string& remote, const std::string& branch_in) {
+  OperationLog audit(repo.hs_dir()/"logs","sync.push",{{"agent",repo.agent()}});
   Store& s = repo.store();
   std::string branch = branch_in.empty() ? repo.branch() : branch_in;
   auto head = s.ref("branch/" + branch);
@@ -314,6 +319,7 @@ json push(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
 }
 
 json pull(Repo& repo, HubTransport& hub, const std::string& remote, const std::string& branch_in) {
+  OperationLog audit(repo.hs_dir()/"logs","sync.pull",{{"agent",repo.agent()}});
   Store& s = repo.store();
   std::string branch = branch_in.empty() ? repo.branch() : branch_in;
   json refs = hub.call("refs", json::object());

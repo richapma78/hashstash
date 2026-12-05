@@ -4,6 +4,7 @@
 
 #include <stdexcept>
 
+#include "core/diagnostics.h"
 namespace hs {
 
 // ---------------------------------------------------------------- Stmt
@@ -336,6 +337,7 @@ void Store::transaction(const std::function<void()>& fn) {
     fn();
     exec("COMMIT");
   } catch (...) {
+    log_event({}, "store.transaction.rollback", {{"sqlite_code",sqlite3_extended_errcode(db_)},{"error",sqlite3_errmsg(db_)},{"already_rolled_back",bool(sqlite3_get_autocommit(db_))}});
     --tx_depth_;
     // SQLITE_FULL/IOERR may already have rolled back. Preserve the original
     // failure, and roll back failed COMMITs as well as failed statements.

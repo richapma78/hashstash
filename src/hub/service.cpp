@@ -73,6 +73,12 @@ std::map<std::string, Hash> lineage_hashes(ProjectStore& p, const Hash& ns_hash)
       [&](const json& parts, const std::string& file, const std::string& prefix) {
         std::map<std::string, int> seen;
         for (auto& part : parts) {
+          if (part.at(0) == "f") {
+            Hash h = part.at(1);
+            json f = json::parse(must(p,h).body);
+            out[f.at("id").get<std::string>()] = h;
+            continue;
+          }
           if (part.at(0) != "d") continue;
           Hash h = part.at(1);
           json d = json::parse(must(p, h).body);
@@ -84,7 +90,7 @@ std::map<std::string, Hash> lineage_hashes(ProjectStore& p, const Hash& ns_hash)
         }
       };
   for (auto& [file, e] : ns.at("files").items()) {
-    if (e.at(0) != "file") continue;
+    if (e.at(0) != "file") { out["file:"+file] = e.at(1).get<std::string>(); continue; }
     walk(json::parse(must(p, e.at(1).get<std::string>()).body).at("parts"), file, "");
   }
   return out;
@@ -92,18 +98,35 @@ std::map<std::string, Hash> lineage_hashes(ProjectStore& p, const Hash& ns_hash)
 
 json lock_json(const LockRec& l) { return l.to_json(); }
 
-// lineage -> "file:qualified.name" for a namespace.
-std::map<std::string, std::string> lineage_names(ProjectStore& p, const Hash& ns_hash) {
-  std::map<std::string, std::string> out;
-  if (ns_hash.empty()) return out;
-  json ns = json::parse(must(p, ns_hash).body);
-  for (auto& [q, id] : ns.at("lineage").items()) out[id.get<std::string>()] = q;
+std::map<std::string, std::string> lineage_names(ProjectStore& p,const Hash& ns_hash) {
+  std::map<std::string,std::string> out;
+  if(ns_hash.empty())return out;
+  json ns=json::parse(must(p,ns_hash).body);
+  for(auto& [q,id]:ns.at("lineage").items())out[id.get<std::string>()]=q;
+  std::function<void(const json&,const std::string&,const std::string&)> walk=
+    [&](const json& parts,const std::string& file,const std::string& prefix) {
+      std::map<std::string,int> seen;
+      for(auto& part:parts) {
+        if(part.at(0)=="f") {
+          auto f=json::parse(must(p,part.at(1)).body);
+          out[f.at("id").get<std::string>()]=prefix.empty()?file:file+":"+prefix;
+        } else if(part.at(0)=="d") {
+          auto d=json::parse(must(p,part.at(1)).body);
+          std::string member=member_name(d.at("name"),++seen[d.at("name").get<std::string>()]);
+          walk(d.at("parts"),file,prefix.empty()?member:prefix+"."+member);
+        }
+      }
+    };
+  for(auto& [file,e]:ns.at("files").items()) {
+    if(e.at(0)=="file")walk(json::parse(must(p,e.at(1)).body).at("parts"),file,"");
+    else out["file:"+file]=file;
+  }
   return out;
 }
 
 // Operations that change something, and coordination calls that do.
 const std::set<std::string> kWriteOps = {"push", "put_objects", "put_reviews", "lock", "unlock"};
-const std::set<std::string> kWriteCoord = {"acquire", "release", "sync_locks", "put_work",
+const std::set<std::string> kWriteCoord = {"acquire", "release", "sync_locks", "renew", "put_work",
                                            "add_request", "update_request", "subscribe", "unsubscribe"};
 
 void need_scope(const Principal& who, const std::string& name) {
@@ -131,7 +154,7 @@ json bind_identity(const std::string& op, json req, const Principal& who) {
       req["lock"]["holder"] = w, req["lock"]["work"] = w;
     } else if (m == "release") {
       req["holder"] = w, req["force"] = false;
-    } else if (m == "sync_locks") {
+    } else if (m == "sync_locks" || m == "renew") {
       req["holder"] = w;
     } else if (m == "put_work") {
       if (req["work"].value("id", "") != w) throw std::runtime_error("your key is for work item " + w + " only");

@@ -5,6 +5,7 @@
 #include "ops/coord.h"
 #include "ops/work.h"
 
+#include "ops/sync.h"
 namespace hs {
 
 static RemoteLockHook g_hook = nullptr;
@@ -31,15 +32,17 @@ std::optional<LockInfo> lock_on(Repo& repo, const std::string& target) {
 std::optional<LockInfo> blocking_lock(Repo& repo, const std::string& target) {
   auto l = lock_on(repo, target);
   if (l && l->holder != repo.agent()) return l;
+  std::string name;
+  for(auto& [q,id]:repo.work_ns().lineage)if(id==target){name=q;break;}
+  if(!name.empty())for(auto& held:list_locks(repo))
+    if(held.holder!=repo.agent()&&checkout_names_overlap(held.name,name))return held;
   return std::nullopt;
 }
 
 static std::string locked_message(const std::string& name, const LockInfo& b) {
   std::string what = b.work.empty() ? "" : " for " + b.work;
   return name + " is locked by " + b.holder + what + (b.expires ? " until " + format_time(b.expires) : "") +
-         ". Don't wait: check out again with a need (hs edit " + name +
-         " --need \"...\", or need=\"...\" on hs_lock / hs_edit_def) and it is logged to the holder, who must make "
-         "the change before committing " + name + ". Or queue for the lock (hs request " + name + " --lock).";
+         ". Queue for the checkout and wait for the grant before editing (hs request " + name + " --lock).";
 }
 
 LockedError::LockedError(const std::string& n, const LockInfo& h)
@@ -56,7 +59,8 @@ LockInfo acquire_lock(Repo& repo, const std::string& target, const std::string& 
     return info;
   }
   repo.store().transaction([&] {
-    if (auto b = blocking_lock(repo, target)) throw locked_error(name, *b);
+    for(auto& held:list_locks(repo))
+      if(held.holder!=repo.agent()&&(held.target==target||checkout_names_overlap(held.name,name)))throw locked_error(name,held);
     if (g_hook) g_hook(repo, info, true, false);  // the hub must agree first
     Stmt st(repo.store().db(),
             "INSERT INTO lock(target, name, holder, acquired, expires, work, origin) VALUES (?, ?, ?, ?, ?, ?, '') "
@@ -111,14 +115,14 @@ void renew_locks(Repo& repo) {
       }
     return;
   }
-  Stmt st(repo.store().db(), "UPDATE lock SET expires = ? WHERE target = ? AND holder = ?");
-  for (auto& l : list_locks(repo)) {
-    if (l.holder != repo.agent()) continue;
-    l.expires = until;
-    if (g_hook) g_hook(repo, l, true, false);  // renew the authoritative server lease too
-    st.bind(1, until).bind(2, l.target).bind(3, repo.agent()).run();
-    st.reset();
+  if (coordinated_by_hub(repo)) {
+    std::unique_ptr<HubTransport> owned;
+    HubTransport* hub = lock_transport_override();
+    if (!hub) { owned = open_remote(repo,"origin"); hub = owned.get(); }
+    hub->call("coord",{{"method","renew"},{"holder",repo.agent()},{"minutes",repo.config().lock_minutes}});
   }
+  Stmt st(repo.store().db(), "UPDATE lock SET expires = ? WHERE holder = ? AND expires > ?");
+  st.bind(1,until).bind(2,repo.agent()).bind(3,now).run();
 }
 
 int release_all(Repo& repo) {

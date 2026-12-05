@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #endif
 
+#include "core/diagnostics.h"
 namespace hs {
 
 std::string shell_quote(const std::string& s) {
@@ -29,6 +30,7 @@ std::string shell_quote(const std::string& s) {
 }
 
 RunResult run_command(const fs::path& dir, const std::string& command) {
+  OperationLog audit({},"process.run",{{"directory",to_generic(dir)}});
 #ifdef _WIN32
   // cmd /c strips one pair of outer quotes; wrap the whole line so inner quotes survive.
   std::string cmd = "\"cd /d " + shell_quote(dir.string()) + " && " + command + " 2>&1\"";
@@ -37,7 +39,7 @@ RunResult run_command(const fs::path& dir, const std::string& command) {
 #endif
   RunResult r;
   FILE* p = popen(cmd.c_str(), "r");
-  if (!p) return r;
+  if (!p) { audit.error("could not start process"); return r; }
   char buf[4096];
   size_t n;
   while ((n = fread(buf, 1, sizeof buf, p)) > 0) r.output.append(buf, n);
@@ -47,6 +49,8 @@ RunResult run_command(const fs::path& dir, const std::string& command) {
 #else
   r.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
+  audit.annotate({{"exit_code",r.code},{"output_bytes",r.output.size()}});
+  if(r.code!=0)audit.error("process returned a nonzero exit code");
   return r;
 }
 

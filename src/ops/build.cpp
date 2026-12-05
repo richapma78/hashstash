@@ -11,6 +11,15 @@ std::string own_text(const Def& d) {
   return t;
 }
 
+    std::string own_text(const Store& s, const Def& d) {
+      std::string text;
+      for (auto& part : d.parts) {
+        if (part.type == Part::Text) text += part.text;
+        else if (part.type == Part::Frag) text += load_frag(s,part.hash).text;
+      }
+      return text;
+    }
+
 static bool already_analyzed(Store& s, const Hash& h) {
   Stmt st(s.db(), "SELECT 1 FROM analyzed WHERE hash = ?");
   st.bind(1, h);
@@ -67,7 +76,7 @@ Hash build_def(Store& s, const Language& lang, std::string_view src, const Chunk
 }
 
 Hash finish_def(Store& s, const Language& lang, Def d) {
-  std::string own = own_text(d);
+  std::string own = own_text(s,d);
   Analysis a = lang.analyze(own);
   d.norm = a.norm;
   d.lines = 0;  // non-blank lines: what a reviewer actually reads
@@ -82,7 +91,7 @@ void ensure_analyzed(Store& s, const Hash& def_hash, const Def& d) {
   if (already_analyzed(s, def_hash)) return;
   const Language* lang = language_by_name(d.lang);
   if (!lang) return;
-  record_analysis(s, def_hash, lang->analyze(own_text(d)), &d);
+  record_analysis(s, def_hash, lang->analyze(own_text(s,d)), &d);
 }
 
 void analyze_file(Store& s, const Hash& file_hash, const FileTrail& f) {

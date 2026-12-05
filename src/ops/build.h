@@ -24,6 +24,7 @@ Hash finish_def(Store& s, const Language& lang, Def d);
 
 // A definition's own text, with child definitions left out.
 std::string own_text(const Def& d);
+std::string own_text(const Store& s, const Def& d);
 
 // Records analysis for a definition that arrived without it (pull, push).
 void ensure_analyzed(Store& s, const Hash& def_hash, const Def& d);

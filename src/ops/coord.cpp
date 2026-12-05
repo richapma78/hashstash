@@ -172,7 +172,7 @@ class SqlCoordination : public Coordination {
     std::optional<LockRec> blocked;
     s_.transaction([&] {
       sweep();
-      if (auto cur = lock_on(l.target); cur && cur->holder != l.holder) {
+      if (auto cur = conflicting_lock(l.target,l.name,l.holder); cur) {
         blocked = cur;
         return;
       }
@@ -280,7 +280,7 @@ class SqlCoordination : public Coordination {
     Request r = in;
     s_.transaction([&] {
       sweep();
-      auto l = lock_on(r.target);
+      auto l = conflicting_lock(r.target,r.name,r.requester);
       if (!l) throw std::runtime_error(r.name + " is not locked: lock it and make the change yourself");
       if (l->holder == r.requester) throw std::runtime_error("you hold the lock on " + r.name + " yourself");
       // One open request per requester, definition and kind: a repeat updates it.
@@ -485,6 +485,16 @@ class SqlCoordination : public Coordination {
     return LockRec{st.text(0), st.text(1), st.text(2), st.text(3), st.integer(4), st.integer(5)};
   }
 
+  std::optional<LockRec> conflicting_lock(const std::string& target,const std::string& name,const std::string& holder) {
+    Stmt st(s_.db(),"SELECT target,name,holder,work,acquired,expires FROM lock WHERE expires > ? AND holder != ?");
+    st.bind(1,now_seconds()).bind(2,holder);
+    while(st.step()) {
+      LockRec l{st.text(0),st.text(1),st.text(2),st.text(3),st.integer(4),st.integer(5)};
+      if(l.target==target || checkout_names_overlap(l.name,name))return l;
+    }
+    return std::nullopt;
+  }
+
   void insert_request(Request& r) {
     Stmt st(s_.db(),
             "INSERT INTO request(kind, target, name, requester, requester_work, holder, holder_work, text, test_file, "
@@ -512,64 +522,47 @@ class SqlCoordination : public Coordination {
     st.bind(1, agent).bind(2, work).bind(3, kind).bind(4, data.dump()).bind(5, now_seconds()).run();
   }
 
-  // The lock on target is free: give it to the first queued request.
   void hand_over(const std::string& target) {
-    if (lock_on(target)) return;
+    (void)target;
     std::vector<Request> waiting;
     {
-      Stmt st(s_.db(), (std::string("SELECT ") + kRequestCols +
-                        " FROM request WHERE target = ? AND status IN ('open','accepted') ORDER BY priority DESC, id")
-                           .c_str());
-      st.bind(1, target);
-      while (st.step()) waiting.push_back(read_request(st));
+      Stmt st(s_.db(),(std::string("SELECT ")+kRequestCols+
+        " FROM request WHERE status IN ('open','accepted') ORDER BY priority DESC,id").c_str());
+      while(st.step())waiting.push_back(read_request(st));
     }
-    if (waiting.empty()) return;
-    Request next = waiting.front();
-    long long now = now_seconds();
-    Stmt up(s_.db(),
-            "INSERT INTO lock(target, name, holder, acquired, expires, work) VALUES (?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(target) DO UPDATE SET name = excluded.name, holder = excluded.holder, "
-            "acquired = excluded.acquired, expires = excluded.expires, work = excluded.work, origin = ''");
-    up.bind(1, target).bind(2, next.name).bind(3, next.requester).bind(4, now).bind(5, now + 60LL * lease_)
-        .bind(6, next.requester_work).run();
-    std::string previous = next.holder;
-    set_status(next, next.kind == "lock" ? "granted" : "returned",
-               next.kind == "lock" ? "" : previous + " released the lock without making the change", "");
-    emit(next.requester, next.requester_work, "lock_granted",
-         {{"request", next.to_json()},
-          {"lock", LockRec{target, next.name, next.requester, next.requester_work, now, now + 60LL * lease_}.to_json()},
-          {"note", next.kind == "lock" ? "your turn: the lock is yours"
-                                       : "the holder released it without making your change; the lock is yours"}});
-    // Everyone else now waits on the new holder.
-    for (size_t i = 1; i < waiting.size(); ++i) {
-      Request r = waiting[i];
-      r.holder = next.requester;
-      r.holder_work = next.requester_work;
-      r.status = "open";
-      r.updated = now;
-      Stmt st(s_.db(), "UPDATE request SET holder = ?, holder_work = ?, status = 'open', updated = ? WHERE id = ?");
-      st.bind(1, r.holder).bind(2, r.holder_work).bind(3, now).bind(4, r.id).run();
-      emit(r.holder, r.holder_work, "request_new", {{"request", r.to_json()}, {"note", "passed on from " + previous}});
+    for(auto& next:waiting) {
+      if(!next.is_open()||lock_on(next.target)||conflicting_lock(next.target,next.name,next.requester))continue;
+      long long now=now_seconds();
+      Stmt up(s_.db(),"INSERT INTO lock(target,name,holder,acquired,expires,work) VALUES (?,?,?,?,?,?) "
+        "ON CONFLICT(target) DO UPDATE SET name=excluded.name,holder=excluded.holder,"
+        "acquired=excluded.acquired,expires=excluded.expires,work=excluded.work,origin=''");
+      up.bind(1,next.target).bind(2,next.name).bind(3,next.requester).bind(4,now)
+        .bind(5,now+60LL*lease_).bind(6,next.requester_work).run();
+      std::string previous=next.holder;
+      set_status(next,next.kind=="lock"?"granted":"returned",
+        next.kind=="lock"?"":previous+" released the lock without making the change","");
+      emit(next.requester,next.requester_work,"lock_granted",
+        {{"request",next.to_json()},
+         {"lock",LockRec{next.target,next.name,next.requester,next.requester_work,now,now+60LL*lease_}.to_json()},
+         {"note","your turn: the checkout is yours"}});
+      for(auto& r:waiting) {
+        if(!r.is_open()||!(r.target==next.target||checkout_names_overlap(r.name,next.name)))continue;
+        r.holder=next.requester;r.holder_work=next.requester_work;r.status="open";r.updated=now;
+        Stmt st(s_.db(),"UPDATE request SET holder=?,holder_work=?,status='open',updated=? WHERE id=?");
+        st.bind(1,r.holder).bind(2,r.holder_work).bind(3,now).bind(4,r.id).run();
+        emit(r.holder,r.holder_work,"request_new",{{"request",r.to_json()},{"note","passed on from "+previous}});
+      }
     }
   }
 
-  // Expired leases that have requests queued: hand them over now.
   void sweep() {
-    std::vector<std::string> targets;
-    {
-      Stmt st(s_.db(),
-              "SELECT DISTINCT l.target FROM lock l JOIN request r ON r.target = l.target "
-              "AND r.status IN ('open','accepted') WHERE l.expires <= ?");
-      st.bind(1, now_seconds());
-      while (st.step()) targets.push_back(st.text(0));
-    }
-    if (targets.empty()) return;
+    Stmt expired(s_.db(),"SELECT 1 FROM lock WHERE expires <= ? LIMIT 1");
+    expired.bind(1,now_seconds());
+    if(!expired.step())return;
     s_.transaction([&] {
-      for (auto& t : targets) {
-        Stmt del(s_.db(), "DELETE FROM lock WHERE target = ? AND expires <= ?");
-        del.bind(1, t).bind(2, now_seconds()).run();
-        hand_over(t);
-      }
+      Stmt del(s_.db(),"DELETE FROM lock WHERE expires <= ?");
+      del.bind(1,now_seconds()).run();
+      hand_over("");
     });
   }
 
@@ -686,6 +679,16 @@ std::unique_ptr<Coordination> hub_coordination(HubTransport& t, std::unique_ptr<
 
 json coord_dispatch(Coordination& c, const json& q) {
   std::string m = q.value("method", "");
+  if (m == "renew") {
+    int renewed = 0;
+    std::string holder = q.at("holder");
+    long long until = now_seconds() + 60LL * std::max(1, q.value("minutes",15));
+    for (auto l : c.locks()) if (l.holder == holder) {
+      l.expires = until;
+      if (!c.acquire(l)) ++renewed;
+    }
+    return {{"renewed",renewed}};
+  }
   if (m == "locks") {
     json out = json::array();
     for (auto& l : c.locks()) out.push_back(l.to_json());

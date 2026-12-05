@@ -1575,3 +1575,223 @@ TEST(commit_releases_unused_checkouts) {
   }
   fs::remove_all(dir);
 }
+
+
+#include "ops/editor.h"
+
+TEST(editor_virtual_documents_and_diffs) {
+  fs::path dir=temp_dir("editor_docs");
+  {
+    auto r=Repo::init(dir,"editor");
+    r->set_agent("editor");
+    store_test_code(*r,"calc.py","def one():\n    return 1\n\ndef two():\n    return 2\n");
+    commit(*r,"initial");
+    auto doc=editor_document(*r,"calc.py");
+    CHECK(doc["regions"].size()==2);
+    CHECK(doc["regions"][0]["start_line"]==0);
+    auto region=doc["regions"][0];
+    CHECK(!fs::exists(dir/"calc.py"));
+    editor_checkout(*r,"calc.py",region["target"],"acquire");
+    editor_save(*r,"calc.py",region["target"],region["hash"],"def one():\n    return 9\n","change one");
+    auto old=editor_document(*r,"calc.py","head"), now=editor_document(*r,"calc.py");
+    CHECK(old["code"].get<std::string>().find("return 1")!=std::string::npos);
+    CHECK(now["code"].get<std::string>().find("return 9")!=std::string::npos);
+    auto diff=diff_namespaces(r->store(),load_namespace(r->store(),r->head_ns_hash()),r->work_ns());
+    CHECK(diff.defs.size()==1 && diff.defs[0].new_name=="calc.py:one");
+    auto lines=diff_to_json(r->store(),diff,true).dump();
+    CHECK(lines.find("return 9")!=std::string::npos && lines.find("return 1")!=std::string::npos);
+    CHECK(throws([&]{ editor_save(*r,"calc.py",region["target"],region["hash"],"def one():\n    return 0\n","stale"); }));
+    CHECK(!fs::exists(dir/"calc.py"));
+    CHECK(throws([&]{editor_document(*r,"../calc.py");}));
+  }
+  fs::remove_all(dir);
+}
+
+TEST(editor_fragments_and_blob_saves) {
+  fs::path dir=temp_dir("editor_fragments");
+  {
+    auto r=Repo::init(dir,"fragments");
+    store_test_code(*r,"a.py","def f():\n    return 1\n");
+    Namespace ns=r->work_ns();
+    auto trail=load_file(r->store(),ns.files.at("a.py").hash);
+    auto d=load_def(r->store(),trail.parts[0].hash);
+    Hash frag=put_frag(r->store(),Frag{"body-id","function body","    return 1\n"});
+    d.parts={{Part::Text,"def f():\n",{}},{Part::Frag,"",frag}};
+    trail.parts[0].hash=finish_def(r->store(),*language_by_name("python"),d);
+    ns.files["a.py"]={"file",put_file(r->store(),trail)};
+    r->set_work_ns(ns,"update","store a fragment");
+    commit(*r,"fragment baseline");
+    auto doc=editor_document(*r,"a.py");
+    CHECK(doc["regions"].size()==2 && doc["regions"][1]["kind"]=="fragment");
+    CHECK(doc["regions"][1]["start_line"]==1);
+    editor_save(*r,"a.py","body-id",frag,"    return 3\n","change the stored fragment");
+    CHECK(editor_document(*r,"a.py")["code"]=="def f():\n    return 3\n");
+    auto diff=diff_namespaces(r->store(),load_namespace(r->store(),r->head_ns_hash()),r->work_ns());
+    CHECK(diff.defs.size()==1 && diff.defs[0].kind=="changed");
+    auto blob=put_blob_text(*r,"docs/example.md","","stored directly\n","add docs");
+    CHECK(editor_document(*r,"docs/example.md")["code"]=="stored directly\n");
+    CHECK(throws([&]{put_blob_text(*r,"docs/example.md","","stale","wrong base");}));
+    put_blob_text(*r,"docs/example.md",blob["hash"],"updated in store\n","update docs");
+    CHECK(!fs::exists(dir/"docs"/"example.md"));
+    CHECK(throws([&]{put_blob_text(*r,"a.py","","whole file replacement","wrong workflow");}));
+    CHECK(throws([&]{put_blob_text(*r,".hs/config.toml","","unsafe","not source");}));
+  }
+  fs::remove_all(dir);
+}
+
+TEST(editor_waiting_list_order) {
+  fs::path dir=temp_dir("editor_queue");
+  {
+    auto r=Repo::init(dir,"queue");
+    store_test_code(*r,"a.py","def f():\n    return 1\n");
+    auto region=editor_document(*r,"a.py")["regions"][0];
+    std::string target=region["target"];
+    r->set_agent("holder");
+    editor_checkout(*r,"a.py",target,"acquire");
+    r->set_agent("first-waiter");
+    editor_checkout(*r,"a.py",target,"queue");
+    r->set_agent("urgent-waiter");
+    WorkItem w; w.id="urgent"; w.kind="bug"; w.title="urgent correction";
+    start_work(*r,w);
+    editor_checkout(*r,"a.py",target,"queue");
+    auto queues=checkout_queues(*r,target);
+    CHECK(queues.size()==1 && queues[0]["holder"]=="holder");
+    CHECK(queues[0]["waiting"].size()==2);
+    CHECK(queues[0]["waiting"][0]["requester"]=="urgent-waiter");
+    CHECK(queues[0]["waiting"][1]["requester"]=="first-waiter");
+    CHECK(queues[0]["waiting"][1]["position"]==2);
+    r->set_agent("holder");
+    editor_checkout(*r,"a.py",target,"release");
+    CHECK(checkout_queues(*r,target)[0]["holder"]=="urgent-waiter");
+    r->set_agent("urgent-waiter");
+    auto events=inbox(*r,true);
+    bool granted=false;
+    for (auto& e:events) granted=granted || e.kind=="lock_granted";
+    CHECK(granted);
+  }
+  fs::remove_all(dir);
+}
+
+
+#include "core/diagnostics.h"
+TEST(diagnostic_traces_and_redaction) {
+  fs::path dir=temp_dir("diagnostics");
+  {
+    OperationLog parent(dir,"outer",{{"code","PRIVATE_SOURCE"},{"api_key","PRIVATE_KEY"}},"trace-test");
+    {OperationLog child({},"inner");child.error("Bearer PRIVATE_TOKEN password=PRIVATE_PASSWORD");}
+    log_event({},"detail",{{"arguments",{{"code","PRIVATE_ARGUMENTS"}}}});
+  }
+  auto entries=recent_logs(dir,50);
+  CHECK(entries.size()==5);
+  std::string serialized=entries.dump();
+  CHECK(serialized.find("PRIVATE_")==std::string::npos);
+  CHECK(entries[0]["trace_id"]=="trace-test");
+  bool error=false, linked=false, completed=false;
+  for(auto& e:entries) {
+    CHECK(e["trace_id"]=="trace-test");
+    if(e["event"]=="inner.end") {
+      error=e["outcome"]=="error" && e.contains("duration_ms");
+      linked=e["parent_span_id"]==entries[0]["span_id"];
+    }
+    if(e["event"]=="outer.end")completed=e["outcome"]=="ok";
+  }
+  CHECK(error && linked && completed);
+  CHECK(current_trace_id().empty());
+  {
+    auto repo=Repo::init(dir/"store","diagnostics");
+    McpServer server(*repo);
+    auto response=server.handle({{"jsonrpc","2.0"},{"id",1},{"method","tools/call"},
+      {"params",{{"name","hs_view"},{"arguments",{{"name","missing"}}},{"_meta",{{"hashstash/trace","client-trace"}}}}}});
+    CHECK(response["result"]["isError"]==true);
+    bool failed=false;
+    for(auto& e:recent_logs(repo->hs_dir()/"logs"))
+      if(e["event"]=="mcp.call.end")failed=e["trace_id"]=="client-trace"&&e["outcome"]=="error"&&e.contains("error");
+    CHECK(failed);
+  }
+  // An unwritable log destination must never break a store operation.
+  write_file(dir/"not-a-directory","x");
+  {OperationLog ignored(dir/"not-a-directory","unwritable");ignored.error("expected");}
+  fs::remove_all(dir);
+}
+
+
+TEST(publish_mirror_parity) {
+  fs::path dir=temp_dir("publish_mirror");
+  {
+    fs::create_directories(dir/"primary.git");fs::create_directories(dir/"mirror.git");
+    CHECK(run_command(dir/"primary.git","git init -q --bare").code==0);
+    CHECK(run_command(dir/"mirror.git","git init -q --bare").code==0);
+    auto r=Repo::init(dir/"store","mirror");
+    put_blob_text(*r,".gitignore","","README.md\n","stored export policy uses explicit namespace rules");
+    put_blob_text(*r,".gitattributes","","*.txt text eol=crlf\n","prove filters do not alter exports");
+    put_blob_text(*r,"README.md","","included despite gitignore\n","store owns the source manifest");
+    put_blob_text(*r,"sample.txt","","raw LF bytes\n","exact bytes");
+    commit(*r,"baseline");
+    std::string config=read_file(r->hs_dir()/"config.toml")+
+      "\n[publish]\ngit_dir = \""+to_generic(dir/"out")+"\"\nremote = \""+to_generic(dir/"primary.git")+
+      "\"\nmirror_remote = \""+to_generic(dir/"mirror.git")+"\"\nbranch = \"nightly\"\nalias_branches = [\"main\"]\n";
+    write_file(r->hs_dir()/"config.toml",config);r=Repo::open(r->root());
+    auto result=publish(*r);
+    CHECK(result["parity_verified"]==true && result["destinations"].size()==2);
+    auto primary=run_command(dir/"primary.git","git rev-parse refs/heads/main").output;
+    CHECK(primary==run_command(dir/"mirror.git","git rev-parse refs/heads/main").output);
+    CHECK(primary==run_command(dir/"primary.git","git rev-parse refs/heads/nightly").output);
+    CHECK(run_command(dir/"primary.git","git show main:README.md").output=="included despite gitignore\n");
+    CHECK(run_command(dir/"primary.git","git show main:sample.txt").output=="raw LF bytes\n");
+    write_file(dir/"out"/"untracked-secret.txt","must not be published");
+    auto again=publish(*r);
+    CHECK(!again.contains("git_commit"));
+    CHECK(run_command(dir/"primary.git","git ls-tree -r --name-only main").output.find("untracked-secret")==std::string::npos);
+    // A second repository can drift independently. Detect it before publishing
+    // the next source commit to either destination; never overwrite its history.
+    CHECK(run_command(dir,"git clone -q "+shell_quote(to_generic(dir/"mirror.git"))+" "+shell_quote(to_generic(dir/"drift"))).code==0);
+    CHECK(run_command(dir/"drift","git checkout -q main").code==0);
+    CHECK(run_command(dir/"drift","git -c user.name=test -c user.email=test@localhost commit -q --allow-empty -m external-change").code==0);
+    CHECK(run_command(dir/"drift","git push -q origin main").code==0);
+    auto doc=editor_document(*r,"sample.txt");
+    put_blob_text(*r,"sample.txt",doc["hash"],"next version\n","new source");
+    commit(*r,"next version");
+    CHECK(throws([&]{publish(*r);}));
+    CHECK(primary==run_command(dir/"primary.git","git rev-parse refs/heads/main").output);
+    CHECK(r->store().ref("publish/"+r->branch()).value_or("")!=*r->head_commit());
+  }
+  std::error_code ec;fs::remove_all(dir,ec);
+}
+
+
+TEST(overlapping_checkout_waits_and_grants) {
+  fs::path dir=temp_dir("overlap");
+  {
+    auto r=Repo::init(dir,"overlap");
+    store_test_code(*r,"a.py","def f():\n    return 1\n");
+    Namespace ns=r->work_ns();
+    auto trail=load_file(r->store(),ns.files.at("a.py").hash);
+    auto def=load_def(r->store(),trail.parts[0].hash);
+    Hash fragment=put_frag(r->store(),Frag{"nested-fragment","body","    return 1\n"});
+    def.parts={{Part::Text,"def f():\n",{}},{Part::Frag,"",fragment}};
+    trail.parts[0].hash=finish_def(r->store(),*language_by_name("python"),def);
+    ns.files["a.py"]={"file",put_file(r->store(),trail)};r->set_work_ns(ns,"update","fragment");
+    auto parent=editor_document(*r,"a.py")["regions"][0]["target"].get<std::string>();
+    r->set_agent("parent-owner");editor_checkout(*r,"a.py",parent,"acquire");
+    r->set_agent("fragment-waiter");
+    CHECK(throws([&]{editor_checkout(*r,"a.py","nested-fragment","acquire");}));
+    auto queued=editor_checkout(*r,"a.py","nested-fragment","queue");
+    CHECK(checkout_queues(*r,"nested-fragment")[0]["holder"]=="parent-owner");
+    r->set_agent("parent-owner");editor_checkout(*r,"a.py",parent,"release");
+    CHECK(coordination(*r)->request(queued["id"])->status=="granted");
+    CHECK(lock_on(*r,"nested-fragment")->holder=="fragment-waiter");
+    r->set_agent("whole-waiter");
+    CHECK(throws([&]{editor_checkout(*r,"a.py",parent,"acquire");}));
+    auto whole=editor_checkout(*r,"a.py",parent,"queue");
+    // A lease expiry also unblocks queued overlapping regions.
+    r->store().exec("UPDATE lock SET expires=0 WHERE target='nested-fragment'");
+    auto locks=coordination(*r)->locks();
+    CHECK(coordination(*r)->request(whole["id"])->status=="granted");
+    CHECK(lock_on(*r,parent)->holder=="whole-waiter");
+    // The shared coordinator rejects overlapping IDs atomically too.
+    LockRec conflict{"new-id","a.py:f#different","other","",now_seconds(),now_seconds()+600};
+    CHECK(coordination(*r)->acquire(conflict).has_value());
+    CHECK(!checkout_names_overlap("a.py:f","a.py:f2"));
+  }
+  fs::remove_all(dir);
+}

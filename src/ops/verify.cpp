@@ -28,6 +28,7 @@
 #endif
 
 #include "lang/lang.h"
+#include "core/diagnostics.h"
 namespace hs {
 
 namespace {
@@ -269,9 +270,11 @@ std::string verification_status(Repo& repo, const Hash& ns) {
 }
 
 nlohmann::json verify(Repo& repo, bool all) {
+  OperationLog audit(repo.hs_dir()/"logs","verify",{{"agent",repo.agent()},{"all",all}});
   VerificationLock verification_lock(repo.hs_dir() / "verify");
   Store& s = repo.store();
   Hash work_hash = repo.work_ns_hash();
+  audit.annotate({{"namespace",work_hash}});
   Namespace work = load_namespace(s, work_hash);
   nlohmann::json report = {{"namespace", short_hash(work_hash)}};
   nlohmann::json failures = nlohmann::json::array(), warnings = nlohmann::json::array();
@@ -480,6 +483,8 @@ nlohmann::json verify(Repo& repo, bool all) {
       report["warnings"].push_back({{"name", "requests"}, {"problem", std::string("could not mark requests done: ") + e.what()}});
     }
   }
+  audit.annotate({{"status",status},{"tests",ran.size()},{"failures",failures.size()},{"warnings",warnings.size()}});
+  if(status!="passed")audit.error("verification failed");
   return report;
 }
 

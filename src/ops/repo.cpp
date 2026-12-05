@@ -5,6 +5,7 @@
 
 #include "ops/index.h"
 
+#include "core/diagnostics.h"
 namespace hs {
 
 Hash empty_namespace(Store& s) { return put_namespace(s, Namespace{}); }
@@ -148,10 +149,11 @@ void Repo::load_config() {
     else if (key == "review.approval") config_.review_approval = unquote(val);
     else if (key == "publish.git_dir") config_.publish_git_dir = unquote(val);
     else if (key == "publish.remote") config_.publish_remote = unquote(val);
+    else if (key == "publish.mirror_remote") config_.publish_mirror_remote = unquote(val);
     else if (key == "publish.branch") config_.publish_branch = unquote(val);
     else if (key == "publish.on_push") config_.publish_on_push = unquote(val) == "true";
-    else if ((key == "import.ignore" || key == "tests.exempt" || key == "tests.cpp_tests") && val.size() >= 2 && val.front() == '[') {
-      auto& list = key == "import.ignore" ? config_.ignore : key == "tests.cpp_tests" ? config_.cpp_tests : config_.tests_exempt;
+    else if ((key == "import.ignore" || key == "tests.exempt" || key == "tests.cpp_tests" || key == "publish.alias_branches") && val.size() >= 2 && val.front() == '[') {
+      auto& list = key == "publish.alias_branches" ? config_.publish_alias_branches : key == "import.ignore" ? config_.ignore : key == "tests.cpp_tests" ? config_.cpp_tests : config_.tests_exempt;
       list.clear();
       std::string body = val.substr(1, val.rfind(']') - 1);
       size_t i = 0;
@@ -193,6 +195,7 @@ void Repo::set_work_ns(const Namespace& ns, const std::string& step, const std::
 }
 
 void Repo::set_work_ns_hash(const Hash& h, const std::string& step, const std::string& message) {
+  OperationLog audit(hs_dir()/"logs","store.update",{{"step",step},{"agent",agent()},{"before",work_ns_hash()},{"after",h}});
   store_->transaction([&] {
     bool changed = work_ns_hash() != h;
     if (!changed) return;

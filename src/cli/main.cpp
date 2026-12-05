@@ -1233,6 +1233,7 @@ int cmd_tests_summary(Repo& repo, const Args& a) {
 
 }  // namespace
 
+#include "core/diagnostics.h"
 int main(int argc, char** argv) {
 #ifdef _WIN32
   SetConsoleOutputCP(CP_UTF8);
@@ -1244,6 +1245,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   const std::string cmd = a.pos[0];
+  std::unique_ptr<OperationLog> audit;
   try {
     if (cmd == "version" || cmd == "--version") {
       std::cout << "hs " << HS_VERSION << "\n";
@@ -1253,6 +1255,9 @@ int main(int argc, char** argv) {
     if (cmd == "clone") return cmd_clone(a);
     auto repo = Repo::open(fs::current_path());
     if (a.has("--as")) repo->set_agent(a.get("--as"));
+    if(cmd!="mcp")audit=std::make_unique<OperationLog>(repo->hs_dir()/"logs","cli.command",json{{"command",cmd},{"agent",repo->agent()}});
+    auto dispatch=[&]() -> int {
+    if(cmd=="logs") {std::cout<<json{{"directory",to_generic(repo->hs_dir()/"logs")},{"events",recent_logs(repo->hs_dir()/"logs",std::stoi(a.get("--limit","50")))}}.dump(2)<<"\n";return 0;}
     // A worker key makes this agent its work item (see hub/access.h).
     if (!access_key().empty() && cmd != "key") {
       try {
@@ -1315,7 +1320,12 @@ int main(int argc, char** argv) {
     }
     std::cerr << "hs: unknown command '" << cmd << "' (see: hs help)\n";
     return 2;
+    };
+    int result=dispatch();
+    if(audit) {audit->annotate({{"exit_code",result}});if(result!=0)audit->error("command failed");}
+    return result;
   } catch (std::exception& e) {
+    if(audit)audit->error(e.what());
     std::cerr << "hs: " << e.what() << "\n";
     return 1;
   }

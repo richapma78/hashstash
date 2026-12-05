@@ -20,6 +20,8 @@
 #include "ops/verify.h"
 #include "ops/work.h"
 
+#include "ops/editor.h"
+#include "core/diagnostics.h"
 namespace hs {
 
 using json = nlohmann::json;
@@ -116,6 +118,14 @@ json McpServer::tool_list() {
   json need_test_file = prop("string", "With need: the test file your test belongs in (e.g. tests/test_ops.py)");
   json need_test_code = prop("string", "With need: test code proving the change; added and linked when they accept");
   return json::array({
+      tool("hs_diagnostics", "Read recent structured operation logs. Source text and credentials are excluded.", {{"limit", prop("integer", "Recent events, up to 500")}}),
+      tool("hs_state", "Read the current namespace and commit IDs for efficient editor refresh."),
+      tool("hs_files", "List stored file paths and hashes without rendering to disk.", {{"prefix", prop("string", "Path prefix")}}),
+      tool("hs_read_file", "Read a virtual file and its stored regions; positions are zero-based UTF-16.", {{"file", prop("string", "Stored file path")},{"ref",prop("string","work | head | head~N | @history | commit")}}, {"file"}),
+      tool("hs_queue", "Authoritative holders and ordered waiting lists, highest priority then oldest.", {{"target", prop("string", "Optional lineage or fragment ID")}}),
+      tool("hs_editor_checkout", "Acquire, queue for, or release a virtual document region.", {{"file",prop("string","Stored file path")},{"target",prop("string","Region ID")},{"action",prop("string","acquire | queue | release")}}, {"file","target","action"}),
+      tool("hs_editor_save", "Save a checked-out region in the local store with an optimistic base hash.", {{"file",prop("string","Stored file path")},{"target",prop("string","Region ID")},{"base",prop("string","Full hash before editing")},{"code",prop("string","Updated region text")},{"reason",reason}}, {"file","target","base","code","reason"}),
+      tool("hs_write_blob", "Store UTF-8 text for unparsed files, including docs and editor metadata, without importing disk files.", {{"file",prop("string","Stored file path")},{"base",prop("string","Current hash; empty for creation")},{"code",prop("string","Contents")},{"reason",reason}}, {"file","base","code","reason"}),
       tool("hs_status", "Branch, uncommitted changes, locks, verification state."),
       tool("hs_find", "Search definitions by words in names, signatures and docstrings.",
            {{"query", prop("string", "Search words")}}, {"query"}),
@@ -142,7 +152,7 @@ json McpServer::tool_list() {
            {{"names", str_array("Definitions to lock")}, {"need", need_prop}, {"test_file", need_test_file},
             {"test_code", need_test_code}},
            {"names"}),
-      tool("hs_unlock", "Release locks.", {{"names", str_array("Definitions to unlock")}, {"force", prop("boolean", "Break another agent's lock")}}, {"names"}),
+      tool("hs_unlock", "Release locks.", {{"names", str_array("Definitions to unlock")}, {"all", prop("boolean", "Release all checkouts held by this agent")}, {"force", prop("boolean", "Break another agent's lock")}}),
       tool("hs_locks", "List active locks."),
       tool("hs_edit_def",
            "Replace a definition's code. The code may contain several definitions (e.g. split into "
@@ -282,6 +292,14 @@ json McpServer::tool_list() {
 json McpServer::call_tool(const std::string& t, const json& a) {
   Repo& r = repo_;
   auto qn = [&](const char* key = "name") { return resolve_name(r, need_str(a, key)).qname; };
+  if (t == "hs_diagnostics") return {{"directory",to_generic(r.hs_dir()/"logs")},{"events",recent_logs(r.hs_dir()/"logs",a.value("limit",50))}};
+  if (t == "hs_state") return {{"namespace",r.work_ns_hash()},{"head",r.head_commit().value_or("")},{"branch",r.branch()},{"agent",r.agent()}};
+  if (t == "hs_files") return editor_files(r, a.value("prefix", ""));
+  if (t == "hs_read_file") return editor_document(r, need_str(a,"file"), a.value("ref","work"));
+  if (t == "hs_queue") return checkout_queues(r, a.value("target",""));
+  if (t == "hs_editor_checkout") return editor_checkout(r,need_str(a,"file"),need_str(a,"target"),need_str(a,"action"));
+  if (t == "hs_editor_save") return editor_save(r,need_str(a,"file"),need_str(a,"target"),need_str(a,"base"),a.value("code",""),need_str(a,"reason"));
+  if (t == "hs_write_blob") return put_blob_text(r,need_str(a,"file"),a.value("base",""),a.value("code",""),need_str(a,"reason"));
   if (t == "hs_status") {
     Store& s = r.store();
     auto d = diff_namespaces(s, load_namespace(s, r.head_ns_hash()), r.work_ns());
@@ -327,6 +345,7 @@ json McpServer::call_tool(const std::string& t, const json& a) {
     if (q == "impact") return reach(r, n, depth, true);
     throw std::runtime_error("unknown graph query " + q);
   }
+  if (t == "hs_unlock" && a.value("all",false)) return {{"released",release_all(r)}};
   if (t == "hs_lock" || t == "hs_unlock") {
     json out = json::array();
     for (auto& n : str_list(a, "names")) {
@@ -645,11 +664,16 @@ json McpServer::handle(const json& msg) {
   if (method == "tools/call") {
     std::string name = msg.value("/params/name"_json_pointer, std::string());
     json args = msg.contains("params") && msg["params"].contains("arguments") ? msg["params"]["arguments"] : json::object();
+    json fields={{"request_id",id},{"tool",name},{"agent",repo_.agent()},{"branch",repo_.branch()}};
+    for(const char* key:{"name","file","target"}) if(args.contains(key)&&args[key].is_string()) fields[key]=args[key];
+    OperationLog audit(repo_.hs_dir()/"logs","mcp.call",fields, msg.value("/params/_meta/hashstash~1trace"_json_pointer,std::string()));
     try {
       json result = call_tool(name, args);
       renew_locks(repo_);
+      audit.annotate({{"namespace",repo_.work_ns_hash()}});
       return reply({{"content", json::array({{{"type", "text"}, {"text", result.dump(2)}}})}, {"isError", false}});
     } catch (std::exception& e) {
+      audit.error(e.what());
       return reply({{"content", json::array({{{"type", "text"}, {"text", e.what()}}})}, {"isError", true}});
     }
   }

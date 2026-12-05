@@ -138,6 +138,14 @@ class Coordination {
   virtual void set_subscription_cursor(long long id, long long after) = 0;
 };
 
+    inline bool checkout_names_overlap(const std::string& a,const std::string& b) {
+      auto contains=[](const std::string& parent,const std::string& child) {
+        return !parent.empty() && child.size()>parent.size() && child.compare(0,parent.size(),parent)==0 &&
+               (child[parent.size()]=='.'||child[parent.size()]=='#'||child[parent.size()]==':');
+      };
+      return !a.empty() && !b.empty() && (a==b || contains(a,b) || contains(b,a));
+    }
+
 // lease_minutes: how long a lock handed to a queued requester lasts.
 std::unique_ptr<Coordination> sql_coordination(Store& s, int lease_minutes = 15);
 // Every call goes to the hub. With owned null, t must outlive the result.

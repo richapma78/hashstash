@@ -206,7 +206,7 @@ NamespaceDiff diff_namespaces(const Store& s, const Namespace& a, const Namespac
   auto own = [&](const FlatDef& f) {
     std::string t;
     for (auto& p : f.def.parts)
-      t += p.type == Part::Text ? p.text : std::string("\x1f") + load_def(s, p.hash).name + "\x1f";
+      t += p.type == Part::Text ? p.text : p.type == Part::Frag ? load_frag(s,p.hash).text : std::string("\x1f") + load_def(s,p.hash).name + "\x1f";
     return t;
   };
   for (auto& f : fb) {

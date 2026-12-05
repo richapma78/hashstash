@@ -11,7 +11,7 @@ It is language-agnostic. Python comes first, then C and C++.
 
 For a visual overview open [`docs/index.html`](index.html). For step-by-step use by
 hand (build, edit, test, hub, publish, agents), open [`docs/guide.html`](guide.html).
-This file is the technical design.
+This file is the technical design. The current operational contract, including local verification, server checkouts, VS Code, diagnostics and dual-repository publication, is in [WORKFLOW.md](WORKFLOW.md).
 
 ## 1. Programs
 

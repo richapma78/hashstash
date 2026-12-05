@@ -48,6 +48,8 @@ struct Config {
   std::string publish_git_dir;             // relative to the project root, or absolute
   std::string publish_remote;              // git remote name or URL ("" = commit only)
   std::string publish_branch = "main";     // git branch to publish to
+  std::string publish_mirror_remote;        // optional second repository: same verified source commit
+  std::vector<std::string> publish_alias_branches; // additional fast-forward branches, e.g. main
   bool publish_on_push = false;            // hub: publish after every accepted push
 };
 

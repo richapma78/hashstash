@@ -1,0 +1,155 @@
+{
+  "name": "hashstash-store",
+  "displayName": "Hashstash",
+  "description": "Browse, edit, compare and coordinate stored code directly in Hashstash.",
+  "version": "0.1.0",
+  "publisher": "hashstash",
+  "license": "SEE LICENSE IN LICENSE",
+  "engines": {
+    "vscode": "^1.102.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": true
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "hashstash.connectLocal",
+        "title": "Hashstash: Connect Local Store"
+      },
+      {
+        "command": "hashstash.connectServer",
+        "title": "Hashstash: Browse Server Store"
+      },
+      {
+        "command": "hashstash.refresh",
+        "title": "Hashstash: Refresh Views"
+      },
+      {
+        "command": "hashstash.editRegion",
+        "title": "Hashstash: Edit Stored Region"
+      },
+      {
+        "command": "hashstash.compareRegion",
+        "title": "Hashstash: Compare Stored Region"
+      },
+      {
+        "command": "hashstash.queueRegion",
+        "title": "Hashstash: Queue for Region"
+      },
+      {
+        "command": "hashstash.releaseRegion",
+        "title": "Hashstash: Release Region"
+      },
+      {
+        "command": "hashstash.verify",
+        "title": "Hashstash: Verify Local Changes"
+      },
+      {
+        "command": "hashstash.commit",
+        "title": "Hashstash: Commit Locally"
+      },
+      {
+        "command": "hashstash.push",
+        "title": "Hashstash: Push Verified Commit"
+      },
+      {
+        "command": "hashstash.releaseAll",
+        "title": "Hashstash: Release Finished Checkouts"
+      },
+      {
+        "command": "hashstash.copyMcp",
+        "title": "Hashstash: Copy MCP Configuration"
+      },
+      {
+        "command": "hashstash.setServerToken",
+        "title": "Hashstash: Set Server Access Credentials"
+      },
+      {
+        "command": "hashstash.showLogs",
+        "title": "Hashstash: Show Diagnostics"
+      }
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "hashstash.files",
+          "name": "Hashstash Source"
+        },
+        {
+          "id": "hashstash.queue",
+          "name": "Hashstash Checkouts"
+        }
+      ]
+    },
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "hashstash.local",
+        "label": "Hashstash Local Store"
+      }
+    ],
+    "configuration": {
+      "title": "Hashstash",
+      "properties": {
+        "hashstash.executable": {
+          "type": "string",
+          "default": "hs",
+          "description": "Path to the Hashstash client executable.",
+          "scope": "machine-overridable"
+        },
+        "hashstash.refreshInterval": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 1000,
+          "description": "Milliseconds between checks for store and checkout changes."
+        }
+      }
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "hashstash.connectLocal",
+          "when": "view == hashstash.files",
+          "group": "navigation"
+        },
+        {
+          "command": "hashstash.refresh",
+          "when": "view == hashstash.files || view == hashstash.queue",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "hashstash.editRegion",
+          "when": "resourceScheme == hashstash",
+          "group": "hashstash"
+        },
+        {
+          "command": "hashstash.compareRegion",
+          "when": "resourceScheme == hashstash",
+          "group": "hashstash"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/client.test.js",
+    "test:store": "node --test test/store.test.js"
+  },
+  "files": [
+    "src/**",
+    "README.md",
+    "LICENSE"
+  ]
+}

@@ -56,6 +56,8 @@ POST /api/p/<project>/coord {"method":"events","agent":..,"after":..,"wait":seco
 which waits up to 60 s for one, or as webhooks (hs subscribe <url>).
 )";
 
+#include "core/diagnostics.h"
+#include "core/diagnostics.h"
 namespace {
 
 std::map<std::string, std::string> opts(int argc, char** argv, std::vector<std::string>& pos) {
@@ -75,7 +77,7 @@ std::string get(const std::map<std::string, std::string>& o, const std::string& 
 }
 
 // Tools that only read: open to anyone with the hub token.
-const std::set<std::string> kReadTools = {"hs_status", "hs_find", "hs_list", "hs_view", "hs_context", "hs_graph",
+const std::set<std::string> kReadTools = {"hs_status", "hs_state", "hs_files", "hs_read_file", "hs_queue", "hs_find", "hs_list", "hs_view", "hs_context", "hs_graph",
                                           "hs_locks", "hs_tests", "hs_missing_tests", "hs_diff", "hs_show",
                                           "hs_reviews", "hs_test_summary", "hs_log", "hs_history", "hs_requests",
                                           "hs_remotes", "hs_inbox"};
@@ -211,7 +213,9 @@ int serve(const std::map<std::string, std::string>& o) {
     res.set_content(json{{"projects", backend->projects()}}.dump(), "application/json");
   });
   srv.Post(R"(/api/p/([A-Za-z0-9._-]+)/([a-z_]+))", [&](const httplib::Request& req, httplib::Response& res) {
-    if (!authorized(req, res)) return;
+    OperationLog audit(from_utf8(root)/"logs","hub.request",{{"project",req.matches[1].str()},{"operation",req.matches[2].str()}},req.get_header_value("X-HS-Trace"));
+    res.set_header("X-HS-Trace",current_trace_id());
+    if (!authorized(req, res)) {audit.error("authentication required"); return;}
     try {
       json body = req.body.empty() ? json::object() : json::parse(req.body);
       std::string project = req.matches[1], op = req.matches[2];
@@ -230,6 +234,7 @@ int serve(const std::map<std::string, std::string>& o) {
       }
       res.set_content(out.dump(), "application/json");
     } catch (std::exception& e) {
+      audit.error(e.what());
       res.status = 400;
       res.set_content(json{{"error", e.what()}}.dump(), "application/json");
     }
@@ -237,7 +242,9 @@ int serve(const std::map<std::string, std::string>& o) {
   // MCP over HTTP (JSON responses). The hub's tools act on the project's
   // working state there: edits made through it are like editing on the website.
   srv.Post(R"(/mcp/([A-Za-z0-9._-]+))", [&](const httplib::Request& req, httplib::Response& res) {
-    if (!authorized(req, res)) return;
+    OperationLog audit(from_utf8(root)/"logs","hub.mcp",{{"project",req.matches[1].str()}},req.get_header_value("X-HS-Trace"));
+    res.set_header("X-HS-Trace",current_trace_id());
+    if (!authorized(req, res)) {audit.error("authentication required"); return;}
     std::lock_guard<std::mutex> g(mu);
     try {
       std::string project = req.matches[1];
@@ -263,6 +270,7 @@ int serve(const std::map<std::string, std::string>& o) {
         json args = msg.contains("params") && msg["params"].contains("arguments") ? msg["params"]["arguments"] : json::object();
         std::string refused = mcp_refusal(service.access(), project, who, repo, tool, args);
         if (!refused.empty()) {
+          audit.error(refused);
           res.set_header("Mcp-Session-Id", sid);
           res.set_content(json{{"jsonrpc", "2.0"}, {"id", msg.value("id", json())},
                                {"result", {{"content", json::array({{{"type", "text"}, {"text", refused}}})}, {"isError", true}}}}
@@ -275,6 +283,7 @@ int serve(const std::map<std::string, std::string>& o) {
       json out;
       try {
         out = McpServer(repo).handle(msg);
+        if(out.value("/result/isError"_json_pointer,false))audit.error("MCP operation failed; see project trace");
         session["agent"] = repo.agent();
         backend->save_session(project + "/" + sid, session, now_seconds() + 7 * 24 * 3600);
         ws->save(repo.agent());
@@ -290,6 +299,7 @@ int serve(const std::map<std::string, std::string>& o) {
       }
       res.set_content(out.dump(), "application/json");
     } catch (std::exception& e) {
+      audit.error(e.what());
       res.status = 400;
       res.set_content(json{{"jsonrpc", "2.0"}, {"id", nullptr}, {"error", {{"code", -32603}, {"message", e.what()}}}}.dump(),
                       "application/json");
