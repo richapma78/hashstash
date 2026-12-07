@@ -12,4 +12,8 @@ nlohmann::json editor_save(Repo& repo, const std::string& file, const std::strin
                            const std::string& base, const std::string& code, const std::string& reason);
 nlohmann::json put_blob_text(Repo& repo, const std::string& file, const std::string& base,
                             const std::string& code, const std::string& reason);
+nlohmann::json import_file_payload(Repo& repo, const std::string& file, const std::string& base,
+                                  const std::string& content, const std::string& encoding,
+                                  const std::string& reason);
+nlohmann::json import_files_payload(Repo& repo, const nlohmann::json& files, const std::string& reason);
 }

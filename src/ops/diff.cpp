@@ -252,7 +252,22 @@ nlohmann::json diff_to_json(const Store& s, const NamespaceDiff& d, bool with_te
       return;
     }
     used += n;
-    j[key] = text;
+    if (is_utf8(text) && text.find('\0') == std::string::npos) {
+      j[key] = text;
+    } else {
+      // This is a byte preview, not a guessed character-set conversion.
+      // Escape backslashes too, so a literal "\\x96" cannot mimic byte 0x96.
+      static constexpr char hex[] = "0123456789ABCDEF";
+      std::string preview;
+      for (unsigned char c : text) {
+        if (c == '\\') preview += "\\\\";
+        else if (c == '\n' || c == '\t' || (c >= 0x20 && c <= 0x7e)) preview += char(c);
+        else { preview += "\\x"; preview += hex[c >> 4]; preview += hex[c & 15]; }
+      }
+      j[key] = preview;
+      j[std::string(key) + "_encoding"] = "escaped-bytes";
+      j[std::string(key) + "_base64"] = base64_encode(text);
+    }
   };
   nlohmann::json defs = nlohmann::json::array();
   for (auto& c : d.defs) {

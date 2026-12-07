@@ -214,4 +214,135 @@ json put_blob_text(Repo& repo, const std::string& file, const std::string& base,
   });
   return {{"file",file},{"hash",hash},{"namespace",repo.work_ns_hash()}};
 }
+
+    json import_file_payload(Repo& repo, const std::string& file, const std::string& base,
+                             const std::string& content, const std::string& encoding,
+                             const std::string& reason) {
+      check_editor_path(file);
+      if (trim(reason).empty()) throw std::runtime_error("a change reason is required");
+      constexpr size_t limit = 256ull * 1024 * 1024;
+      if (content.size() > ((limit + 2) / 3) * 4)
+        throw std::runtime_error("import payload exceeds 256 MiB decoded limit");
+      std::string bytes;
+      if (encoding == "base64") {
+        bytes = base64_decode(content);
+        if (base64_encode(bytes) != content) throw std::runtime_error("expected canonical base64");
+      } else if (encoding == "utf8") {
+        if (!is_utf8(content)) throw std::runtime_error("expected UTF-8 text");
+        bytes = content;
+      } else throw std::runtime_error("encoding is utf8 or base64");
+      if (bytes.size() > limit) throw std::runtime_error("import payload exceeds 256 MiB decoded limit");
+      Store& s = repo.store();
+      FileEntry entry;
+      s.transaction([&] {
+        Namespace ns = repo.work_ns(), previous = ns;
+        auto old = ns.files.find(file);
+        if (old == ns.files.end() ? !base.empty() : old->second.hash != base)
+          throw std::runtime_error("stored file changed; read its current hash before importing");
+        acquire_lock(repo, "file:" + file, file);
+        entry = store_file(s, file, bytes);
+        ns.files[file] = entry;
+        fix_lineage(s, ns, &previous);
+        repo.set_work_ns(ns, "import", reason);
+      });
+      return {{"file",file}, {"kind",entry.kind}, {"hash",entry.hash},
+              {"bytes",bytes.size()}, {"content_hash",hash_bytes("blob",bytes)},
+              {"namespace",repo.work_ns_hash()}};
+    }
+
+    static std::map<std::string, std::pair<std::string, std::string>> decode_import_batch(const json& files) {
+      constexpr size_t limit = 64ull * 1024 * 1024;
+      if (!files.is_array() || files.empty() || files.size() > 1000)
+        throw std::runtime_error("batch import requires 1 to 1000 files");
+      std::map<std::string, std::pair<std::string, std::string>> decoded;
+      size_t total = 0;
+      for (const auto& item : files) {
+        if (!item.is_object()) throw std::runtime_error("batch file must be an object");
+        for (const char* field : {"file", "base", "content", "encoding"})
+          if (!item.contains(field) || !item[field].is_string())
+            throw std::runtime_error(std::string("batch file requires string ") + field);
+        const auto& file = item["file"].get_ref<const std::string&>();
+        check_editor_path(file);
+        if (file.size() > 4096 || file.back() == '/' || file.find("//") != std::string::npos)
+          throw std::runtime_error("batch file must have a bounded canonical relative path");
+        if (decoded.count(file)) throw std::runtime_error("duplicate path in batch import: " + file);
+        const auto& content = item["content"].get_ref<const std::string&>();
+        if (content.size() > ((limit + 2) / 3) * 4)
+          throw std::runtime_error("batch import exceeds 64 MiB decoded limit");
+        std::string bytes;
+        if (item["encoding"] == "base64") {
+          bytes = base64_decode(content);
+          if (base64_encode(bytes) != content) throw std::runtime_error("expected canonical base64");
+        } else if (item["encoding"] == "utf8") {
+          if (!is_utf8(content)) throw std::runtime_error("expected UTF-8 text");
+          bytes = content;
+        } else throw std::runtime_error("encoding is utf8 or base64");
+        if (bytes.size() > limit - total) throw std::runtime_error("batch import exceeds 64 MiB decoded limit");
+        total += bytes.size();
+        decoded.emplace(file, std::make_pair(item["base"].get<std::string>(), std::move(bytes)));
+      }
+      // A file cannot also be a directory in a rendered batch.
+      for (auto it = decoded.begin(); it != decoded.end(); ++it) {
+        auto child = decoded.lower_bound(it->first + "/");
+        if (child != decoded.end() && starts_with(child->first, it->first + "/"))
+          throw std::runtime_error("file/directory collision in batch import");
+      }
+      return decoded;
+    }
+
+    static void check_import_batch_bases(const Namespace& ns,
+        const std::map<std::string, std::pair<std::string, std::string>>& files) {
+      for (const auto& [file, value] : files) {
+        auto old = ns.files.find(file);
+        if (old == ns.files.end() ? !value.first.empty() : old->second.hash != value.first)
+          throw std::runtime_error("stored file changed; read its current hash before importing: " + file);
+        for (size_t pos = file.find('/'); pos != std::string::npos; pos = file.find('/', pos + 1))
+          if (ns.files.count(file.substr(0, pos))) throw std::runtime_error("stored file/directory collision");
+        auto child = ns.files.lower_bound(file + "/");
+        if (child != ns.files.end() && starts_with(child->first, file + "/"))
+          throw std::runtime_error("stored file/directory collision");
+      }
+    }
+
+    json import_files_payload(Repo& repo, const json& files, const std::string& reason) {
+      if (trim(reason).empty() || reason.size() > 4096) throw std::runtime_error("a bounded change reason is required");
+      auto decoded = decode_import_batch(files);
+      check_import_batch_bases(repo.work_ns(), decoded);
+      std::vector<std::string> acquired;
+      json receipts = json::array();
+      size_t total = 0;
+      try {
+        for (const auto& [file, value] : decoded) {
+          std::string target = "file:" + file;
+          auto prior = lock_on(repo, target);
+          acquire_lock(repo, target, file);
+          if (!prior || prior->holder != repo.agent()) acquired.push_back(target);
+        }
+        Store& s = repo.store();
+        s.transaction([&] {
+          Namespace ns = repo.work_ns(), previous = ns;
+          check_import_batch_bases(ns, decoded);
+          for (const auto& [file, value] : decoded) {
+            FileEntry entry = store_file(s, file, value.second);
+            ns.files[file] = entry;
+            total += value.second.size();
+            receipts.push_back({{"file", file}, {"kind", entry.kind}, {"hash", entry.hash},
+                {"bytes", value.second.size()}, {"content_hash", hash_bytes("blob", value.second)}});
+          }
+          fix_lineage(s, ns, &previous);
+          repo.set_work_ns(ns, "import", reason);
+        });
+      } catch (...) {
+        auto original = std::current_exception();
+        size_t cleanup_failures = 0;
+        // Release only checkouts newly acquired by this batch, never prior ownership.
+        for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
+          try { release_lock(repo, *it); } catch (...) { ++cleanup_failures; }
+        }
+        if (cleanup_failures) throw std::runtime_error("batch import failed; namespace rolled back; some new checkouts could not be released and retain their leases");
+        std::rethrow_exception(original);
+      }
+      return {{"files", receipts}, {"count", receipts.size()}, {"bytes", total},
+              {"namespace", repo.work_ns_hash()}};
+    }
 }

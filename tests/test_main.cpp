@@ -1795,3 +1795,266 @@ TEST(overlapping_checkout_waits_and_grants) {
   }
   fs::remove_all(dir);
 }
+
+
+TEST(mcp_import_file_payload_roundtrip_and_guards) {
+  fs::path dir = temp_dir("mcp_import_file");
+  {
+    auto r = Repo::init(dir,"mcp-import");
+    r->set_agent("importer");
+    McpServer mcp(*r);
+    auto invoke = [&](const json& args) {
+      return mcp.handle({{"jsonrpc","2.0"},{"id",1},{"method","tools/call"},
+                        {"params",{{"name","hs_import_file"},{"arguments",args}}}})["result"];
+    };
+    json args = {{"file","calc.py"},{"base",""},{"encoding","utf8"},
+                 {"content","def add(a, b):\n    return a + b\n"},{"reason","external source import"}};
+    auto response = invoke(args);
+    CHECK(!response["isError"].get<bool>());
+    auto stored = json::parse(response["content"][0]["text"].get<std::string>());
+    CHECK(stored["kind"] == "file");
+    CHECK(editor_document(*r,"calc.py")["code"] == args["content"]);
+    CHECK(resolve_name(*r,"calc.py:add").kind == "function");
+    CHECK(!fs::exists(dir/"calc.py"));
+    Hash before = r->work_ns_hash();
+    args["content"] = "def add(a, b):\n    return 0\n";
+    CHECK(invoke(args)["isError"].get<bool>());
+    CHECK(r->work_ns_hash() == before);
+    args["base"] = stored["hash"];
+    r->set_agent("other");
+    CHECK(invoke(args)["isError"].get<bool>());
+    r->set_agent("importer");
+    CHECK(!invoke(args)["isError"].get<bool>());
+    CHECK(editor_document(*r,"calc.py")["code"] == args["content"]);
+    std::string binary("A\0B\xff",4);
+    json blob = {{"file","data/sample.bin"},{"base",""},{"encoding","base64"},
+                 {"content",base64_encode(binary)},{"reason","preserve binary artifact"}};
+    CHECK(!invoke(blob)["isError"].get<bool>());
+    auto entry=r->work_ns().files.at("data/sample.bin");
+    CHECK(entry.kind=="blob" && r->store().must_get(entry.hash).body==binary);
+    before=r->work_ns_hash();blob["file"]="data/bad.bin";blob["content"]="@@bad@@";
+    CHECK(invoke(blob)["isError"].get<bool>());CHECK(r->work_ns_hash()==before);
+    blob["content"]="";blob["file"]="../escape.bin";
+    CHECK(invoke(blob)["isError"].get<bool>());
+    blob["file"]=".hs/config.toml";CHECK(invoke(blob)["isError"].get<bool>());
+    blob["file"]="empty.bin";blob["reason"]="";CHECK(invoke(blob)["isError"].get<bool>());
+    blob["reason"]="empty file";CHECK(!invoke(blob)["isError"].get<bool>());
+    CHECK(r->store().must_get(r->work_ns().files.at("empty.bin").hash).body.empty());
+    bool listed=false;for(auto& tool:McpServer::tool_list())if(tool["name"]=="hs_import_file")listed=true;
+    CHECK(listed);
+  }
+  fs::remove_all(dir);
+}
+
+
+TEST(diff_json_preserves_legacy_source_bytes) {
+  fs::path dir = temp_dir("legacy_diff");
+  {
+    auto r = Repo::init(dir,"legacy-diff");
+    r->set_agent("legacy-review");
+    Namespace empty = r->work_ns();
+    std::string bytes = "# module "; bytes += char(0x96);
+    bytes += "\ndef calc():\n    # legacy "; bytes += char(0x96);
+    bytes += " literal \\x96\n    return 1\n";
+    import_file_payload(*r,"legacy.py","",base64_encode(bytes),"base64","external bytes");
+    Namespace added = r->work_ns();
+    auto entry = added.files.at("legacy.py");
+    auto check = [&](const Namespace& a, const Namespace& b) {
+      auto d = diff_namespaces(r->store(),a,b);
+      auto j = diff_to_json(r->store(),d,true);
+      CHECK(json::parse(j.dump()) == j);
+      size_t encoded = 0;
+      for (size_t i=0;i<d.defs.size();++i) {
+        auto [before,after] = change_texts(r->store(),d.defs[i]);
+        auto kind = d.defs[i].kind;
+        std::string key = kind=="added" ? "text" : kind=="removed" ? "removed_text" : "diff";
+        std::string expected = kind=="added" ? after : kind=="removed" ? before : unified_diff(before,after);
+        auto& row = j["definitions"][i];
+        if (!is_utf8(expected)) {
+          ++encoded;
+          CHECK(row[key+"_encoding"] == "escaped-bytes");
+          CHECK(base64_decode(row[key+"_base64"].get<std::string>()) == expected);
+          CHECK(row[key].get<std::string>().find("\\x96") != std::string::npos);
+          CHECK(row[key].get<std::string>().find("\\\\x96") != std::string::npos);
+        }
+      }
+      for (size_t i=0;i<d.module_changes.size();++i) {
+        auto [before,after] = change_texts(r->store(),d.module_changes[i]);
+        auto kind = d.module_changes[i].kind;
+        std::string key = kind=="added" ? "text" : kind=="removed" ? "removed_text" : "diff";
+        std::string expected = kind=="added" ? after : kind=="removed" ? before : unified_diff(before,after);
+        auto& row = j["module_code"][i];
+        if (!is_utf8(expected)) {
+          ++encoded;
+          CHECK(row[key+"_encoding"] == "escaped-bytes");
+          CHECK(base64_decode(row[key+"_base64"].get<std::string>()) == expected);
+        }
+      }
+      CHECK(encoded > 0);
+      auto capped = json::parse(diff_to_json(r->store(),d,true,1).dump());
+      if (d.defs.size()+d.module_changes.size()>1) CHECK(capped.contains("truncated"));
+    };
+    check(empty,added);
+    std::string changed = bytes; changed.replace(changed.find("return 1"),8,"return 2");
+    import_file_payload(*r,"legacy.py",entry.hash,base64_encode(changed),"base64","updated external bytes");
+    Namespace updated = r->work_ns();
+    check(added,updated);
+    check(updated,empty);
+    McpServer mcp(*r);
+    auto response = mcp.handle({{"jsonrpc","2.0"},{"id",1},{"method","tools/call"},
+      {"params",{{"name","hs_diff"},{"arguments",json::object()}}}})["result"];
+    CHECK(!response["isError"].get<bool>());
+    CHECK(json::parse(response["content"][0]["text"].get<std::string>()).contains("definitions"));
+    fs::path rendered = dir/"rendered";
+    render_to(*r,rendered);
+    CHECK(read_file(rendered/"legacy.py") == changed);
+    CHECK(added.files.at("legacy.py").hash == entry.hash);
+  }
+  fs::remove_all(dir);
+}
+
+
+TEST(diff_json_keeps_utf8_and_binary_summary) {
+  fs::path dir = temp_dir("diff_encoding");
+  {
+    auto r=Repo::init(dir,"diff-encoding");
+    r->set_agent("encoding-test");
+    Namespace empty=r->work_ns();
+    std::string unicode="Greek: \xce\xb1; literal \\x96\n";
+    put_blob_text(*r,"unicode.txt","",unicode,"valid UTF8");
+    auto j=diff_to_json(r->store(),diff_namespaces(r->store(),empty,r->work_ns()),true);
+    CHECK(j["module_code"][0]["text"]==unicode);
+    CHECK(!j["module_code"][0].contains("text_encoding"));
+    CHECK(json::parse(j.dump())==j);
+    std::string nul("A\0B",3);
+    import_file_payload(*r,"nul.txt","",base64_encode(nul),"base64","NUL bytes");
+    j=diff_to_json(r->store(),diff_namespaces(r->store(),empty,r->work_ns()),true);
+    CHECK(json::parse(j.dump())==j);
+    bool found=false;
+    for(auto& row:j["module_code"]) if(row["file"]=="nul.txt") {
+      found=true;
+      CHECK(!row.contains("text_encoding"));
+      CHECK(row["text"]=="(binary file, 3 bytes)\n");
+      CHECK(r->store().must_get(r->work_ns().files.at("nul.txt").hash).body==nul);
+    }
+    CHECK(found);
+  }
+  fs::remove_all(dir);
+}
+
+
+TEST(mcp_batch_import_roundtrip) {
+  fs::path dir = temp_dir("mcp_batch_roundtrip");
+  {
+    auto r = Repo::init(dir, "batch-import"); r->set_agent("batch-importer");
+    McpServer mcp(*r);
+    std::string source="def sample(x):\n    return x + 1\n", binary("A\0B\xff",4);
+    json files=json::array({
+      {{"file","calc.py"},{"base",""},{"content",source},{"encoding","utf8"}},
+      {{"file","frames/one.bin"},{"base",""},{"content",base64_encode(binary)},{"encoding","base64"}},
+      {{"file","notes.txt"},{"base",""},{"content","one\ntwo\n"},{"encoding","utf8"}}});
+    auto invoke=[&](const json& payload) { return mcp.handle({{"jsonrpc","2.0"},{"id",1},{"method","tools/call"},
+      {"params",{{"name","hs_import_files"},{"arguments",{{"files",payload},{"reason","external batch"}}}}}})["result"]; };
+    auto count=history(*r,100).size(); auto response=invoke(files);
+    CHECK(!response["isError"].get<bool>());
+    auto receipt=json::parse(response["content"][0]["text"].get<std::string>());
+    CHECK(receipt["count"]==3 && receipt["bytes"]==source.size()+binary.size()+8);
+    CHECK(history(*r,100).size()==count+1);
+    CHECK(receipt["namespace"]==r->work_ns_hash());
+    CHECK(resolve_name(*r,"calc.py:sample").kind=="function");
+    CHECK(editor_document(*r,"calc.py")["code"]==source);
+    for(const auto& row:receipt["files"]) CHECK(r->work_ns().files.at(row["file"].get<std::string>()).hash==row["hash"].get<std::string>());
+    render_to(*r,dir/"rendered");
+    CHECK(read_file(dir/"rendered/frames/one.bin")==binary);
+    CHECK(read_file(dir/"rendered/calc.py")==source);
+    CHECK(!fs::exists(dir/"calc.py"));
+    Hash before=r->work_ns_hash(); CHECK(invoke(files)["isError"].get<bool>()); CHECK(r->work_ns_hash()==before);
+    files[0]["base"]=r->work_ns().files.at("calc.py").hash; files[0]["content"]="def sample(x):\n    return x + 2\n";
+    CHECK(!invoke(json::array({files[0]}))["isError"].get<bool>());
+    CHECK(editor_document(*r,"calc.py")["code"]==files[0]["content"]);
+    bool listed=false;for(const auto& t:McpServer::tool_list()) if(t["name"]=="hs_import_files")listed=true;
+    CHECK(listed);
+  }
+  if(fs::weakly_canonical(dir).parent_path()!=fs::weakly_canonical(fs::temp_directory_path()) || !starts_with(to_generic(dir.filename()),"hs_test_mcp_batch_")) throw std::runtime_error("unsafe test cleanup");
+  fs::remove_all(dir);
+}
+
+TEST(mcp_batch_import_invalid_inputs_are_atomic) {
+  fs::path dir=temp_dir("mcp_batch_guards");
+  {
+    auto r=Repo::init(dir,"batch-guards");r->set_agent("importer");
+    json valid={{"file","first.bin"},{"base",""},{"content","AQI="},{"encoding","base64"}};
+    Hash before=r->work_ns_hash();auto count=history(*r,100).size();
+    auto reject=[&](const json& files) {
+      bool threw=false;try { import_files_payload(*r,files,"guard control"); } catch(const std::exception&) { threw=true; }
+      CHECK(threw);CHECK(r->work_ns_hash()==before);CHECK(history(*r,100).size()==count);CHECK(list_locks(*r).empty());
+    };
+    reject(json::array());reject(json::object());reject(json::array({valid,valid}));
+    for(const std::string& file:{"../escape",".hs/state","a//b","a/","C:/outside","./a","/absolute","a\\b"}) {
+      json bad=valid;bad["file"]=file;reject(json::array({valid,bad}));
+    }
+    for(const std::string& content:{"%%%","A===","AQI=\n","AR=="}) {
+      json bad=valid;bad["file"]="last.bin";bad["content"]=content;reject(json::array({valid,bad}));
+    }
+    json bad=valid;bad["file"]="last.bin";bad["base"]="stale";reject(json::array({valid,bad}));
+    bad["base"]="";bad["encoding"]="unknown";reject(json::array({valid,bad}));
+    bad["encoding"]="base64";bad["content"]=42;reject(json::array({valid,bad}));
+    bad=valid;bad["file"]="first.bin/child";reject(json::array({valid,bad}));
+    json many=json::array();for(int i=0;i<1001;++i){bad=valid;bad["file"]="f"+std::to_string(i);many.push_back(bad);}reject(many);
+    bool threw=false;try{import_files_payload(*r,json::array({valid}),"");}catch(const std::exception&){threw=true;}CHECK(threw);
+    CHECK(r->work_ns_hash()==before);
+  }
+  if(fs::weakly_canonical(dir).parent_path()!=fs::weakly_canonical(fs::temp_directory_path()) || !starts_with(to_generic(dir.filename()),"hs_test_mcp_batch_")) throw std::runtime_error("unsafe test cleanup");
+  fs::remove_all(dir);
+}
+
+TEST(mcp_batch_import_lock_rollback) {
+  fs::path dir=temp_dir("mcp_batch_locks");
+  {
+    auto r=Repo::init(dir,"batch-locks");r->set_agent("importer");
+    put_blob_text(*r,"a_owned.txt","","old","initial owned artifact");
+    r->set_agent("other");put_blob_text(*r,"z_locked.txt","","other","other-owned artifact");
+    auto ns=r->work_ns();r->set_agent("importer");
+    json files=json::array({
+      {{"file","a_owned.txt"},{"base",ns.files.at("a_owned.txt").hash},{"content","new"},{"encoding","utf8"}},
+      {{"file","b_new.txt"},{"base",""},{"content","new"},{"encoding","utf8"}},
+      {{"file","z_locked.txt"},{"base",ns.files.at("z_locked.txt").hash},{"content","new"},{"encoding","utf8"}}});
+    Hash before=r->work_ns_hash();bool threw=false;
+    try{import_files_payload(*r,files,"conflicting batch");}catch(const LockedError&){threw=true;}
+    CHECK(threw);CHECK(r->work_ns_hash()==before);CHECK(!lock_on(*r,"file:b_new.txt"));
+    CHECK(lock_on(*r,"file:a_owned.txt")->holder=="importer");CHECK(lock_on(*r,"file:z_locked.txt")->holder=="other");
+    CHECK(r->store().must_get(r->work_ns().files.at("a_owned.txt").hash).body=="old");
+    r->set_agent("other");release_lock(*r,"file:z_locked.txt");r->set_agent("importer");
+    CHECK(import_files_payload(*r,files,"retry after release")["count"]==3);
+    CHECK(r->store().must_get(r->work_ns().files.at("z_locked.txt").hash).body=="new");
+    json collision=json::array({{{"file","a_owned.txt/child"},{"base",""},{"content","x"},{"encoding","utf8"}}});
+    before=r->work_ns_hash();threw=false;
+    try{import_files_payload(*r,collision,"stored path collision");}catch(const std::exception&){threw=true;}
+    CHECK(threw);CHECK(r->work_ns_hash()==before);
+  }
+  if(fs::weakly_canonical(dir).parent_path()!=fs::weakly_canonical(fs::temp_directory_path()) || !starts_with(to_generic(dir.filename()),"hs_test_mcp_batch_")) throw std::runtime_error("unsafe test cleanup");
+  fs::remove_all(dir);
+}
+
+TEST(mcp_batch_import_capacity_and_single_history_step) {
+  fs::path dir=temp_dir("mcp_batch_capacity");
+  {
+    auto r=Repo::init(dir,"batch-capacity");r->set_agent("importer");
+    json files=json::array();
+    for(int i=0;i<1000;++i)files.push_back({{"file","frames/f"+std::to_string(i)+".bin"},{"base",""},{"content","sample"},{"encoding","utf8"}});
+    auto count=history(*r,100).size();auto result=import_files_payload(*r,files,"1000-frame capacity");
+    CHECK(result["count"]==1000 && result["bytes"]==6000);CHECK(history(*r,100).size()==count+1);
+    CHECK(r->work_ns().files.size()==1000);
+    constexpr size_t limit=64ull*1024*1024;
+    json big=json::array({{{"file","large.bin"},{"base",""},{"content",std::string(limit,'a')},{"encoding","utf8"}}});
+    Hash before=r->work_ns_hash();
+    big.push_back({{"file","overflow.bin"},{"base",""},{"content","x"},{"encoding","utf8"}});
+    bool threw=false;try{import_files_payload(*r,big,"aggregate overflow");}catch(const std::exception&){threw=true;}
+    CHECK(threw);CHECK(r->work_ns_hash()==before);CHECK(!lock_on(*r,"file:large.bin"));
+    big.erase(1);count=history(*r,100).size();result=import_files_payload(*r,big,"exact64MiB boundary");
+    CHECK(result["bytes"]==limit);CHECK(history(*r,100).size()==count+1);
+    CHECK(r->store().must_get(r->work_ns().files.at("large.bin").hash).body.size()==limit);
+  }
+  if(fs::weakly_canonical(dir).parent_path()!=fs::weakly_canonical(fs::temp_directory_path()) || !starts_with(to_generic(dir.filename()),"hs_test_mcp_batch_")) throw std::runtime_error("unsafe test cleanup");
+  fs::remove_all(dir);
+}

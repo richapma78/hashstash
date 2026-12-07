@@ -68,3 +68,17 @@ Logs exclude source bodies, tool arguments, raw subprocess commands, authorizati
 Each process log rotates at 2 MiB with three backups. Diagnostic retrieval returns at most 500 events from the 20 most recently modified log files. Logging failures never fail source operations.
 
 To investigate an issue, reproduce it once, capture `hs logs --limit 100`, and follow the failing `trace_id` through the local and hub logs. The end event contains the outcome and duration; nested events identify the failing store, build, network or publishing phase.
+
+## Legacy-byte diff previews
+
+JSON diff and review fields retain ordinary UTF-8 text unchanged. A text field
+containing invalid UTF-8 or NUL instead has an ASCII byte preview, a companion
+`<field>_encoding: "escaped-bytes"`, and exact `<field>_base64` bytes. Backslashes
+are doubled and non-printing/non-ASCII bytes use `\xHH`; newlines and tabs stay
+readable. This applies to added/removed definitions and unified/module diffs.
+The existing line budget still applies. No character set is guessed and source
+objects and their hashes are not altered by presentation. Decode the base64 field
+when exact diff bytes are needed.
+
+Whole-file binary summaries (files containing NUL) still use the existing byte-count
+summary before JSON formatting; the original binary remains in the store.

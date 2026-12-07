@@ -125,6 +125,16 @@ json McpServer::tool_list() {
       tool("hs_queue", "Authoritative holders and ordered waiting lists, highest priority then oldest.", {{"target", prop("string", "Optional lineage or fragment ID")}}),
       tool("hs_editor_checkout", "Acquire, queue for, or release a virtual document region.", {{"file",prop("string","Stored file path")},{"target",prop("string","Region ID")},{"action",prop("string","acquire | queue | release")}}, {"file","target","action"}),
       tool("hs_editor_save", "Save a checked-out region in the local store with an optimistic base hash.", {{"file",prop("string","Stored file path")},{"target",prop("string","Region ID")},{"base",prop("string","Full hash before editing")},{"code",prop("string","Updated region text")},{"reason",reason}}, {"file","target","base","code","reason"}),
+      tool("hs_import_files", "Atomically import1-1000 external files with one index update.64MiB aggregate decoded limit; current base hashes and whole-file ownership required; no server filesystem paths read.",
+           {{"files",{{"type","array"},{"minItems",1},{"maxItems",1000},{"items",{{"type","object"},
+             {"properties",{{"file",prop("string","Project-relative path")},{"base",prop("string","Current hash or empty for creation")},
+               {"content",prop("string","UTF8 text or canonical base64")},{"encoding",{{"type","string"},{"enum",{"utf8","base64"}}}}}},
+             {"required",{"file","base","content","encoding"}}}}}},{"reason",reason}}, {"files","reason"}),
+      tool("hs_import_file", "Import external source or artifact bytes into the store. Parsed languages use the same definition/index pipeline as CLI import. No server filesystem path is read. Updates require the current file hash and whole-file checkout; use region edits for ordinary development.",
+           {{"file",prop("string","Project-relative stored path")},{"base",prop("string","Current file hash; empty only for creation")},
+            {"content",prop("string","UTF-8 text or canonical base64, maximum 256 MiB decoded")},
+            {"encoding",{{"type","string"},{"enum",{"utf8","base64"}}}},{"reason",reason}},
+           {"file","base","content","encoding","reason"}),
       tool("hs_write_blob", "Store UTF-8 text for unparsed files, including docs and editor metadata, without importing disk files.", {{"file",prop("string","Stored file path")},{"base",prop("string","Current hash; empty for creation")},{"code",prop("string","Contents")},{"reason",reason}}, {"file","base","code","reason"}),
       tool("hs_status", "Branch, uncommitted changes, locks, verification state."),
       tool("hs_find", "Search definitions by words in names, signatures and docstrings.",
@@ -299,6 +309,8 @@ json McpServer::call_tool(const std::string& t, const json& a) {
   if (t == "hs_queue") return checkout_queues(r, a.value("target",""));
   if (t == "hs_editor_checkout") return editor_checkout(r,need_str(a,"file"),need_str(a,"target"),need_str(a,"action"));
   if (t == "hs_editor_save") return editor_save(r,need_str(a,"file"),need_str(a,"target"),need_str(a,"base"),a.value("code",""),need_str(a,"reason"));
+  if (t == "hs_import_files") return import_files_payload(r, a.at("files"), need_str(a,"reason"));
+  if (t == "hs_import_file") return import_file_payload(r,need_str(a,"file"),a.value("base",""),a.value("content",""),need_str(a,"encoding"),need_str(a,"reason"));
   if (t == "hs_write_blob") return put_blob_text(r,need_str(a,"file"),a.value("base",""),a.value("code",""),need_str(a,"reason"));
   if (t == "hs_status") {
     Store& s = r.store();
