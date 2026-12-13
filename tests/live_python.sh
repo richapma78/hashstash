@@ -5,6 +5,8 @@
 # and rendering back to files that pytest passes on.
 # Usage: tests/live_python.sh <hs.exe> <work dir> [hub url] [project]
 # Each run uses a new hub project (calc-<time>) unless one is given.
+# With HS_HUB_ROOT set to the hub's data folder, the project's locks last one
+# minute, and a lock running out and passing on is part of the walkthrough.
 # Needs: python with pytest; a hub (hshub serve) at the URL.
 set -u
 HS="$1"; W="$2"; URL="${3:-http://127.0.0.1:7420}"; PROJECT="${4:-calc-$(date +%s)}"
@@ -16,6 +18,8 @@ expect() { if ! eval "$1"; then echo "!!! FAILED: $2"; fails=$((fails + 1)); fi;
 cd "$W" || exit 1
 rm -rf calc-alice calc-bob calc-out
 curl -s -X POST "$URL/api/p/$PROJECT/create" -d '{}'; echo
+# How long a lock lasts is the hub's setting for the project; the hub reads it again when it changes.
+if [ -n "${HS_HUB_ROOT:-}" ]; then printf '\n[locks]\nminutes = 1\n' >> "$HS_HUB_ROOT/$PROJECT/.hs/config.toml"; fi
 
 mkdir calc-alice && cd calc-alice
 export HS_AGENT=alice
@@ -196,10 +200,10 @@ out=$("$HS" lock calc/ops.py:mul 2>&1); code=$?; echo "$out"
 expect '[[ $code == 5 && "$out" == *"position 1"* ]]' "alice is queued behind bob"
 cmd=$(echo "$out" | sed -n 's/.*Run `\(hs delay --retest-in [0-9]*\)[^`]*`.*/\1/p' | head -1)
 expect '[[ "$cmd" == "hs delay --retest-in "* ]]' "the answer names the delay to run"
-# Bob can no longer renew it, and is told so.
+# Bob's lock keeps the end it was given, and he is told who gets it next.
 cd "$W/calc-bob"; export HS_AGENT=bob
 out=$("$HS" lock calc/ops.py:mul); echo "$out"
-expect '[[ "$out" == *"will NOT be renewed: 1 other agent is waiting"* ]]' "a lock someone waits for is not renewed"
+expect '[[ "$out" == *"That time is fixed: nothing renews or extends it"* && "$out" == *"1 other agent is waiting for it"* ]]' "a lock is not renewed, and its holder is told who waits"
 # Alice waits with the delay she was given; it returns as soon as bob lets go.
 cd "$W/calc-alice"; export HS_AGENT=alice
 start=$(date +%s)
@@ -210,12 +214,43 @@ sleep 2
 wait $delay
 took=$(( $(date +%s) - start ))
 out=$(cat ../alice-delay.txt); echo "$out (after $took s)"
-expect '[[ "$out" == *"The lock is yours now"* && "$out" == *"Try again immediately"* && $took -lt 30 ]]' "the delay returns when the lock is handed over"
+expect '[[ "$out" == *"The lock is yours now: it was taken for you"* && "$out" == *"Try again immediately"* && $took -lt 30 ]]' "the delay returns when the lock is handed over, and has taken it"
 out=$("$HS" lock calc/ops.py:mul); echo "$out"
-expect '[[ "$out" == *"Locked calc/ops.py:mul"* ]]' "alice takes the lock she was handed"
+expect '[[ "$out" == *"Locked calc/ops.py:mul"* && "$out" == *"Key: lk_"* ]]' "alice has the lock she was handed, and gets its key"
 out=$("$HS" delay --retest-in 1); echo "$out"
 expect '[[ "$out" == *"The time is up. Try again immediately"* ]]' "a plain delay waits its time out"
 run unlock calc/ops.py:mul
+
+if [ -n "${HS_HUB_ROOT:-}" ]; then
+echo; echo "=== a lock lasts its minute and no longer: it runs out and passes on"
+# seconds_of / key_of: what "hs lock" printed.
+seconds_of() { echo "$1" | sed -n 's/^Locked .* for \([0-9]*\) seconds.*/\1/p' | head -1; }
+key_of() { echo "$1" | sed -n 's/.*Key: \(lk_[a-z0-9]*\).*/\1/p' | head -1; }
+cd "$W/calc-bob"; export HS_AGENT=bob
+out=$("$HS" lock calc/ops.py:add); echo "$out"
+left=$(seconds_of "$out"); key=$(key_of "$out")
+expect '[[ -n "$left" && "$left" -gt 50 && "$left" -le 60 ]]' "the lock lasts the one minute set on the hub"
+sleep 3
+out=$("$HS" lock calc/ops.py:add); echo "$out"
+expect '[[ "$(key_of "$out")" == "$key" && "$(seconds_of "$out")" -lt "$left" ]]' "locking it again gives the same key and no more time"
+cd "$W/calc-alice"; export HS_AGENT=alice
+out=$("$HS" lock calc/ops.py:add 2>&1); code=$?; echo "$out"
+expect '[[ $code == 5 && "$out" == *"A lock is never extended, so you wait at most"* ]]' "alice is queued, and told the longest she can wait"
+start=$(date +%s)
+out=$("$HS" delay --retest-in 120 --lock calc/ops.py:add); echo "$out"
+took=$(( $(date +%s) - start ))
+echo "(the delay took $took s)"
+expect '[[ "$out" == *"The lock is yours now: it was taken for you"* && $took -ge 30 && $took -le 80 ]]' "bob's lock ran out after its minute, and the delay took it for alice"
+out=$("$HS" lock calc/ops.py:add); echo "$out"
+expect '[[ "$out" == *"Locked calc/ops.py:add"* && "$(key_of "$out")" != "$key" && "$(seconds_of "$out")" -gt 30 ]]' "alice holds it for her own minute, with a new key"
+cd "$W/calc-bob"; export HS_AGENT=bob
+out=$("$HS" lock calc/ops.py:add 2>&1); code=$?; echo "$out"
+expect '[[ $code == 5 && "$out" == *"locked by alice"* ]]' "bob, whose time ran out, is behind alice now"
+rid=$("$HS" requests --json | python -c "import json,sys; print([r['id'] for r in json.load(sys.stdin) if r['kind']=='lock'][0])")
+run request cancel "$rid"
+cd "$W/calc-alice"; export HS_AGENT=alice
+run unlock calc/ops.py:add
+fi
 
 echo; echo "=== two agents in one store: a commit takes only what its agent wrote"
 cd "$W"; rm -rf calc-shared calc-shared-head; mkdir calc-shared && cd calc-shared

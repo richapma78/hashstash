@@ -1,10 +1,12 @@
 #pragma once
 // Hard, leased locks on definitions (by lineage id) or fragments (by crumb id).
 // A lock blocks every other agent from changing the target until it is
-// released or expires. Any action by the holder renews its locks - unless
-// another agent is queued for the lock: then it is not renewed, runs out at
-// the time its holder was last told, and goes to the first in the queue. A
-// holder that wants it again locks it again, from the back of the queue.
+// released or its time is up. It lasts a fixed time from the moment it is
+// taken ([locks] minutes where the locks are kept: the hub's setting for the
+// project, or this store's without a hub), and nothing renews or extends it:
+// the end its holder is told is the end. Then it goes to the first in the
+// queue, if there is one. A holder that wants it again locks it again - at
+// once when nobody is waiting, otherwise from the back of the queue.
 // Every lock is taken for a work item (the agent's current one; an ad-hoc one
 // is made if it has none), so others can see what the lock is for.
 //
@@ -13,7 +15,7 @@
 // (the hub's own workspace), only there. Releasing a lock hands it to the
 // first request queued on it (see ops/coord.h).
 //
-// Writing under a lock. Taking a lock gives its key, how long the lease lasts
+// Writing under a lock. Taking a lock gives its key, how long it lasts
 // and the text as it is now. A write must present that key and the original
 // text it was based on (require_lock_key, require_original_text in ops/edit.h).
 // A write that can't: someone else holds the lock, the lease ran out, the key
@@ -22,7 +24,8 @@
 // as it is then, and merge its change into it. An agent that finds a lock
 // taken is queued for it and told how long to wait (queue_for_lock); it waits
 // by running "hs delay --retest-in <seconds>", which returns when the time is
-// up, or sooner once the lock is the agent's, and then tries again.
+// up, or sooner once the lock is handed to the agent - the delay takes it for
+// the agent then, so its turn can't pass while it waits - and then tries again.
 #include <nlohmann/json.hpp>
 
 #include <optional>
@@ -55,8 +58,9 @@ struct LockedError : std::runtime_error {
 };
 
 // Throws LockedError if another agent holds an unexpired lock on target.
-// Taking a lock the agent already holds keeps its key, and renews it unless
-// another agent is queued for it (the lock returned says: waiting, expires).
+// Taking a lock the agent already holds changes nothing: the same key, the
+// same end (the lock returned says: waiting, expires). Taking one handed over
+// from the queue starts its time.
 // hub_head, if given, receives the hub's head of the current branch when the
 // project has a hub ("" otherwise): a head this store lacks means the text
 // here may be behind.
@@ -68,8 +72,6 @@ std::optional<LockInfo> lock_on(Repo& repo, const std::string& target);  // unex
 std::vector<LockInfo> list_locks(Repo& repo);                             // unexpired only
 // Nullopt if the current agent may change target, else the blocking lock.
 std::optional<LockInfo> blocking_lock(Repo& repo, const std::string& target);
-// Renews the agent's locks, except those another agent is queued for.
-void renew_locks(Repo& repo);
 
 // Called on every acquire/release so a configured hub takes the lock too
 // (set by the sync module). Throws to refuse.
@@ -95,23 +97,23 @@ inline constexpr const char* kReleaseOnPush = "(push)";
 
 // ---- keys, waiting and refused writes ---------------------------------------
 
-// The key of this hold of a lock. It stays the same while the holder renews
-// the lease and changes when the lock is lost and taken again, so an agent
-// whose lease ran out can't write with the key it was given. It marks the
+// The key of this hold of a lock. It stays the same for as long as the hold
+// lasts and changes when the lock is lost and taken again, so an agent whose
+// time ran out can't write with the key it was given. It marks the
 // hold; who may hold a lock is still settled by the agent's identity (and its
 // access key on a hub with keys).
 std::string lock_key(const LockInfo& l);
 long long lock_seconds_left(const LockInfo& l);  // 0 once it has run out
 
-// What the holder is told when it gets a lock: how long the lease lasts, that
-// the change must be made and written within that time, and - when others are
-// queued for it - that it will not be renewed.
+// What the holder is told when it gets a lock: how long it lasts, that the
+// time is fixed, that the change must be made and written within it, and who
+// gets the lock next when others are queued for it.
 std::string lock_terms(Repo& repo, const LockInfo& l);
 
 // The locks as the authority has them now: the hub when the project has one
 // (this store's copy is brought up to date; if the hub can't be reached, the
-// copy is what is returned), otherwise this store. Leases that ran out are
-// handed to whoever queued for them first. hub_head: as for acquire_lock.
+// copy is what is returned), otherwise this store. Locks whose time ran out
+// are handed to whoever queued for them first. hub_head: as for acquire_lock.
 std::vector<LockInfo> current_locks(Repo& repo, std::string* hub_head = nullptr);
 
 // "hs delay --retest-in <seconds>": the command an agent runs to wait, then
@@ -122,7 +124,8 @@ std::string delay_command(long long seconds);
 std::string delay_command(Repo& repo, long long seconds, const std::string& lock);
 
 // For "hs delay": whose turn it is on the lock on target (name: what it was
-// locked as, for locks on regions that contain it or lie inside it).
+// locked as, for locks on regions that contain it or lie inside it). mine:
+// the agent holds it, or it was handed to the agent and waits to be taken.
 enum class LockTurn { waiting, mine, free };
 LockTurn lock_turn(Repo& repo, const std::string& target, const std::string& name);
 
@@ -151,6 +154,7 @@ struct LockWait {
   long long estimate_seconds = 0;  // held_seconds_left + one lock period for each request ahead
   long long retest_in = 0;         // how long to wait before trying again
   long long claim_seconds = 0;     // how long it has to take the lock once it is handed over
+  bool watches = false;            // the delay looks at the lock, and takes it when it is handed over
   std::string command;             // delay_command(repo, retest_in, what it waits for)
   // The instruction for the agent; retry is what to do when the delay returns.
   std::string instructions(const std::string& retry) const;
@@ -158,12 +162,12 @@ struct LockWait {
 };
 // Queues the current agent for the lock on target (asking again keeps its
 // place) and works out how long to wait at most: what is left on the lock in
-// the way - it is not renewed from now on - plus one lock period for every
-// request in front (and the time each of them has to take it). One delay is
-// never longer than [locks] max_delay seconds (default: one lock period),
-// since by then the queue has moved; the agent tries again and is given the
-// rest. A lock handed to the agent must be taken ([locks] claim_seconds) or it
-// passes on: a delay that can't watch for that is kept to half that time.
+// the way - a lock is never extended - plus one lock period for every request
+// in front (and the time each of them has to take it). One delay is never
+// longer than [locks] max_delay seconds (default 240: a shell tool call does
+// not run much longer); the agent tries again and is given the rest. A lock
+// handed to the agent must be taken (claim_seconds) or it passes on: a delay
+// that watches the lock takes it; one that can't is kept to half that time.
 // Throws if the lock was released meanwhile: take it instead.
 LockWait queue_for_lock(Repo& repo, const std::string& target, const std::string& name, const LockInfo& held);
 

@@ -49,14 +49,13 @@ void add_lock_terms(Repo& repo, json& out, const LockInfo& held) {
   out["expires_in_seconds"] = lock_seconds_left(held);
   out["until"] = format_time(held.expires);
   out["waiting"] = held.waiting;        // other agents queued for it
-  out["renewable"] = held.waiting == 0;  // a lock others wait for is not renewed
   out["terms"] = lock_terms(repo, held);
 }
 // After a write under a lock others are queued for: say so, with the time left.
 json with_waiting(Repo& repo, json out, const LockInfo& held) {
   if (held.waiting > 0)
     out["lock"] = {{"waiting", held.waiting}, {"expires_in_seconds", lock_seconds_left(held)},
-                   {"until", format_time(held.expires)}, {"renewable", false}, {"note", lock_terms(repo, held)}};
+                   {"until", format_time(held.expires)}, {"note", lock_terms(repo, held)}};
   return out;
 }
 }

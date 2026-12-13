@@ -190,7 +190,7 @@ async function activate(context) {
         throw e;
       }
       if(held.waiting>0)vscode.window.showWarningMessage(held.waiting+' other agent(s) are waiting for '+d.name+
-        ': the checkout is not renewed and runs out at '+held.until+'. Commit before then.');
+        ': the checkout runs out at '+held.until+' and is not extended. Commit before then.');
       c.documents.delete(d.file);
       const doc=await read(c,d.file),region=doc.regions.find(r=>r.target===d.target);
       if(!region)throw new Error('Saved region changed identity; reopen it from the source view');
@@ -210,7 +210,7 @@ async function activate(context) {
     const doc=await read(c,s.file),region=doc.regions.find(r=>r.target===s.region.target);
     if(!region)throw new Error('Region moved; refresh and select it again');
     if(held.waiting>0)vscode.window.showWarningMessage(held.waiting+' other agent(s) are waiting for '+region.label+
-      ': your checkout is not renewed and runs out at '+held.until+'.');
+      ': your checkout runs out at '+held.until+' and is not extended.');
     const uri=vscode.Uri.from({scheme:'hashstash-edit',authority:c.id,
       path:'/'+region.target+path.posix.extname(s.file)});
     if(!drafts.has(uri.toString())) {
@@ -243,7 +243,7 @@ async function activate(context) {
     const result=await c.client.call('hs_editor_checkout',{file:s.file,target:s.region.target,action});
     await refresh(c);
     if(action==='queue')vscode.window.showInformationMessage('Queued for '+s.region.label+
-      (result.wait?': position '+result.wait.position+', at most '+result.wait.estimated_wait_seconds+' seconds (the holder cannot renew it while you wait).':'.')+
+      (result.wait?': position '+result.wait.position+', at most '+result.wait.estimated_wait_seconds+' seconds (a checkout is never extended).':'.')+
       ' The Checkouts view shows your position.');
     return result;
   }

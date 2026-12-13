@@ -312,12 +312,21 @@ so they follow renames, roll back with history and sync with pushes.
 * Locks are held per **lineage ID**, or per fragment ID inside a big definition.
 * They are **hard**: the hub refuses pushes that change a definition someone else
   has locked. A local store enforces its own locks the same way.
-* They are **leases**: each lock expires (default 15 minutes) unless renewed, so a
-  crashed agent can't hold code forever. Any activity by the holder renews it -
-  **unless another agent is queued for it**. Then it is not renewed, by activity or
-  by locking it again: it runs out at the time its holder was last told and goes to
-  the first in the queue. The rule is applied where the lock is decided (the
-  coordination: the hub, or the local store), in the same transaction as the acquire.
+* They last a **fixed time**: `[locks] minutes` (default 5) from the moment a lock
+  is taken, so a crashed agent can't hold code forever. Once taken, a lock stays its
+  holder's until that time unless it is released earlier, and **nothing renews or
+  extends it**: not activity, not a write under it, not locking it again (which
+  gives the same key and the same end). The time an agent is told is the real end.
+  When it is up the lock goes to the first in the queue; a holder that still needs
+  it locks it again, at once while nobody is waiting and otherwise from the back of
+  the queue. So the window has to cover write, verify, commit and push.
+* The time is set **where the lock is decided**: the hub's copy of the project
+  (`<hub data>/<project>/.hs/config.toml`) when there is a hub, the local store
+  otherwise. A client's own `[locks] minutes` plays no part on a hub project, and the
+  hub does not use a time a client asks for. The hub reads the setting again whenever
+  the file changes, so the window can be tuned without a restart; a lock already
+  taken keeps the end it was given. Clients ask the hub for its times (`lock_times`)
+  to work out how long a queue can take.
 * `hs lock`, `hs unlock` and `hs locks` (list), with matching MCP tools.
 * Opening a definition for editing (`hs edit`, MCP `hs_lock`) takes its lock.
   Edits happen in the local store; syncing with a hub carries the locks with it.
@@ -332,9 +341,9 @@ so they follow renames, roll back with history and sync with pushes.
 
 * Taking a lock returns its **key**, the seconds until it expires, and the **original
   text** as it is now. The key marks this hold of the lock: it is derived from the
-  target, the holder and the time the lock was taken, so it stays the same through
-  renewals and changes when the lock is lost and taken again. Nothing is added to
-  the store format for it.
+  target, the holder and the time the lock was taken, so it stays the same for as
+  long as the hold lasts and changes when the lock is lost and taken again. Nothing
+  is added to the store format for it.
 * Every write (`hs_edit_def`, `hs_delete_def`, `hs_editor_save`, `hs_write_blob` on
   an existing file, and each section `hs update` stores) presents the key and the
   original text it was based on. It is refused, and nothing is stored, unless the
@@ -348,13 +357,21 @@ so they follow renames, roll back with history and sync with pushes.
   old version over newer text.
 * **Waiting.** An agent that finds a lock taken is queued for it (one lock request
   per agent and target; asking again keeps the place) and told its position, the
-  longest it can wait, and the command `hs delay --retest-in <seconds> --lock <name>
-  --agent <agent> --project <store>`. The delay returns when the time is up, or
-  sooner once the lock is the agent's or free.
-* **Handing over.** A lock handed to a queued agent is not yet taken. The agent has
-  `[locks] claim_seconds` (default 120) to lock it, which starts its lease; if it
-  does not, the lock passes to the next in the queue. A holder whose lock ran out
-  locks again from the back of the queue and merges into the text as it is then.
+  longest it can wait (what is left on the lock, which is never extended, plus one
+  window and claim time for each request ahead), and the command `hs delay
+  --retest-in <seconds> --lock <name> --agent <agent> --project <store>`. The delay
+  returns when the time is up, or sooner once the lock is handed to the agent or
+  free. One delay is at most `[locks] max_delay` seconds (default 240, since a shell
+  tool call does not run much longer); the agent keeps its place and is given the
+  rest when it tries again.
+* **Handing over.** A lock handed to a queued agent is an offer, not yet taken: its
+  window starts when the agent takes it. A running `hs delay` that watches the lock
+  takes it for the agent the moment it is handed over, so an agent that is waiting
+  cannot lose its turn. Otherwise the agent has `[locks] claim_seconds` (default
+  120) to lock it; if it does not, the lock passes to the next in the queue, so an
+  agent that queued and went away does not hold the others up. A holder whose lock
+  ran out locks again from the back of the queue and merges into the text as it is
+  then.
 
 ### Work items, requests and events
 
@@ -377,7 +394,7 @@ lock is the thing to avoid, so locks carry intent and agents queue work, not the
   hub, or the commit itself when there is no hub), and the requester is told, with
   the commit to pull.
 * **Lock requests.** `hs request <name> --lock` queues for the lock. When it is released,
-  or its lease runs out, it goes to the first queued request (highest priority, then
+  or its time runs out, it goes to the first queued request (highest priority, then
   oldest). A lock released while change requests are still open goes to the first
   requester ("returned"), and the remaining requests now wait on the new holder, so
   nothing stalls on an agent that went away.

@@ -156,8 +156,7 @@ void remote_lock_hook(Repo& repo, const LockInfo& l, bool acquire, bool force) {
     t = owned.get();
   }
   if (acquire) {
-    json r = t->call("lock", {{"target", l.target}, {"name", l.name}, {"agent", l.holder}, {"work", l.work},
-                              {"minutes", repo.config().lock_minutes}});
+    json r = t->call("lock", {{"target", l.target}, {"name", l.name}, {"agent", l.holder}, {"work", l.work}});
     if (!r.value("ok", false)) {
       LockRec b = LockRec::from_json(r["held_by"]);
       throw LockedError(l.name, LockInfo{b.target, b.name, b.holder, b.work, b.acquired, b.expires});

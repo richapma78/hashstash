@@ -405,10 +405,12 @@ json HubService::handle_op(const std::string& project, const std::string& op, co
     return {{"reports", all}};
   }
   if (op == "lock") {
-    long long minutes = req.value("minutes", 15);
+    // How long it lasts is this project's setting here, whatever the client asks for.
     long long now = now_seconds();
-    LockRec l{req.at("target"), req.value("name", ""), req.at("agent"), req.value("work", ""), now, now + 60 * minutes};
+    LockRec l{req.at("target"), req.value("name", ""), req.at("agent"), req.value("work", ""), now, 0};
     if (auto b = p->coord().acquire(l)) return {{"ok", false}, {"held_by", lock_json(*b)}};
+    for (auto& held : p->coord().locks())
+      if (held.target == l.target && held.holder == l.holder) l = held;
     return {{"ok", true}, {"lock", lock_json(l)}};
   }
   if (op == "unlock")

@@ -158,8 +158,14 @@ WorkItem read_work(Stmt& st) {
 
 class SqlCoordination : public Coordination {
  public:
-  SqlCoordination(Store& s, int lease, int claim)
-      : s_(s), lease_(lease > 0 ? lease : 15), claim_(claim > 0 ? claim : 120) {}
+  SqlCoordination(Store& s, std::function<LockTimes()> times) : s_(s), times_(std::move(times)) {}
+
+  LockTimes lock_times() override {
+    LockTimes t = times_ ? times_() : LockTimes{};
+    if (t.minutes <= 0) t.minutes = LockTimes{}.minutes;
+    if (t.claim_seconds <= 0) t.claim_seconds = LockTimes{}.claim_seconds;
+    return t;
+  }
 
   std::vector<LockRec> locks() override {
     sweep();
@@ -180,20 +186,18 @@ class SqlCoordination : public Coordination {
         return;
       }
       long long now = now_seconds();
-      long long until = l.expires ? l.expires : now + 60LL * lease_;
-      // Its holder renews it - unless another agent is queued for it: then it
-      // keeps the time it has left and goes to the first in the queue after.
-      // One handed over from the queue and not yet taken (acquired = 0) is
-      // taken by this: its lease starts now, whoever else is waiting.
-      if (auto cur = lock_on(l.target); cur && cur->holder == l.holder && cur->acquired != 0)
-        until = waiting_for(l.target, cur->name, l.holder) > 0 ? cur->expires : std::max(until, cur->expires);
+      // One window from the moment it is taken, by this store's clock. A lock
+      // its holder already has keeps the end it was given: nothing extends
+      // it. One handed over from the queue and not yet taken (acquired = 0)
+      // is taken by this, and its window starts now.
+      long long until = now + 60LL * lock_times().minutes;
+      if (auto cur = lock_on(l.target); cur && cur->holder == l.holder && cur->acquired != 0) until = cur->expires;
       Stmt up(s_.db(),
               "INSERT INTO lock(target, name, holder, acquired, expires, work) VALUES (?, ?, ?, ?, ?, ?) "
               "ON CONFLICT(target) DO UPDATE SET name = excluded.name, holder = excluded.holder, "
               "acquired = CASE WHEN lock.acquired = 0 THEN excluded.acquired ELSE lock.acquired END, "
               "expires = excluded.expires, work = excluded.work, origin = ''");
-      up.bind(1, l.target).bind(2, l.name).bind(3, l.holder).bind(4, l.acquired ? l.acquired : now)
-          .bind(5, until).bind(6, l.work).run();
+      up.bind(1, l.target).bind(2, l.name).bind(3, l.holder).bind(4, now).bind(5, until).bind(6, l.work).run();
     });
     return blocked;
   }
@@ -221,11 +225,11 @@ class SqlCoordination : public Coordination {
         LockRec r = l;
         r.holder = holder;
         // One this holder no longer has here (it ran out, or was never taken
-        // here) is a new hold: a new lease, and a new key. One handed to it
-        // from the queue is taken only by asking for it.
+        // here) is a new hold: a new window, and a new key. One it still has
+        // keeps its end. One handed to it from the queue is taken only by
+        // asking for it.
         auto cur = lock_on(r.target);
         if (cur && cur->holder == holder && cur->acquired == 0) continue;
-        if (!cur || cur->holder != holder) r.acquired = 0, r.expires = 0;
         acquire(r);  // a lock someone else took meanwhile stays theirs
       }
     });
@@ -336,7 +340,7 @@ class SqlCoordination : public Coordination {
       r.created = r.updated = now_seconds();
       insert_request(r);
       json news = {{"request", r.to_json()}};
-      if (r.kind == "lock") news["lock_expires"] = l->expires;  // from now on it is not renewed
+      if (r.kind == "lock") news["lock_expires"] = l->expires;  // when the lock passes on, at the latest
       emit(r.holder, r.holder_work, "request_new", news);
     });
     return r;
@@ -509,7 +513,7 @@ class SqlCoordination : public Coordination {
   }
 
   // Other agents queued for the lock on target: a lock request on it, or on a
-  // region that overlaps it. While there are any, its holder can't renew it.
+  // region that overlaps it.
   int waiting_for(const std::string& target, const std::string& name, const std::string& holder) {
     Stmt st(s_.db(), "SELECT target, name FROM request WHERE kind = 'lock' AND status IN ('open','accepted') "
                      "AND requester != ?");
@@ -568,21 +572,23 @@ class SqlCoordination : public Coordination {
     for(auto& next:waiting) {
       if(!next.is_open()||lock_on(next.target)||conflicting_lock(next.target,next.name,next.requester))continue;
       long long now=now_seconds();
+      long long claim=lock_times().claim_seconds;
       Stmt up(s_.db(),"INSERT INTO lock(target,name,holder,acquired,expires,work) VALUES (?,?,?,?,?,?) "
         "ON CONFLICT(target) DO UPDATE SET name=excluded.name,holder=excluded.holder,"
         "acquired=excluded.acquired,expires=excluded.expires,work=excluded.work,origin=''");
-      // Not taken yet (acquired 0): the requester has the claim time to take
-      // it, which starts its lease; if it does not, the next in the queue gets it.
+      // An offer, not taken yet (acquired 0): the requester has the claim time
+      // to take it, which starts its window; if it does not, the next in the
+      // queue gets it.
       up.bind(1,next.target).bind(2,next.name).bind(3,next.requester).bind(4,0LL)
-        .bind(5,now+claim_).bind(6,next.requester_work).run();
+        .bind(5,now+claim).bind(6,next.requester_work).run();
       std::string previous=next.holder;
       set_status(next,next.kind=="lock"?"granted":"returned",
         next.kind=="lock"?"":previous+" released the lock without making the change","");
       emit(next.requester,next.requester_work,"lock_granted",
         {{"request",next.to_json()},
-         {"lock",LockRec{next.target,next.name,next.requester,next.requester_work,0,now+claim_}.to_json()},
-         {"note","your turn: lock it now (hs_lock, or hs lock) to take it. If you do not within "+
-                 std::to_string(claim_)+" seconds it passes to the next in the queue"}});
+         {"lock",LockRec{next.target,next.name,next.requester,next.requester_work,0,now+claim}.to_json()},
+         {"note","your turn: lock it now (hs_lock, or hs lock) to take it; its time starts when you do. If you "
+                 "do not within "+std::to_string(claim)+" seconds it passes to the next in the queue"}});
       for(auto& r:waiting) {
         if(!r.is_open()||!(r.target==next.target||checkout_names_overlap(r.name,next.name)))continue;
         r.holder=next.requester;r.holder_work=next.requester_work;r.status="open";r.updated=now;
@@ -605,8 +611,7 @@ class SqlCoordination : public Coordination {
   }
 
   Store& s_;
-  int lease_;  // minutes a lock lasts once taken
-  int claim_;  // seconds a queued requester has to take a lock handed to it
+  std::function<LockTimes()> times_;  // see lock_times
 };
 
 // ---- Hub implementation: every call is one hub request -----------------------
@@ -633,6 +638,17 @@ class HubCoordination : public Coordination {
     json k = json::array();
     for (auto& l : keep) k.push_back(l.to_json());
     call("sync_locks", {{"holder", holder}, {"keep", k}});
+  }
+  LockTimes lock_times() override {
+    LockTimes t;
+    try {
+      json r = call("lock_times", {});
+      t.minutes = r.value("minutes", t.minutes);
+      t.claim_seconds = r.value("claim_seconds", t.claim_seconds);
+    } catch (std::exception&) {
+      // a hub that does not say (an older one), or one that can't be reached: the usual times
+    }
+    return t;
   }
   WorkItem put_work(const WorkItem& w) override { return WorkItem::from_json(call("put_work", {{"work", w.to_json()}})["work"]); }
   std::optional<WorkItem> work(const std::string& id) override {
@@ -708,8 +724,12 @@ class HubCoordination : public Coordination {
 
 }  // namespace
 
-std::unique_ptr<Coordination> sql_coordination(Store& s, int lease_minutes, int claim_seconds) {
-  return std::make_unique<SqlCoordination>(s, lease_minutes, claim_seconds);
+std::unique_ptr<Coordination> sql_coordination(Store& s, int lock_minutes, int claim_seconds) {
+  return std::make_unique<SqlCoordination>(s, [=] { return LockTimes{lock_minutes, claim_seconds}; });
+}
+
+std::unique_ptr<Coordination> sql_coordination(Store& s, std::function<LockTimes()> times) {
+  return std::make_unique<SqlCoordination>(s, std::move(times));
 }
 
 std::unique_ptr<Coordination> hub_coordination(HubTransport& t, std::unique_ptr<HubTransport> owned) {
@@ -719,19 +739,16 @@ std::unique_ptr<Coordination> hub_coordination(HubTransport& t, std::unique_ptr<
 json coord_dispatch(Coordination& c, const json& q) {
   std::string m = q.value("method", "");
   if (m == "renew") {
-    int renewed = 0;
+    // From clients that still ask: a lock is not renewed. The holder's locks
+    // as they are, so its own copy matches.
     std::string holder = q.at("holder");
-    long long until = now_seconds() + 60LL * std::max(1, q.value("minutes",15));
-    for (auto l : c.locks()) if (l.holder == holder) {
-      if (l.waiting > 0) continue;  // others are queued for it: it keeps the time it has
-      if (l.acquired == 0) continue;  // handed over, not taken yet: only asking for it takes it
-      l.expires = until;
-      if (!c.acquire(l)) ++renewed;
-    }
-    // The holder's locks as they are now, so its own copy matches.
     json mine = json::array();
     for (auto& l : c.locks()) if (l.holder == holder) mine.push_back(l.to_json());
-    return {{"renewed",renewed},{"locks",mine}};
+    return {{"renewed",0},{"locks",mine}};
+  }
+  if (m == "lock_times") {
+    LockTimes t = c.lock_times();
+    return {{"minutes", t.minutes}, {"claim_seconds", t.claim_seconds}};
   }
   if (m == "locks") {
     json out = json::array();

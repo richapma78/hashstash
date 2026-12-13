@@ -80,22 +80,18 @@ static std::string agents(int n) { return std::to_string(n) + (n == 1 ? " other 
 std::string lock_terms(Repo& repo, const LockInfo& l) {
   std::string left = std::to_string(lock_seconds_left(l));
   bool hub = !repo.coordination_override() && coordinated_by_hub(repo);
+  std::string o = "You hold this lock for " + left + " more seconds (until " + format_time(l.expires) + "). That "
+                  "time is fixed: nothing renews or extends it, and when it is up the lock ends and this key stops "
+                  "working. Write your change within that time, with this key and the original text, then " +
+                  (hub ? "verify, commit and push it (the push passes the lock on with your change; unlocking passes "
+                         "it on without)."
+                       : "verify and commit it (committing, or unlocking, lets the lock go at once).");
   if (l.waiting > 0)
-    return "You hold this lock for " + left + " more seconds (until " + format_time(l.expires) + ") and it will NOT be "
-           "renewed: " + agents(l.waiting) + " waiting for it. Write your change now, with this key and the original "
-           "text, then " +
-           (hub ? "verify, commit and push it within that time (the push passes the lock on with your change; "
-                  "unlocking passes it on without)."
-                : "verify and commit it within that time (committing, or unlocking, passes the lock on at once).") +
-           " When the time is up the lock goes to the next in the queue and this key stops working; to change it "
-           "after that you lock it again from the back of the queue, take the text as it is then, and merge your "
-           "change into it.";
-  return "You hold this lock for " + left + " seconds (until " + format_time(l.expires) +
-         "); then it expires and its key stops working. Make your change and write it within that time, with this "
-         "key and the original text. While nobody else is waiting for it, writing under the lock or locking it again "
-         "renews it for another " + std::to_string(repo.config().lock_minutes) + " minutes, and so does every tool "
-         "call over MCP. Once another agent queues for it, it is not renewed any more: finish and commit before it "
-         "runs out.";
+    return o + " " + agents(l.waiting) + " waiting for it: when you are done, or when the time is up, it goes to the "
+           "first in the queue. To change it after that you lock it again from the back of the queue, take the text "
+           "as it is then, and merge your change into it.";
+  return o + " If the time runs out first, lock it again - one call while nobody else wants it - take the text as it "
+         "is then, and carry on from there.";
 }
 
 static std::string holder_text(const LockInfo& b) { return b.holder + (b.work.empty() ? "" : " for " + b.work); }
@@ -141,9 +137,8 @@ LockInfo acquire_lock(Repo& repo, const std::string& target, const std::string& 
     if (auto b = local_coordination(repo)->acquire(want))
       throw locked_error(name, from_rec(*b));
   }
-  // As the authority has it now: the time it was first taken (its key depends
-  // on it), the time it has left (a lock others wait for is not renewed) and
-  // how many are waiting.
+  // As the authority has it now: the time it was taken (its key depends on
+  // it), the end it was given then, and how many are waiting.
   for (auto& l : current_locks(repo, hub_head))
     if (l.target == target && l.holder == info.holder) return l;
   return info;
@@ -159,7 +154,7 @@ bool release_lock(Repo& repo, const std::string& target, bool force) {
     try {
       g_hook(repo, *l, false, force);
     } catch (std::exception&) {
-      // Hub unreachable: release locally; the hub lease expires on its own.
+      // Hub unreachable: release locally; on the hub the lock runs out on its own.
     }
   }
   // Releasing through this store's coordination also hands the lock to the
@@ -216,8 +211,8 @@ std::vector<LockInfo> current_locks(Repo& repo, std::string* hub_head) {
   std::vector<LockInfo> out;
   if (hub_head) hub_head->clear();
   if (repo.coordination_override() || !coordinated_by_hub(repo)) {
-    // The override, or this store: asking its coordination also hands leases
-    // that ran out to whoever queued for them.
+    // The override, or this store: asking its coordination also hands locks
+    // whose time ran out to whoever queued for them.
     for (auto& l : coordination(repo)->locks()) out.push_back(from_rec(l));
     return out;
   }
@@ -235,46 +230,6 @@ std::vector<LockInfo> current_locks(Repo& repo, std::string* hub_head) {
   copy_hub_locks(repo, hub);
   for (auto& l : hub) out.push_back(from_rec(l));
   return out;
-}
-
-void renew_locks(Repo& repo) {
-  long long now = now_seconds();
-  long long until = now + 60LL * repo.config().lock_minutes;
-  // Through the coordination, which leaves a lock another agent is queued for as it is.
-  auto renew_in = [&](Coordination& c) {
-    for (auto l : c.locks())
-      if (l.holder == repo.agent() && l.acquired != 0) {  // one handed over is taken only by asking for it
-        l.expires = until;
-        c.acquire(l);
-      }
-  };
-  if (auto* c = repo.coordination_override()) return renew_in(*c);
-  if (!coordinated_by_hub(repo)) return renew_in(*local_coordination(repo));
-  {
-    // Nothing held, nothing to ask the hub for.
-    Stmt mine(repo.store().db(), "SELECT 1 FROM lock WHERE holder = ? AND expires > ? LIMIT 1");
-    mine.bind(1, repo.agent()).bind(2, now);
-    if (!mine.step()) return;
-  }
-  try {
-    std::unique_ptr<HubTransport> owned;
-    nlohmann::json res = hub_of(repo, owned)->call(
-        "coord", {{"method", "renew"}, {"holder", repo.agent()}, {"minutes", repo.config().lock_minutes}});
-    if (res.contains("locks")) {
-      // What the hub gave: a lock others are queued for keeps the time it had.
-      Stmt st(repo.store().db(), "UPDATE lock SET expires = ?, acquired = ? WHERE target = ? AND holder = ?");
-      for (auto& j : res["locks"]) {
-        LockRec l = LockRec::from_json(j);
-        st.bind(1, l.expires).bind(2, l.acquired).bind(3, l.target).bind(4, repo.agent()).run();
-        st.reset();
-      }
-      return;
-    }
-  } catch (std::exception&) {
-    return;  // hub unreachable: the leases run their course
-  }
-  Stmt st(repo.store().db(), "UPDATE lock SET expires = ? WHERE holder = ? AND expires > ?");
-  st.bind(1,until).bind(2,repo.agent()).bind(3,now).run();
 }
 
 int release_all(Repo& repo) {
@@ -444,8 +399,8 @@ LockInfo require_lock_key(Repo& repo, const std::string& target, const std::stri
   if (!mine)
     throw WriteRefused("not_locked", 0,
                        "Not stored: you do not hold a lock on " + name + ". It was never locked by you, or your "
-                       "lock ran out (a lock lasts " + std::to_string(repo.config().lock_minutes) + " minutes, and is "
-                       "not renewed while another agent waits for it), so the key you sent is no longer valid. Now " +
+                       "lock ran out (a lock lasts a fixed time from when it is taken, and nothing extends it), so "
+                       "the key you sent is no longer valid. Now " +
                        relock_text(name) + merge_guide());
   throw WriteRefused("stale_key", 0,
                      "Not stored: the key you sent is not the key of the lock you hold on " + name + ". It is from "
@@ -459,10 +414,12 @@ std::string LockWait::instructions(const std::string& retry) const {
                   (ahead == 0 ? std::string("nobody is ahead of you")
                               : std::to_string(ahead) + (ahead == 1 ? " request is" : " requests are") +
                                     " ahead of yours") +
-                  "). The holder cannot renew the lock while you wait, so you wait at most " +
+                  "). A lock is never extended, so you wait at most " +
                   std::to_string(estimate_seconds) + " seconds. Run `" + command +
-                  "` in your shell now: it returns when the time is up, or sooner once the lock is yours. Then " +
-                  retry + " immediately: a lock handed to you must be taken within " + std::to_string(claim_seconds) +
+                  "` in your shell now: it returns when the time is up, or sooner once the lock is handed to you" +
+                  (watches ? " - it takes the lock for you then, so your turn cannot pass while it runs" : "") +
+                  ". Then " + retry + " immediately: a lock handed to you while no delay is watching for it must be "
+                  "taken within " + std::to_string(claim_seconds) +
                   " seconds, or it passes to the next in the queue and you start again at the back.";
   if (retest_in < estimate_seconds)
     o += " One delay is at most " + std::to_string(retest_in) + " seconds; you keep your place in the queue, and "
@@ -510,16 +467,20 @@ LockWait queue_for_lock(Repo& repo, const std::string& target, const std::string
     if (o.target == target || checkout_names_overlap(o.name, name)) ++w.ahead;
   }
   w.position = w.ahead + 1;
-  long long period = 60LL * std::max(1, repo.config().lock_minutes);
-  w.claim_seconds = std::max(1, repo.config().lock_claim_seconds);
+  // The times of where the locks are kept (the hub's, when there is one).
+  LockTimes times = c->lock_times();
+  long long period = 60LL * std::max(1, times.minutes);
+  w.claim_seconds = std::max(1, times.claim_seconds);
   w.held_seconds_left = lock_seconds_left(held);
   // Each one ahead has the claim time to take the lock, then one lock period.
   w.estimate_seconds = w.held_seconds_left + w.ahead * (period + w.claim_seconds);
   long long longest = repo.config().lock_max_delay > 0 ? repo.config().lock_max_delay : period;
   w.command = delay_command(repo, 1, lock_spec(target, name));
-  // A delay that can't watch the lock (the hub's own workspace is not on the
-  // agent's machine) must end in time to take a lock handed over meanwhile.
-  bool watches = w.command.find(" --lock ") != std::string::npos;
+  // A delay that watches the lock takes it when it is handed over. One that
+  // can't (the hub's own workspace is not on the agent's machine) must end in
+  // time for the agent to take it.
+  w.watches = w.command.find(" --lock ") != std::string::npos;
+  bool watches = w.watches;
   if (!watches) longest = std::min(longest, std::max(1LL, w.claim_seconds / 2));
   w.retest_in = std::clamp(w.estimate_seconds, 1LL, longest);
   w.command = delay_command(repo, w.retest_in, lock_spec(target, name));

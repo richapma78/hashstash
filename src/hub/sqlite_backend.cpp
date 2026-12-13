@@ -17,7 +17,8 @@ namespace {
 class SqliteProject : public ProjectStore {
  public:
   SqliteProject(std::string name, std::unique_ptr<Repo> repo)
-      : name_(std::move(name)), repo_(std::move(repo)), coord_(sql_coordination(repo_->store(), repo_->config().lock_minutes, repo_->config().lock_claim_seconds)) {}
+      : name_(std::move(name)), repo_(std::move(repo)),
+        coord_(sql_coordination(repo_->store(), [this] { return lock_times(); })) {}
   std::string name() const override { return name_; }
   Repo* native_repo() override { return repo_.get(); }
 
@@ -49,6 +50,22 @@ class SqliteProject : public ProjectStore {
   }
 
   Coordination& coord() override { return *coord_; }
+  // [locks] in the project's settings, read again whenever the file changes:
+  // how long a lock lasts can be tuned while the hub runs. A lock already
+  // taken keeps the end it was given.
+  LockTimes lock_times() {
+    fs::path p = repo_->hs_dir() / "config.toml";
+    std::error_code ec;
+    auto changed = fs::last_write_time(p, ec);
+    auto size = ec ? 0 : fs::file_size(p, ec);
+    std::lock_guard<std::mutex> g(times_mu_);
+    if (!times_read_ || changed != times_changed_ || size != times_size_) {
+      Config c = Repo::read_config(repo_->hs_dir());
+      times_ = LockTimes{c.lock_minutes, c.lock_claim_seconds};
+      times_changed_ = changed, times_size_ = size, times_read_ = true;
+    }
+    return times_;
+  }
   std::string config_text() override {
     fs::path p = repo_->hs_dir() / "config.toml";
     return fs::exists(p) ? read_file(p) : "";
@@ -99,6 +116,11 @@ class SqliteProject : public ProjectStore {
   std::string name_;
   std::unique_ptr<Repo> repo_;
   std::unique_ptr<Coordination> coord_;
+  std::mutex times_mu_;
+  LockTimes times_;
+  fs::file_time_type times_changed_{};
+  std::uintmax_t times_size_ = 0;
+  bool times_read_ = false;
 };
 
 bool valid_name(const std::string& n) {

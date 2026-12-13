@@ -503,7 +503,6 @@ void commit_edits(Repo& repo, const Namespace& ns, std::vector<EditOutcome*> out
     }
     repo.set_work_ns(ns, "update", summary);
   });
-  renew_locks(repo);
   for (auto* o : outcomes) {
     if (!o->ok) continue;
     o->test_warnings = missing_tests(repo, ns, &o->changed);

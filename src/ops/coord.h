@@ -22,11 +22,12 @@
 //           reaches the shared branch (pushed to the hub, or committed when
 //           there is no hub), and the requester is told.
 //   lock    "give me the lock next": granted when the lock is released or its
-//           lease runs out, highest priority first, then oldest.
+//           time runs out, highest priority first, then oldest.
 // A lock released with change requests still open hands the lock to the first
 // requester, so nothing stalls on an agent that went away.
 #include <nlohmann/json.hpp>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -97,24 +98,35 @@ struct RequestFilter {
   static RequestFilter from_json(const nlohmann::json& j);
 };
 
+// How long locks last where they are kept. minutes: the window of a lock,
+// from the moment it is taken. claim_seconds: how long a queued agent has to
+// take a lock handed to it.
+struct LockTimes {
+  int minutes = 5;
+  int claim_seconds = 120;
+};
+
 class Coordination {
  public:
   virtual ~Coordination() = default;
 
   // Locks (unexpired only). acquire returns the blocking lock, or nullopt when
-  // taken. Taking a lock its holder already has renews it - unless another
-  // agent is queued for it (a lock request on it, or on a region overlapping
-  // it): then it keeps the time it has left, and when that runs out it goes to
-  // the first in the queue. release hands the lock to the first queued
-  // request, if any. A lock handed over is not yet taken (acquired = 0): the
-  // agent it went to must acquire it within the claim time, which starts its
-  // lease; otherwise it passes to the next in the queue, so an agent that
-  // queued and went away does not hold everyone else up.
+  // taken. A lock lasts one window (lock_times) from the moment it is taken,
+  // and that is all: it stays its holder's until then unless released
+  // earlier, and nothing extends it - taking it again leaves its end, and its
+  // key, as they are. The window is the authority's: the times in the lock
+  // asked for are not used. When it runs out, or is released, it goes to the
+  // first queued request, if any. A lock handed over is an offer, not yet
+  // taken (acquired = 0): the agent it went to takes it by acquiring it
+  // within the claim time, and its window starts then; otherwise it passes to
+  // the next in the queue, so an agent that queued and went away does not
+  // hold everyone else up.
   virtual std::vector<LockRec> locks() = 0;
   virtual std::optional<LockRec> acquire(const LockRec& l) = 0;
   virtual bool release(const std::string& target, const std::string& holder, bool force) = 0;
   // The holder's locks become exactly keep (used when a push carries locks).
   virtual void sync_locks(const std::string& holder, const std::vector<LockRec>& keep) = 0;
+  virtual LockTimes lock_times() = 0;
 
   virtual WorkItem put_work(const WorkItem& w) = 0;  // create, or update the given fields
   virtual std::optional<WorkItem> work(const std::string& id) = 0;
@@ -154,9 +166,12 @@ class Coordination {
       return !a.empty() && !b.empty() && (a==b || contains(a,b) || contains(b,a));
     }
 
-// lease_minutes: how long a lock lasts once taken. claim_seconds: how long a
+// lock_minutes: how long a lock lasts once taken. claim_seconds: how long a
 // queued requester has to take a lock handed to it.
-std::unique_ptr<Coordination> sql_coordination(Store& s, int lease_minutes = 15, int claim_seconds = 120);
+std::unique_ptr<Coordination> sql_coordination(Store& s, int lock_minutes = 5, int claim_seconds = 120);
+// The same, with the times asked for whenever they are needed: a hub reads
+// them from the project's settings, which can change while it runs.
+std::unique_ptr<Coordination> sql_coordination(Store& s, std::function<LockTimes()> times);
 // Every call goes to the hub. With owned null, t must outlive the result.
 std::unique_ptr<Coordination> hub_coordination(HubTransport& t, std::unique_ptr<HubTransport> owned = nullptr);
 // Serves a hub "coord" call ({method, ...}) on c.

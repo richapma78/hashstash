@@ -37,8 +37,8 @@ warn_lines = 60   # warn when a definition is longer than this
 max_lines  = 0    # refuse longer definitions (0 = never refuse)
 
 [locks]
-minutes = 15      # a lock expires unless renewed within this time; one that another agent waits for is not renewed
-# max_delay = 300 # seconds: the longest single "hs delay" a waiting agent is told to run (default: one lock period)
+minutes = 5       # how long a lock lasts once taken: a fixed time, never renewed. With a hub, the hub's setting for the project is the one that counts
+# max_delay = 240 # seconds: the longest single "hs delay" a waiting agent is told to run
 # claim_seconds = 120 # a lock handed to a queued agent passes on unless the agent takes it within this time
 
 [tests]
@@ -102,10 +102,13 @@ std::unique_ptr<Repo> Repo::open_readonly(const fs::path& root) {
   return std::unique_ptr<Repo>(new Repo(root, true));
 }
 
+void Repo::load_config() { config_ = read_config(hs_dir()); }
+
 // A small TOML subset: [sections], key = "string" | number | ["a", "b"], # comments.
-void Repo::load_config() {
-  fs::path p = hs_dir() / "config.toml";
-  if (!fs::exists(p)) return;
+Config Repo::read_config(const fs::path& hs_dir) {
+  Config config_;
+  fs::path p = hs_dir / "config.toml";
+  if (!fs::exists(p)) return config_;
   std::string section;
   for (auto& raw : split_lines(read_file(p))) {
     std::string line = raw;
@@ -174,6 +177,7 @@ void Repo::load_config() {
       }
     }
   }
+  return config_;
 }
 
 std::string Repo::branch() const { return store_->ref("HEAD").value_or("main"); }

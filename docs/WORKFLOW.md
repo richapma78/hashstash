@@ -75,6 +75,20 @@ Local-subnet checks cannot distinguish a LAN proxy from clients it forwards.
 Keep router forwarding, tunnels and reverse proxies to this hub disabled when
 the intended boundary is your home LAN.
 
+## Setting up a machine
+
+A clone carries the project, not the machine's own settings. `.hs/config.toml` (test commands, with this machine's paths) and `.mcp.json` (where `hs.exe` is) are not stored, so a fresh clone has a default config and no `.mcp.json`. With the default config `hs verify` only warns "no test command for cpp" and runs no C++ test, which looks like a pass.
+
+`tools/setup-machine.ps1` fills that in. It finds `hs.exe`, clones the project from the hub when the folder has no store yet (or points `origin` at the hub given), adds the C++ test commands to `[tests]` where they are missing, writes the `hashstash` server into `.mcp.json` (keeping other servers), and reports which build tools are missing. It only adds what is not there, so it can be run again at any time.
+
+```
+.\tools\setup-machine.ps1 -Hub http://<hub host>:7420    # clone or connect, then set up
+.\tools\setup-machine.ps1                                 # set up the clone this folder holds
+.\tools\setup-machine.ps1 -Check                          # report only
+```
+
+`-Agent <name>` puts `HS_AGENT` into the MCP server's entry; `-Deps <folder>` builds with dependency sources already fetched instead of downloading them. How long a lock lasts is not a machine setting: it is set on the hub's copy of the project (see below).
+
 ## Editing and coordination
 
 1. Connect a local store to its hub. Open definitions with the local MCP tools or the VS Code extension.
@@ -85,11 +99,11 @@ the intended boundary is your home LAN.
 5. Run `hs verify` locally, with the same names as the commit. It renders the state that commit takes into `.hs/verify/tree`, runs linked and affected tests, and records results against that namespace. A per-store verification lock serializes use of the generated build tree.
 6. Push the verified commit with `hs push`. The hub checks ownership and verification before accepting it, then releases the checkouts the push landed the work of; the next eligible waiter is granted ownership and notified. Checkouts kept with `keep_locks` are released with `hs_unlock {all:true}`.
 
-Local MCP activity renews the agent's leases in a batch. The VS Code MCP bridge also heartbeats while a long operation is running. Agents must not continue editing after losing ownership. Lease expiration lets abandoned work be recovered.
+A checkout lasts a fixed time from the moment it is taken: `[locks] minutes` (default 5), set on the hub's copy of the project (`<hub data>/<project>/.hs/config.toml`; the hub reads it again when the file changes), or in the local store when there is no hub. Until then it stays its holder's unless released earlier. Nothing renews or extends it: not activity, not a write, not taking it again. Agents must not continue editing after losing ownership. The fixed end lets abandoned work be recovered and tells everyone waiting how long at most.
 
 ### Waiting for a checkout
 
-A checkout that another agent is waiting for is **not renewed**, by activity or by taking it again. It runs out at the time its holder was last told, and then goes to the first agent in the queue. The holder is told when someone queues (`hs_inbox`, and in the answer of its next lock or write), and has until then to write, verify, commit and push.
+A checkout runs out at the time its holder was told when taking it, and then goes to the first agent in the queue. The holder is told when someone queues (`hs_inbox`, and in the answer of its next lock or write), and has until then to write, verify, commit and push. A holder that needs more time locks again: at once while nobody is waiting, otherwise from the back of the queue.
 
 An agent that finds a checkout taken is put in the queue and told its position, the longest it can wait (what is left on the lock, plus one lock period and claim time for each request ahead), and a command to run:
 
@@ -97,7 +111,7 @@ An agent that finds a checkout taken is put in the queue and told its position, 
 hs delay --retest-in 240 --lock "calc/ops.py:add" --agent "<agent>" --project "<store>"
 ```
 
-`hs delay` returns when the time is up, or sooner once the lock has been handed to the agent or is free, and says to try again immediately. Without `--lock` it only waits. A lock handed over from the queue must be taken (lock it again) within `[locks] claim_seconds` (default 120); otherwise it passes to the next in the queue, so an agent that queued and went away does not hold the others up. Passing `need` when locking logs the change to the holder instead and gives up the place in the queue.
+`hs delay` returns when the time is up, or sooner once the lock has been handed to the agent or is free, and says to try again immediately. A lock handed over while the delay is watching is taken for the agent there and then, and its time starts; locking it again gives its key and the text. Without `--lock` the delay only waits, and a lock handed over from the queue must then be taken (lock it again) within `[locks] claim_seconds` (default 120); otherwise it passes to the next in the queue, so an agent that queued and went away does not hold the others up. One delay is at most `[locks] max_delay` seconds (default 240); the agent keeps its place and is told the rest when it tries again. Passing `need` when locking logs the change to the holder instead and gives up the place in the queue.
 
 ### When a write is refused
 

@@ -3,10 +3,9 @@
 const {spawn}=require('node:child_process');
 const {randomUUID}=require('node:crypto');
 const readline=require('node:readline');
-const {LocalClient}=require('./client');
 const [executable,store]=process.argv.slice(2);
 if(!executable||!store){process.stderr.write('Usage: mcp-bridge <hs executable> <local store>\n');process.exit(2);}
-let child,agent,heartbeat,busy=false,initialId;
+let child,agent,initialId;
 function start(message) {
   const name=String(message.params?.clientInfo?.name||'assistant').replace(/[^a-zA-Z0-9_-]/g,'-').slice(0,36);
   agent='vscode-'+name+'-'+randomUUID().slice(0,8);
@@ -37,14 +36,6 @@ input.on('line',line=>{
   child.stdin.write(line+'\n');
 });
 input.on('close',()=>child?.stdin.end());
-const timer=setInterval(async()=>{
-  if(!child||busy)return;busy=true;
-  try {
-    heartbeat ||= new LocalClient(executable,store,{agent,name:'hashstash-editor-lease'});
-    await heartbeat.call('hs_locks');
-  } catch(e) {process.stderr.write('Hashstash checkout renewal: '+e.message+'\n');}
-  finally {busy=false;}
-},30000);
-timer.unref();
-function close(){clearInterval(timer);heartbeat?.dispose();child?.kill();}
+// A checkout lasts a fixed time from when it is taken: there is nothing to keep alive here.
+function close(){child?.kill();}
 process.on('SIGTERM',close);process.on('SIGINT',close);

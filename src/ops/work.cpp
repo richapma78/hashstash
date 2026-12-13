@@ -290,9 +290,9 @@ std::string describe_event(const Event& e) {
   std::string id = "R-" + std::to_string(r.id);
   if (e.kind == "request_new")
     return id + ": " + r.requester + (r.requester_work.empty() ? "" : " (" + r.requester_work + ")") +
-           (r.kind == "lock" ? " is waiting for your lock on " + r.name + ". It is not renewed while anyone waits" +
+           (r.kind == "lock" ? " is waiting for your lock on " + r.name + ". A lock is never extended" +
                                    (e.data.value("lock_expires", 0LL) > 0
-                                        ? ": it runs out at " + format_time(e.data.value("lock_expires", 0LL))
+                                        ? ": yours runs out at " + format_time(e.data.value("lock_expires", 0LL))
                                         : std::string()) +
                                    ". Write your change, verify, commit and push before then (the lock passes on "
                                    "when your change lands, or when you unlock); after that you lock it again from "

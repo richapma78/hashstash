@@ -22,8 +22,11 @@ struct Config {
   std::string author;
   int warn_lines = 60;
   int max_lines = 0;
-  int lock_minutes = 15;
-  int lock_max_delay = 0;  // seconds: the longest one "hs delay" a waiting agent is told to run (0 = one lock period)
+  // How long a lock lasts once taken: a fixed time, never renewed. The
+  // setting that counts is the one where the locks are kept: the hub's copy
+  // of the project when it has a hub, otherwise this store's.
+  int lock_minutes = 5;
+  int lock_max_delay = 240;  // seconds: the longest one "hs delay" a waiting agent is told to run (0 = one lock period)
   int lock_claim_seconds = 120;  // a lock handed to a queued agent passes on unless the agent takes it within this time
   std::vector<std::string> ignore;  // extra glob patterns for import
   std::string tests_require = "warn";      // off | warn | block
@@ -61,6 +64,9 @@ class Repo {
   static std::unique_ptr<Repo> init(const fs::path& root, const std::string& name);
   static std::unique_ptr<Repo> open(const fs::path& start);
   static std::unique_ptr<Repo> open_readonly(const fs::path& root);
+  // The settings in hs_dir/config.toml as they are now (defaults where the
+  // file says nothing, or is not there).
+  static Config read_config(const fs::path& hs_dir);
 
   const fs::path& root() const { return root_; }
   fs::path hs_dir() const { return root_ / ".hs"; }

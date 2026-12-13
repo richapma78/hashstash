@@ -44,14 +44,16 @@ static const char* kInstructions =
     "Many agents share this code: hs_work start the feature or bug you are "
     "on first (locks and requests show it). If hs_lock finds a definition locked, you are put in the "
     "queue for it and told how long to wait: run the command it gives (hs delay --retest-in <seconds> ...) "
-    "in your shell; it returns when the time is up, or sooner once the lock is yours, then lock again "
-    "immediately. Or pass need to hs_lock (or hs_request) so the holder makes your change before "
-    "committing. A lock another agent is waiting for is NOT renewed: when you are told others are "
-    "waiting, write, verify, commit and push before it runs out (with a hub the push passes the lock on "
-    "together with your change; without one the commit does). If it runs out first, lock it again - you "
-    "join the back of the queue - and merge your change into the text you are given then; never write "
-    "your old version over it. A lock handed to you from the queue must be taken (hs_lock) within the "
-    "time you are told, or it passes to the next agent. Keep locks short: lock only what you are about "
+    "in your shell; it returns when the time is up, or sooner once the lock is handed to you (it takes "
+    "the lock for you then), then lock again immediately. Or pass need to hs_lock (or hs_request) so the "
+    "holder makes your change before committing. A lock lasts a fixed time from the moment it is taken "
+    "(hs_lock says how many seconds) and is NEVER renewed or extended, whatever you do meanwhile: write, "
+    "verify, commit and push before it runs out (with a hub the push passes the lock on together with "
+    "your change; without one the commit does). If it runs out first, lock it again - at once while "
+    "nobody is waiting, otherwise from the back of the queue - and merge your change into the text you "
+    "are given then; never write your old version over it. A lock handed to you from the queue while no "
+    "delay is watching for it must be taken (hs_lock) within the time you are told, or it passes to the "
+    "next agent. Keep locks short: lock only what you are about "
     "to change, write it, verify, commit, push. hs_commit refuses "
     "while others' requests are open on what you changed: hs_request_respond accept (adds their "
     "tests), make the change, hs_verify, then hs_commit with resolves. hs_inbox tells you when "
@@ -176,8 +178,7 @@ json lock_for_write(Repo& r, const json& a, const std::string& asked) {
             {"key", lock_key(held)},
             {"expires_in_seconds", lock_seconds_left(held)},
             {"until", format_time(held.expires)},
-            {"waiting", held.waiting},
-            {"renewable", held.waiting == 0}};
+            {"waiting", held.waiting}};
   if (file) {
     json doc = editor_document(r, name);
     j["hash"] = doc["hash"];
@@ -221,7 +222,7 @@ json lock_row(const LockInfo& l) {
 void note_waiting(Repo& r, json& out, const LockInfo& held) {
   if (held.waiting <= 0 || !out.is_object()) return;
   out["lock"] = {{"waiting", held.waiting}, {"expires_in_seconds", lock_seconds_left(held)},
-                 {"until", format_time(held.expires)}, {"renewable", false}, {"note", lock_terms(r, held)}};
+                 {"until", format_time(held.expires)}, {"note", lock_terms(r, held)}};
 }
 
 }  // namespace
@@ -279,23 +280,24 @@ json McpServer::tool_list() {
       tool("hs_lock",
            "Lock (check out) definitions so no other agent can change them, and get what a write needs: the "
            "lock's key, how long the lock lasts before it expires, and the original text as it is now. Make your "
-           "change and write it within that time (hs_edit_def with that key and original). Every tool call you "
-           "make renews your locks, but NOT a lock another agent is waiting for (waiting > 0, renewable false): "
-           "that one runs out at the time given and goes to the next in the queue, so write, verify, commit and "
-           "(with a hub) push before then. Locking it again after that puts you at the back of the queue; merge your change into "
+           "change and write it within that time (hs_edit_def with that key and original). The time is fixed "
+           "from the moment the lock is taken: nothing renews or extends it, and locking it again while you hold "
+           "it gives the same key and the same end. So write, verify, commit and (with a hub) push before then. "
+           "After that you lock it again - at once while nobody is waiting, otherwise (waiting > 0) from the back "
+           "of the queue, since the lock went to the next agent - and merge your change into "
            "the original you are given then (recent_changes says how it got there). A whole file is locked as "
            "'file:<path>'. If another agent holds it, you are put in the queue for the lock and told how long to "
            "wait at most, from what is left on the lock and how many requests are ahead of yours: run the "
            "command given (hs delay --retest-in <seconds> ...) in your shell; it returns when the time is up, or "
-           "sooner once the lock is yours, then call hs_lock again immediately (a lock handed to you must be "
-           "taken within the time you were told, or it passes on). Or pass need: it is logged to the "
+           "sooner once the lock is handed to you (the delay takes it for you, and its time starts then), then "
+           "call hs_lock again immediately for its key and the text. Or pass need: it is logged to the "
            "holder as a change request they must implement before committing it, and you carry on with other "
            "work.",
            {{"names", str_array("Definitions to lock ('file:<path>' for a whole file)")}, {"need", need_prop},
             {"test_file", need_test_file}, {"test_code", need_test_code}},
            {"names"}),
       tool("hs_unlock", "Release locks.", {{"names", str_array("Definitions to unlock")}, {"all", prop("boolean", "Release all checkouts held by this agent")}, {"force", prop("boolean", "Break another agent's lock")}}),
-      tool("hs_locks", "List active locks, with the seconds left on each and how many agents are waiting for it (a lock others wait for is not renewed)."),
+      tool("hs_locks", "List active locks, with the seconds left on each (a lock's end is fixed when it is taken) and how many agents are waiting for it."),
       tool("hs_edit_def",
            "Replace a definition's code. You must hold its lock: send the lock's key, the original text you based "
            "the change on (both from hs_lock) and the new code. Refused, with what to do next, if another agent "
@@ -843,7 +845,6 @@ json McpServer::handle(const json& msg) {
     OperationLog audit(repo_.hs_dir()/"logs","mcp.call",fields, msg.value("/params/_meta/hashstash~1trace"_json_pointer,std::string()));
     try {
       json result = call_tool(name, args);
-      renew_locks(repo_);
       audit.annotate({{"namespace",repo_.work_ns_hash()}});
       return reply({{"content", json::array({{{"type", "text"}, {"text", result.dump(2)}}})}, {"isError", false}});
     } catch (std::exception& e) {

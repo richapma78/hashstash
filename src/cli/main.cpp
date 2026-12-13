@@ -104,13 +104,14 @@ Locks and work items (many agents on one codebase)
                                       lock prints each lock's key and how long it lasts. If someone
                                       else holds it you are put in the queue for it and told how
                                       long to wait and the delay to run (exit 5); with --need the
-                                      change is logged to the holder instead (exit 4). A lock that
-                                      another agent is waiting for is not renewed: commit before it
-                                      runs out, or lock it again from the back of the queue
+                                      change is logged to the holder instead (exit 4). A lock lasts
+                                      a fixed time ([locks] minutes) and is never renewed: commit
+                                      before it runs out, or lock it again (from the back of the
+                                      queue, when others are waiting)
   hs delay --retest-in <seconds> [--lock <name> [--agent <agent>] [--project <dir>]]
                                       wait for a lock: returns when the time is up - or, given the
-                                      lock waited for, as soon as it is yours or free - and says to
-                                      try again immediately
+                                      lock waited for, as soon as it is handed to you (it is taken
+                                      for you then) or free - and says to try again immediately
   hs request <name> --need "..." [--test-file f --test-code file|-]
                                       someone holds it: ask them to make your change before they
                                       commit it (your tests get linked to it), instead of waiting
@@ -198,10 +199,11 @@ void out_json(const json& j) { std::cout << j.dump(2) << "\n"; }
 // hs delay --retest-in <seconds> [--lock <name> --agent <agent> --project <dir>]:
 // what an agent runs when a lock it needs is held by someone else. It waits,
 // returns when the time is up, and tells the agent to try again. Told which
-// lock, it also looks every few seconds whether the lock has become the
-// agent's (handed over from the queue: its lease is running) or free, and
-// returns at once then. Looking renews nobody's locks; without a project to
-// look in, it only waits.
+// lock, it also looks every few seconds whether the lock has been handed to
+// the agent from the queue, or is free, and returns at once then. A lock
+// handed over is taken there and then: an agent that is waiting can't lose
+// its turn to the claim time, and its time starts when the delay returns.
+// Without a project to look in, it only waits.
 int cmd_delay(const Args& a) {
   std::string text = a.get("--retest-in", a.pos.size() > 1 ? a.pos[1] : "");
   long long seconds = -1;
@@ -243,8 +245,19 @@ int cmd_delay(const Args& a) {
     if (!repo || std::chrono::steady_clock::now() >= until) continue;
     try {
       LockTurn turn = lock_turn(*repo, target, name);
-      if (turn == LockTurn::mine) early = "The lock is yours now, and its time is running";
-      else if (turn == LockTurn::free) early = "The lock is free now";
+      if (turn == LockTurn::mine) {
+        early = "The lock is yours now, and its time is running";
+        try {
+          LockInfo mine = acquire_lock(*repo, target, name);  // one handed over: taken, and its time starts
+          early = "The lock is yours now: it was taken for you, and you hold it for " +
+                  std::to_string(lock_seconds_left(mine)) + " more seconds (until " + format_time(mine.expires) +
+                  "). Locking it again gives you its key and the text as it is, and does not change that time";
+        } catch (std::exception&) {
+          // could not take it here: the agent does, when it tries again
+        }
+      } else if (turn == LockTurn::free) {
+        early = "The lock is free now";
+      }
     } catch (std::exception&) {
       // could not look (hub unreachable, store busy): keep waiting
     }
@@ -494,7 +507,7 @@ int blocked_checkout(Repo& repo, const Args& a, const LockedError& e);
 
 json lock_json(const LockInfo& l) {
   return {{"locked", l.name}, {"key", lock_key(l)}, {"expires_in_seconds", lock_seconds_left(l)},
-          {"until", format_time(l.expires)}, {"waiting", l.waiting}, {"renewable", l.waiting == 0}};
+          {"until", format_time(l.expires)}, {"waiting", l.waiting}};
 }
 
 int cmd_edit(Repo& repo, const Args& a) {
@@ -516,9 +529,9 @@ int cmd_edit(Repo& repo, const Args& a) {
   for (auto& p : files) std::cout << "Opened for editing in " << to_generic(p) << "\n";
   long long left = 0;
   for (auto& k : locks) left = left ? std::min(left, lock_seconds_left(k)) : lock_seconds_left(k);
-  std::cout << "Locked for " << left << " seconds (" << repo.config().lock_minutes << " minutes): make your edits and "
-            << "run hs update within that time. Each section is stored only under the lock it was opened with (its "
-            << "key is in the section header); hs update, or hs edit again, renews the locks.\n";
+  std::cout << "Locked for " << left << " seconds: make your edits and run hs update within that time. The time "
+            << "is fixed (nothing renews it). Each section is stored only under the lock it was opened with (its key "
+            << "is in the section header); once that lock has run out, hs edit again takes a new one.\n";
   return 0;
 }
 
@@ -881,7 +894,7 @@ int cmd_locks(Repo& repo, const Args&) {
   for (auto& l : locks)
     std::cout << l.name << "  " << l.holder << (l.work.empty() ? "" : " for " + l.work) << "  until "
               << format_time(l.expires) << " (" << lock_seconds_left(l) << " seconds left"
-              << (l.waiting ? ", " + std::to_string(l.waiting) + " waiting: not renewed" : "") << ")\n";
+              << (l.waiting ? ", " + std::to_string(l.waiting) + " waiting" : "") << ")\n";
   if (locks.empty()) std::cout << "No locks.\n";
   return 0;
 }

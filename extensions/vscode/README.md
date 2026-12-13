@@ -15,7 +15,7 @@ The **Hashstash Checkouts** view shows current holders and the ordered waiting l
 
 ## AI assistants
 
-The extension contributes a local MCP server to VS Code. **Hashstash: Copy MCP Configuration** produces configuration for other MCP clients. The bridge gives each assistant a separate identity and renews leases during long operations. Assistants must edit through Hashstash tools; builds consume generated files.
+The extension contributes a local MCP server to VS Code. **Hashstash: Copy MCP Configuration** produces configuration for other MCP clients. The bridge gives each assistant a separate identity. A checkout lasts a fixed time and is never renewed. Assistants must edit through Hashstash tools; builds consume generated files.
 
 ## Server browsing
 
