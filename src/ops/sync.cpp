@@ -360,28 +360,42 @@ json pull(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
     return out;
   }
 
-  // Fetch what we lack.
+  // Fetch what we lack. The hub leaves out the history of the commits we
+  // have: only those our branches and remote refs lead to, whose objects are
+  // all here. (An interrupted pull can leave a commit stored without all of
+  // its history; that one is fetched again.)
+  std::unordered_set<Hash> complete;
+  for (const char* prefix : {"branch/", "remote/"})
+    for (auto& [name, head] : s.refs_with_prefix(prefix))
+      if (!head.empty() && !complete.count(head) && s.has(head))
+        for (auto& c : local_ancestors(s, head)) complete.insert(c);
   json have = json::array();
-  {
-    Stmt st(s.db(), "SELECT hash FROM object WHERE kind = 'commit'");
-    while (st.step()) have.push_back(st.text(0));
-  }
+  for (auto& c : complete) have.push_back(c);
   json reach = hub.call("reachable", {{"from", theirs}, {"have", have}})["hashes"];
   std::vector<Hash> want;
   for (auto& h : reach)
     if (!s.has(h)) want.push_back(h);
-  s.transaction([&] {
-    for (size_t i = 0; i < want.size(); i += 1000) {
-      json batch(std::vector<Hash>(want.begin() + i, want.begin() + std::min(want.size(), i + 1000)));
-      json got = hub.call("get_objects", {{"hashes", batch}});
+  out["fetched"] = want.size();
+  // Each batch is stored in a transaction of its own, so a long clone or pull
+  // never keeps this store's other users (agents, the editor) from writing.
+  // Commits are kept back and stored last, oldest first (the hub lists newest
+  // first): a commit is in the store only once everything it names is.
+  std::vector<Object> pending_commits;
+  for (size_t i = 0; i < want.size(); i += 1000) {
+    json batch(std::vector<Hash>(want.begin() + i, want.begin() + std::min(want.size(), i + 1000)));
+    json got = hub.call("get_objects", {{"hashes", batch}});
+    s.transaction([&] {
       for (auto& o : got["objects"]) {
         Object obj{o.at("k"), base64_decode(o.at("b").get<std::string>())};
         if (hash_bytes(obj.kind, obj.body) != o.at("h").get<std::string>()) throw std::runtime_error("hub sent a corrupt object");
-        s.put(obj.kind, obj.body);
+        if (obj.kind == "commit") pending_commits.push_back(std::move(obj));
+        else s.put(obj.kind, obj.body);
       }
-    }
+    });
+  }
+  s.transaction([&] {
+    for (auto it = pending_commits.rbegin(); it != pending_commits.rend(); ++it) s.put(it->kind, it->body);
   });
-  out["fetched"] = want.size();
   s.set_ref("remote/" + remote + "/" + branch, theirs);
 
   // Integrate: fast-forward when possible.

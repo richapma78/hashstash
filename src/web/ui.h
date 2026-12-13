@@ -35,6 +35,9 @@ struct UiSite {
   // When supplied, GET pages never use mu or the writable open callback.
   std::function<std::unique_ptr<Repo>(const std::string&)> read_open;
   std::mutex* mu = nullptr;                      // held while a page reads the store
+  // Instead of mu: locks just the page's project, for pages that change it (a
+  // hub's per-project lock). Not owning the lock it returns = busy, try later.
+  std::function<std::unique_lock<std::timed_mutex>(const std::string& project)> lock_project;
   int read_budget_ms = 10000;                   // isolated reads may need time on a cold store
   std::string review_token;                      // hub: needed to record a human review ("" = none)
   // Called after a page changed the project (a review), so a hub can write

@@ -41,18 +41,36 @@ struct HubJob {
   std::string project, kind, arg;  // e.g. kind "publish", arg "main"
 };
 
-class ProjectStore {
+// What long reads need (a clone or pull fetching objects, the checks on a
+// push): immutable objects, the branch heads naming them, and the records
+// keyed by them. Nothing here changes anything.
+class ObjectSource {
  public:
-  virtual ~ProjectStore() = default;
-  virtual std::string name() const = 0;
-
-  // Objects
+  virtual ~ObjectSource() = default;
   virtual bool has(const Hash& h) = 0;
   virtual std::optional<Object> get(const Hash& h) = 0;
+  virtual std::map<std::string, Hash> branches() = 0;
+  virtual std::string verification(const Hash& ns) = 0;
+  virtual std::string verification_report(const Hash& ns) = 0;  // JSON, or "" if none
+  virtual nlohmann::json reviews_after(long long seq) = 0;       // {reviews, last}
+};
+
+class ProjectStore : public ObjectSource {
+ public:
+  virtual std::string name() const = 0;
+
+  // A read-only view on its own connection, pinned to one consistent snapshot,
+  // for one request's long reads. It neither waits for the project's writers
+  // nor holds them up, so a clone of a large project runs while agents keep
+  // locking, committing and pushing. Use it from one thread; drop it when the
+  // request is done. nullptr: this backend has none, and reads go through the
+  // store itself under the project's lock.
+  virtual std::unique_ptr<ObjectSource> reader() { return nullptr; }
+
+  // Objects (has/get: see ObjectSource)
   virtual void put(const Hash& h, const Object& o) = 0;  // caller has verified h
 
-  // Refs
-  virtual std::map<std::string, Hash> branches() = 0;
+  // Refs (branches: see ObjectSource)
   // Sets branch to new_head only if it is currently old_head ("" = absent).
   virtual bool cas_branch(const std::string& branch, const Hash& old_head, const Hash& new_head) = 0;
 
@@ -67,14 +85,12 @@ class ProjectStore {
   // The project's config.toml text (publish settings and so on).
   virtual std::string config_text() = 0;
 
-  // Verification
+  // Verification (reading it: see ObjectSource)
   virtual void set_verification(const Hash& ns, const std::string& status, const std::string& report) = 0;
-  virtual std::string verification(const Hash& ns) = 0;
-  virtual std::string verification_report(const Hash& ns) = 0;  // JSON, or "" if none
 
-  // Reviews (append-only, keyed by id) and the log of accepted pushes
+  // Reviews (append-only, keyed by id; reading them: see ObjectSource) and the
+  // log of accepted pushes
   virtual void put_review(const nlohmann::json& review) = 0;
-  virtual nlohmann::json reviews_after(long long seq) = 0;  // {reviews, last}
   virtual void log_push(const std::string& branch, const Hash& old_head, const Hash& new_head,
                         const std::string& agent) = 0;
   virtual nlohmann::json pushes_after(long long id) = 0;  // {pushes: [{id, branch, old, new, agent, time}], last}

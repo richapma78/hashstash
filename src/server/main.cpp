@@ -5,9 +5,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include "hub/backend.h"
@@ -170,12 +172,21 @@ int serve(const std::map<std::string, std::string>& o) {
   const auto browse_root = hopt.force_cache
     ? (hopt.cache_dir.empty() ? fs::temp_directory_path() / "hshub-cache" : from_utf8(hopt.cache_dir))
     : from_utf8(root);
-  if (hopt.force_cache) for (const auto& project : backend->projects()) service.workspace(project);
-  // Serialises requests in this process (SQLite: one writer at a time). All
-  // state is in the backend, so more hub servers can run side by side.
-  std::mutex mu;
+  if (hopt.force_cache)
+    for (const auto& project : backend->projects()) {
+      auto held = service.lock_state(project);
+      service.workspace(project);
+    }
+  // There is no hub-wide lock: requests for different projects run side by
+  // side, and within a project HubService locks only what a step changes, for
+  // as long as it changes it (see hub/service.h). Clones and pulls read without
+  // a lock; tests and publishing run without the project's state lock. All
+  // state is in the backend, so more hub servers can run side by side too.
 
   httplib::Server srv;
+  // Enough workers that agents waiting on event long polls (up to 60 s each)
+  // and idle keep-alive connections leave plenty for everyone else.
+  srv.new_task_queue = [] { return new httplib::ThreadPool(64); };
   srv.set_address_family(AF_INET);
   srv.set_payload_max_length(512ull * 1024 * 1024);
   auto authorized = [&](const httplib::Request& req, httplib::Response& res) {
@@ -218,8 +229,8 @@ int serve(const std::map<std::string, std::string>& o) {
                     "text/html; charset=utf-8");
     return httplib::Server::HandlerResponse::Handled;
   });
+  // Access keeps nothing of its own: each call is one backend query, safe from any thread.
   srv.Post("/ui/login", [&](const httplib::Request& req, httplib::Response& res) {
-    std::lock_guard<std::mutex> g(mu);
     if (access.has_users()) {
       try {
         std::string t = access.sign_in(req.get_param_value("name"), req.get_param_value("password"));
@@ -236,7 +247,6 @@ int serve(const std::map<std::string, std::string>& o) {
     res.set_redirect("/ui", 303);
   });
   srv.Get("/ui/logout", [&](const httplib::Request& req, httplib::Response& res) {
-    std::lock_guard<std::mutex> g(mu);
     access.sign_out(cookie_value(req, "hs_session"));
     res.set_header("Set-Cookie", "hs_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
     res.set_redirect("/ui", 303);
@@ -244,6 +254,8 @@ int serve(const std::map<std::string, std::string>& o) {
   UiSite site;
   site.where = "hub";
   site.projects = [&] { return backend->projects(); };
+  // open and changed run only for pages that change something (recording a
+  // review), with the project's state lock held (lock_project below).
   site.open = [&](const std::string& name) -> Repo* {
     Workspace* ws = service.workspace(name);
     return ws ? &ws->repo() : nullptr;
@@ -261,18 +273,18 @@ int serve(const std::map<std::string, std::string>& o) {
   site.changed = [&](const std::string& name) {
     if (Workspace* ws = service.workspace(name)) ws->save("review pages");
   };
-  site.mu = &mu;
+  site.lock_project = [&](const std::string& name) {
+    return service.lock_state(name, std::chrono::seconds(10));
+  };
   site.review_token = review_token;
   ui_show_access_nav(true);
   mount_ui(srv, site);
   AccessSite asite;
-  asite.access = &access;
-  asite.mu = &mu;
+  asite.access = &access;  // no lock (asite.mu): see /ui/login
   asite.project_exists = [&](const std::string& name) { return backend->project(name, false) != nullptr; };
   mount_access_ui(srv, asite);
   srv.Get("/api/projects", [&](const httplib::Request& req, httplib::Response& res) {
     if (!authorized(req, res)) return;
-    std::lock_guard<std::mutex> g(mu);
     res.set_content(json{{"projects", backend->projects()}}.dump(), "application/json");
   });
   srv.Post(R"(/api/p/([A-Za-z0-9._-]+)/([a-z_]+))", [&](const httplib::Request& req, httplib::Response& res) {
@@ -283,15 +295,13 @@ int serve(const std::map<std::string, std::string>& o) {
       json body = req.body.empty() ? json::object() : json::parse(req.body);
       std::string project = req.matches[1], op = req.matches[2];
       // Long poll for events: ask, and if there is nothing yet, ask again
-      // every half second (without holding the lock) until wait runs out.
+      // every half second (each ask locks the project only while it reads)
+      // until wait runs out.
       int wait = op == "coord" && body.value("method", "") == "events" ? std::min(body.value("wait", 0), 60) : 0;
       auto until = std::chrono::steady_clock::now() + std::chrono::seconds(wait);
       json out;
       for (;;) {
-        {
-          std::lock_guard<std::mutex> g(mu);
-          out = service.handle(project, op, body, req.get_header_value("X-HS-Key"));
-        }
+        out = service.handle(project, op, body, req.get_header_value("X-HS-Key"));
         if (!wait || !out["events"].empty() || std::chrono::steady_clock::now() >= until) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
       }
@@ -304,16 +314,20 @@ int serve(const std::map<std::string, std::string>& o) {
   });
   // MCP over HTTP (JSON responses). The hub's tools act on the project's
   // working state there: edits made through it are like editing on the website.
+  // Each call holds its own project's state lock while it runs, except the
+  // long tools below, which run on a connection of their own (as hs verify
+  // and hshub publish do from another process): one agent's test run or
+  // publish holds up neither the project's other agents nor other projects.
+  // hs_verify needs no hub lock at all (verify serializes use of its build
+  // tree itself); hs_render and hs_publish write files, one at a time per
+  // project, under its publish lock.
+  const std::set<std::string> kLongTools = {"hs_verify", "hs_render", "hs_publish"};
   srv.Post(R"(/mcp/([A-Za-z0-9._-]+))", [&](const httplib::Request& req, httplib::Response& res) {
     OperationLog audit(from_utf8(root)/"logs","hub.mcp",{{"project",req.matches[1].str()}},req.get_header_value("X-HS-Trace"));
     res.set_header("X-HS-Trace",current_trace_id());
     if (!authorized(req, res)) {audit.error("authentication required"); return;}
-    std::lock_guard<std::mutex> g(mu);
     try {
       std::string project = req.matches[1];
-      Workspace* ws = service.workspace(project);
-      if (!ws) throw std::runtime_error("no project '" + project + "'");
-      Repo& repo = ws->repo();
       json msg = json::parse(req.body);
       // Sessions live in the backend (who the agent is), so any hub server
       // can answer any request of a session.
@@ -323,39 +337,67 @@ int serve(const std::map<std::string, std::string>& o) {
         sid = new_uuid();
         session = {{"agent", ""}};
       }
-      repo.set_agent(session.value("agent", "").empty() ? "hub" : session.value("agent", ""));
       // Access keys: a worker key acts as its work item, inside its scope; on a
       // project that requires keys, only reading tools work without one.
       Principal who = service.access().authenticate(project, req.get_header_value("X-HS-Key"));
-      if (who.is_worker()) repo.set_agent(who.work);
+      std::string agent = who.is_worker() ? who.work : session.value("agent", "");
+      if (agent.empty()) agent = "hub";
+      std::string tool;
+      json args = json::object();
       if (msg.value("method", "") == "tools/call") {
-        std::string tool = msg.value("/params/name"_json_pointer, std::string());
-        json args = msg.contains("params") && msg["params"].contains("arguments") ? msg["params"]["arguments"] : json::object();
-        std::string refused = mcp_refusal(service.access(), project, who, repo, tool, args);
-        if (!refused.empty()) {
-          audit.error(refused);
-          res.set_header("Mcp-Session-Id", sid);
-          res.set_content(json{{"jsonrpc", "2.0"}, {"id", msg.value("id", json())},
-                               {"result", {{"content", json::array({{{"type", "text"}, {"text", refused}}})}, {"isError", true}}}}
-                              .dump(),
-                          "application/json");
-          repo.set_agent("hub");
-          return;
-        }
+        tool = msg.value("/params/name"_json_pointer, std::string());
+        if (msg.contains("params") && msg["params"].contains("arguments")) args = msg["params"]["arguments"];
       }
+      // Runs the call on repo; "" = done, otherwise why it was refused.
       json out;
-      try {
+      auto run = [&](Repo& repo) -> std::string {
+        if (!tool.empty()) {
+          std::string refused = mcp_refusal(service.access(), project, who, repo, tool, args);
+          if (!refused.empty()) return refused;
+        }
         out = McpServer(repo).handle(msg);
-        if(out.value("/result/isError"_json_pointer,false))audit.error("MCP operation failed; see project trace");
-        session["agent"] = repo.agent();
-        backend->save_session(project + "/" + sid, session, now_seconds() + 7 * 24 * 3600);
-        ws->save(repo.agent());
-      } catch (...) {
-        repo.set_agent("hub");
-        throw;
+        agent = repo.agent();
+        return "";
+      };
+      std::string refused;
+      std::optional<WorkspaceConnection> own;
+      std::unique_lock<std::timed_mutex> publishing;
+      if (kLongTools.count(tool)) {
+        if (tool != "hs_verify") publishing = service.lock_publish(project);
+        auto held = service.lock_state(project);  // just to bring the workspace up to date
+        Workspace* ws = service.workspace(project);
+        if (!ws) throw std::runtime_error("no project '" + project + "'");
+        own = ws->connect(agent);  // none for a cached workspace: then it runs below, locked
       }
-      repo.set_agent("hub");
+      if (own) {
+        refused = run(*own->repo);
+      } else {
+        auto held = service.lock_state(project);
+        Workspace* ws = service.workspace(project);
+        if (!ws) throw std::runtime_error("no project '" + project + "'");
+        Repo& repo = ws->repo();
+        repo.set_agent(agent);
+        try {
+          refused = run(repo);
+          if (refused.empty()) ws->save(repo.agent());
+        } catch (...) {
+          repo.set_agent("hub");
+          throw;
+        }
+        repo.set_agent("hub");
+      }
       res.set_header("Mcp-Session-Id", sid);
+      if (!refused.empty()) {
+        audit.error(refused);
+        res.set_content(json{{"jsonrpc", "2.0"}, {"id", msg.value("id", json())},
+                             {"result", {{"content", json::array({{{"type", "text"}, {"text", refused}}})}, {"isError", true}}}}
+                            .dump(),
+                        "application/json");
+        return;
+      }
+      if (out.value("/result/isError"_json_pointer, false)) audit.error("MCP operation failed; see project trace");
+      session["agent"] = agent;
+      backend->save_session(project + "/" + sid, session, now_seconds() + 7 * 24 * 3600);
       if (out.is_null()) {
         res.status = 202;
         return;
@@ -374,19 +416,27 @@ int serve(const std::map<std::string, std::string>& o) {
   std::unique_ptr<LanAdvertisement> advertisement;
   if (advertise) advertisement = std::make_unique<LanAdvertisement>(hostname, port, discovery_port, host, !token.empty());
 
-  // Background jobs (publishing) run off the request path.
+  // Background work runs off the request path, each kind on its own thread and
+  // outside any request's lock: a long publish delays neither webhooks nor
+  // requests. (Each step locks only the project it is working on.)
   std::atomic<bool> running{true};
-  std::thread worker([&] {
-    while (running) {
-      {
-        std::lock_guard<std::mutex> g(mu);
-        int n = service.run_jobs();
-        if (n) std::cout << "ran " << n << " background job(s)" << std::endl;
-        service.deliver_webhooks();
+  auto every_two_seconds = [&running](const char* what, std::function<void()> step) {
+    return std::thread([&running, what, step] {
+      while (running) {
+        try {
+          step();
+        } catch (std::exception& e) {
+          std::cerr << "hshub: " << what << ": " << e.what() << std::endl;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(2));
       }
-      std::this_thread::sleep_for(std::chrono::seconds(2));
-    }
+    });
+  };
+  std::thread jobs = every_two_seconds("background jobs", [&] {
+    int n = service.run_jobs();
+    if (n) std::cout << "ran " << n << " background job(s)" << std::endl;
   });
+  std::thread webhooks = every_two_seconds("webhooks", [&] { service.deliver_webhooks(); });
 
   std::cout << "hshub serving " << to_generic(fs::absolute(from_utf8(root))) << " on http://" << host << ":" << port
             << (token.empty() ? "" : " (token required)") << "\n  review pages: http://" << (local_only ? host : hostname) << ":" << port
@@ -396,7 +446,8 @@ int serve(const std::map<std::string, std::string>& o) {
   bool ok = srv.listen_after_bind();
   advertisement.reset();
   running = false;
-  worker.join();
+  jobs.join();
+  webhooks.join();
   if (!ok) {
     std::cerr << "hshub: cannot listen on " << host << ":" << port << "\n";
     return 1;

@@ -12,6 +12,7 @@
 // reviews recorded on the pages) are written back after. A hub server keeps
 // nothing it can't rebuild, so any number of them can share one backend.
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "core/util.h"
@@ -19,6 +20,15 @@
 #include "ops/repo.h"
 
 namespace hs {
+
+// A second connection to a workspace's project, for long work (verify,
+// publish, render) that must not hold the project's lock while it runs: the
+// same store and settings, with coordination on its own connection to the same
+// tables. SQLite keeps the two connections' writes apart.
+struct WorkspaceConnection {
+  std::unique_ptr<Repo> repo;
+  std::unique_ptr<Coordination> coord;  // repo's coordination; destroyed before repo
+};
 
 class Workspace {
  public:
@@ -37,6 +47,10 @@ class Workspace {
   // Writes the workspace's own changes back to the backend. Throws if the
   // backend moved meanwhile (the caller refreshes and retries).
   void save(const std::string& agent);
+  // A connection of its own for long work, acting as agent. Only a native
+  // workspace has one (nullopt when cached: the cache's store changes only
+  // through this workspace, under the project's lock).
+  std::optional<WorkspaceConnection> connect(const std::string& agent) const;
 
  private:
   void follow_heads();

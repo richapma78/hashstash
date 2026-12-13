@@ -625,12 +625,22 @@ void mount_ui(httplib::Server& srv, const UiSite& site_in) {
     res.set_content(body, "text/html; charset=utf-8");
   };
   // Runs a page with the store lock held and errors shown as a page.
-  auto guarded = [site, html](httplib::Response& res, const std::function<std::string(const UiSite&)>& fn, bool read_only = true) {
+  // project: the page's project, for a site that locks per project (lock_project).
+  auto guarded = [site, html](httplib::Response& res, const std::function<std::string(const UiSite&)>& fn, bool read_only = true,
+                              const std::string& project = "") {
     std::unique_lock<std::mutex> g;
+    std::unique_lock<std::timed_mutex> pg;
     const bool snapshot_read = read_only && bool(site->read_open);
-    if (site->mu && !snapshot_read) {
-      g = std::unique_lock<std::mutex>(*site->mu, std::try_to_lock);
-      if (!g.owns_lock()) {
+    if (!snapshot_read) {
+      bool busy = false;
+      if (site->mu) {
+        g = std::unique_lock<std::mutex>(*site->mu, std::try_to_lock);
+        busy = !g.owns_lock();
+      } else if (site->lock_project && !project.empty()) {
+        pg = site->lock_project(project);
+        busy = !pg.owns_lock();
+      }
+      if (busy) {
         res.set_header("Retry-After", "2");
         html(res, page("Hub busy", "", "<h1>Hub busy</h1><p>Another operation is using the store. Please retry shortly.</p>"), 503);
         return;
@@ -705,7 +715,7 @@ void mount_ui(httplib::Server& srv, const UiSite& site_in) {
       res.set_header("Set-Cookie", "hs_reviewer=" + url_enc(reviewer) + "; Path=/; Max-Age=31536000; SameSite=Lax");
       res.set_redirect("/ui/p/" + url_enc(req.matches[1]) + "/commit/" + rv.commit + "?saved=" + (note.empty() ? "1" : url_enc(note)), 303);
       return std::string();
-    }, false);
+    }, false, req.matches[1]);
   });
   srv.Get(P + "/work", [=](const httplib::Request& req, httplib::Response& res) {
     guarded(res, [&](const UiSite& view) { return work_page(need_repo(view, req.matches[1]), req.matches[1], req); });

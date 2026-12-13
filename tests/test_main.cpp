@@ -3002,3 +3002,64 @@ TEST(a_rollback_belongs_to_the_agent_that_made_it) {
   }
   fs::remove_all(dir);
 }
+
+// The hub locks per project, and only what a step changes: while something
+// holds one project's lock (an agent's test run, say), other projects carry on,
+// and clone-style object reads of the same project don't wait either. A pull
+// stores its objects batch by batch, and one that was cut short leaves nothing
+// the next pull skips.
+TEST(hub_locks_per_project) {
+  fs::path dir = temp_dir("hub_locks");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    HubService svc(*backend);
+    svc.handle("one", "create", {});
+    svc.handle("two", "create", {});
+    InProcessHub hub(svc, "one");
+    set_lock_transport_override(&hub);
+    auto a = Repo::init(dir / "a", "one");
+    a->set_agent("agent-a");
+    set_remote(*a, "origin", "http://unused/one");
+    import_path(*a, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*a, "import");
+    mark_verified(*a);
+    push(*a, hub);
+    std::string head = svc.handle("one", "refs", {})["branches"]["main"];
+
+    auto held = svc.lock_state("one");
+    auto other_project = std::async(std::launch::async, [&] { return svc.handle("two", "refs", {}); });
+    auto reachable = std::async(std::launch::async, [&] { return svc.handle("one", "reachable", {{"from", head}}); });
+    auto objects = std::async(std::launch::async, [&] { return svc.handle("one", "get_objects", {{"hashes", {head}}}); });
+    auto same_project = std::async(std::launch::async, [&] { return svc.handle("one", "refs", {}); });
+    auto ready = [](auto& f, int ms) { return f.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready; };
+    bool others_ran = ready(other_project, 5000) && ready(reachable, 5000) && ready(objects, 5000);
+    bool change_waited = !ready(same_project, 300);
+    held.unlock();
+    CHECK(others_ran);
+    CHECK(change_waited);
+    CHECK(ready(same_project, 5000) && same_project.get()["branches"]["main"] == head);
+    CHECK(reachable.get()["hashes"].size() > 10);
+    CHECK(objects.get()["objects"].size() == 1);
+
+    // B cloned before A's next commit; a pull of it was cut short after
+    // storing just the new commit. The next pull fetches what that one lacks.
+    auto b = Repo::init(dir / "b", "one");
+    b->set_agent("agent-b");
+    set_remote(*b, "origin", "http://unused/one");
+    pull(*b, hub);
+    Namespace ns = a->work_ns();
+    auto e = add_def(*a, ns, "calc/ops.py", "", "", "def cube(a):\n    return a * a * a\n");
+    commit_edits(*a, ns, {&e});
+    auto c = commit(*a, "cube");
+    mark_verified(*a);
+    push(*a, hub);
+    Object partial = a->store().must_get(c.commit);
+    b->store().put(partial.kind, partial.body);
+    auto pl = pull(*b, hub);
+    CHECK(starts_with(pl["result"].get<std::string>(), "fast-forward"));
+    CHECK(b->work_ns_hash() == a->work_ns_hash());
+    CHECK(render_def(b->store(), resolve_name(*b, "cube").hash) == "def cube(a):\n    return a * a * a\n");
+    set_lock_transport_override(nullptr);
+  }
+  fs::remove_all(dir);
+}

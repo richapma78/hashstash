@@ -613,6 +613,29 @@ on the pages) written back by compare-and-swap afterwards. `hshub serve --force-
 runs a SQLite hub that way, and the unit tests do too, so the path a scaled hub takes
 is exercised all the time.
 
+**Locking inside one hub server.** There is no hub-wide lock. Each project has two
+(`HubService::lock_state`, `lock_publish`), and a request takes only what it changes,
+for as long as it changes it:
+
+| work | lock |
+|------|------|
+| object reads: `missing`, `get_objects`, `reachable`, `verification`, `reviews` (what a clone or pull asks for, batch after batch) | none: each runs on its own read-only view (`ProjectStore::reader()`, a SQLite WAL snapshot) |
+| a push | none while it checks the pushed history (on a read-only view); the project's state lock only to move the branch, land requests and sync locks |
+| locks, coordination, `refs`, `put_objects`, an MCP tool | the project's state lock, for that one step |
+| MCP `hs_verify` | none while it runs (the state lock only to bring the workspace up to date first): it runs on a connection of its own (`Workspace::connect`), as `hs verify` does from another process; the verification lock in `.hs/verify` keeps runs from sharing the build tree |
+| MCP `hs_render` / `hs_publish`, publish jobs | the project's publish lock (one at a time per project), on a connection of their own |
+| webhooks | the state lock to read due events; posted without it |
+
+So one agent's test run, a large clone or a publish holds up neither the project's
+other agents nor other projects. The HTTP server has 64 workers, so agents waiting on
+event long polls (up to 60 s each) leave plenty for everyone else. A pull or clone
+stores each batch of objects in its own short transaction, so the client's store stays
+usable by its other agents meanwhile; commits are stored last, oldest first, so a pull
+cut short leaves no commit whose history is missing, and the next pull tells the hub only
+about commits its refs lead to. A cached workspace (`--force-cache`) runs everything,
+`hs_verify` included, under the state lock, since its store changes only through the
+workspace; so does `--verify-on-push`, which runs the tests in the hub's workspace.
+
 ### Publishing to git ("nightly builds")
 
 The hub can render a branch and commit it to an ordinary git repository, so GitHub

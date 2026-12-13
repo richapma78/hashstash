@@ -26,6 +26,17 @@ Workspace::Workspace(std::shared_ptr<ProjectStore> p, const fs::path& cache_dir,
   repo_->set_agent("hub");
 }
 
+std::optional<WorkspaceConnection> Workspace::connect(const std::string& agent) const {
+  if (!native_) return std::nullopt;
+  WorkspaceConnection c;
+  c.repo = Repo::open(native_->root());
+  c.repo->set_agent(agent);
+  const Config& cfg = c.repo->config();
+  c.coord = sql_coordination(c.repo->store(), cfg.lock_minutes, cfg.lock_claim_seconds);
+  c.repo->set_coordination_override(c.coord.get());
+  return c;
+}
+
 void Workspace::open_cache() {
   std::string cfg = p_->config_text();
   fs::path root = dir_ / from_utf8(p_->name());

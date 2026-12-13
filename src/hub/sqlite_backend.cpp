@@ -14,6 +14,40 @@ namespace hs {
 
 namespace {
 
+std::map<std::string, Hash> branch_heads(const Store& s) {
+  std::map<std::string, Hash> out;
+  for (auto& [k, v] : s.refs_with_prefix("branch/"))
+    if (!v.empty()) out[k.substr(7)] = v;
+  return out;
+}
+
+std::string verification_column(const Store& s, const char* sql, const Hash& ns) {
+  Stmt st(s.db(), sql);
+  st.bind(1, ns);
+  return st.step() ? st.text(0) : "";
+}
+
+// A hosted project read on its own read-only connection. Opening it pins one
+// WAL snapshot (see Store's read-only mode), so a request sees one consistent
+// state however long it reads, and the project's writer carries on meanwhile.
+class SqliteReader : public ObjectSource {
+ public:
+  explicit SqliteReader(const fs::path& db) : store_(to_generic(db), true) {}
+  bool has(const Hash& h) override { return store_.has(h); }
+  std::optional<Object> get(const Hash& h) override { return store_.get(h); }
+  std::map<std::string, Hash> branches() override { return branch_heads(store_); }
+  std::string verification(const Hash& ns) override {
+    return verification_column(store_, "SELECT status FROM verification WHERE ns = ?", ns);
+  }
+  std::string verification_report(const Hash& ns) override {
+    return verification_column(store_, "SELECT report FROM verification WHERE ns = ?", ns);
+  }
+  nlohmann::json reviews_after(long long seq) override { return hs::reviews_after(store_, seq); }
+
+ private:
+  Store store_;
+};
+
 class SqliteProject : public ProjectStore {
  public:
   SqliteProject(std::string name, std::unique_ptr<Repo> repo)
@@ -21,6 +55,9 @@ class SqliteProject : public ProjectStore {
         coord_(sql_coordination(repo_->store(), [this] { return lock_times(); })) {}
   std::string name() const override { return name_; }
   Repo* native_repo() override { return repo_.get(); }
+  std::unique_ptr<ObjectSource> reader() override {
+    return std::make_unique<SqliteReader>(repo_->hs_dir() / "store.db");
+  }
 
   bool has(const Hash& h) override { return store().has(h); }
   std::optional<Object> get(const Hash& h) override { return store().get(h); }
@@ -29,12 +66,7 @@ class SqliteProject : public ProjectStore {
     st.bind(1, h).bind(2, o.kind).bind_blob(3, o.body).run();
   }
 
-  std::map<std::string, Hash> branches() override {
-    std::map<std::string, Hash> out;
-    for (auto& [k, v] : store().refs_with_prefix("branch/"))
-      if (!v.empty()) out[k.substr(7)] = v;
-    return out;
-  }
+  std::map<std::string, Hash> branches() override { return branch_heads(store()); }
   bool cas_branch(const std::string& branch, const Hash& old_head, const Hash& new_head) override {
     return cas_ref("branch/" + branch, old_head, new_head);
   }
@@ -77,15 +109,10 @@ class SqliteProject : public ProjectStore {
     st.bind(1, ns).bind(2, status).bind(3, now_seconds()).bind(4, report).run();
   }
   std::string verification(const Hash& ns) override {
-    Stmt st(store().db(), "SELECT status FROM verification WHERE ns = ?");
-    st.bind(1, ns);
-    return st.step() ? st.text(0) : "";
+    return verification_column(store(), "SELECT status FROM verification WHERE ns = ?", ns);
   }
-
   std::string verification_report(const Hash& ns) override {
-    Stmt st(store().db(), "SELECT report FROM verification WHERE ns = ?");
-    st.bind(1, ns);
-    return st.step() ? st.text(0) : "";
+    return verification_column(store(), "SELECT report FROM verification WHERE ns = ?", ns);
   }
   void put_review(const nlohmann::json& r) override { store_review(store(), review_from_json(r), true); }
   nlohmann::json reviews_after(long long seq) override { return hs::reviews_after(store(), seq); }

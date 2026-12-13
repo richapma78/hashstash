@@ -22,8 +22,10 @@
 //                {ns: [...]}         -> {reports: [{ns, status, report}]}
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <map>
 #include <memory>
+#include <mutex>
 
 #include "hub/access.h"
 #include "hub/backend.h"
@@ -56,17 +58,42 @@ class HubService {
   // Posts new events to webhook subscribers. Returns how many posts were made.
   int deliver_webhooks();
   HubBackend& backend() { return backend_; }
-  Access& access() { return access_; }
+  Access& access() { return access_; }  // safe from any thread: each call is one backend query
+
+  // Each project has its own locks, so work on one project never waits for
+  // another project's:
+  //   state    the project's store connection and its workspace. Held only
+  //            for short steps: one sync or coordination call, one MCP tool.
+  //   publish  the files a publish or render writes (the git working copy).
+  //            Held through a whole publish, which runs on a connection of
+  //            its own (Workspace::connect), so the project's other requests
+  //            carry on meanwhile.
+  // Take publish before state, never the other way round. Reads of objects
+  // (clone, pull, the checks on a push) take neither: they run on the
+  // backend's read-only view (ProjectStore::reader). handle() and the job
+  // runners take what they need themselves.
+  std::unique_lock<std::timed_mutex> lock_state(const std::string& project);
+  // Waits at most `wait`; the result does not own the lock if it was busy all that time.
+  std::unique_lock<std::timed_mutex> lock_state(const std::string& project, std::chrono::milliseconds wait);
+  std::unique_lock<std::timed_mutex> lock_publish(const std::string& project);
   // The project's workspace, brought up to date (nullptr if no such project).
+  // Hold the project's state lock while using it.
   Workspace* workspace(const std::string& project);
 
  private:
-  nlohmann::json push(ProjectStore& p, const nlohmann::json& req, const Principal& who);
+  struct ProjectLocks {
+    std::timed_mutex state, publish;
+  };
+  ProjectLocks& locks(const std::string& project);
+  std::string run_job(const HubJob& job);
+  nlohmann::json push(const std::string& project, ProjectStore& p, const nlohmann::json& req, const Principal& who);
   nlohmann::json handle_op(const std::string& project, const std::string& op, const nlohmann::json& req,
                            const Principal& who);
   HubBackend& backend_;
   Access access_;
   HubOptions opt_;
+  std::mutex maps_mu_;  // guards the two maps below (not what they hold)
+  std::map<std::string, std::unique_ptr<ProjectLocks>> locks_;
   std::map<std::string, std::unique_ptr<Workspace>> workspaces_;
 };
 

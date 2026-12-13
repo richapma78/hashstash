@@ -151,10 +151,13 @@ The list remains the entry point even when the hub hosts only one project.
 Commit history has its own `/ui/p/<project>/commits` address.
 
 Hub browsing uses a separate read-only SQLite WAL snapshot for each request,
-without the shared project write mutex. A slow page does not hold up other
+without the project's lock. A slow page does not hold up other
 page reads or project writes; each page sees a consistent committed state.
 Page reads have a cooperative ten-second work budget. A timeout releases
-only that request's snapshot. Actions that save data still serialize writes.
+only that request's snapshot. Actions that save data (recording a review) take
+that project's lock briefly. Clones and pulls read the same way, and an agent's
+test run or a publish on the hub holds up neither the project's other agents nor
+other projects (DESIGN.md, "Locking inside one hub server").
 
 Commit counts are recorded change entries (definitions, files and metadata),
 not line counts. Red and green previews show removed and added lines with

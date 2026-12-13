@@ -1,6 +1,7 @@
 #include "hub/service.h"
 
 #include <deque>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <unordered_set>
@@ -21,7 +22,7 @@ using json = nlohmann::json;
 
 namespace {
 
-Object must(ProjectStore& p, const Hash& h) {
+Object must(ObjectSource& p, const Hash& h) {
   auto o = p.get(h);
   if (!o) throw std::runtime_error("hub is missing object #" + short_hash(h));
   return *o;
@@ -29,7 +30,7 @@ Object must(ProjectStore& p, const Hash& h) {
 
 // Every object reachable from root that the hub lacks. Stops descending at
 // commits in stop (history the hub already holds completely).
-std::vector<Hash> missing_closure(ProjectStore& p, const Hash& root, const std::unordered_set<Hash>& stop) {
+std::vector<Hash> missing_closure(ObjectSource& p, const Hash& root, const std::unordered_set<Hash>& stop) {
   std::vector<Hash> missing;
   std::unordered_set<Hash> seen;
   std::deque<Hash> q{root};
@@ -47,7 +48,7 @@ std::vector<Hash> missing_closure(ProjectStore& p, const Hash& root, const std::
   return missing;
 }
 
-std::unordered_set<Hash> ancestors(ProjectStore& p, const Hash& head) {
+std::unordered_set<Hash> ancestors(ObjectSource& p, const Hash& head) {
   std::unordered_set<Hash> out;
   std::deque<Hash> q;
   if (!head.empty()) q.push_back(head);
@@ -64,7 +65,7 @@ std::unordered_set<Hash> ancestors(ProjectStore& p, const Hash& head) {
 }
 
 // lineage -> definition hash for a namespace (same naming rules as flatten()).
-std::map<std::string, Hash> lineage_hashes(ProjectStore& p, const Hash& ns_hash) {
+std::map<std::string, Hash> lineage_hashes(ObjectSource& p, const Hash& ns_hash) {
   std::map<std::string, Hash> out;
   if (ns_hash.empty()) return out;
   json ns = json::parse(must(p, ns_hash).body);
@@ -98,7 +99,7 @@ std::map<std::string, Hash> lineage_hashes(ProjectStore& p, const Hash& ns_hash)
 
 json lock_json(const LockRec& l) { return l.to_json(); }
 
-std::map<std::string, std::string> lineage_names(ProjectStore& p,const Hash& ns_hash) {
+std::map<std::string, std::string> lineage_names(ObjectSource& p,const Hash& ns_hash) {
   std::map<std::string,std::string> out;
   if(ns_hash.empty())return out;
   json ns=json::parse(must(p,ns_hash).body);
@@ -170,9 +171,66 @@ json bind_identity(const std::string& op, json req, const Principal& who) {
   return req;
 }
 
-std::string commit_ns(ProjectStore& p, const Hash& c) {
+std::string commit_ns(ObjectSource& p, const Hash& c) {
   if (c.empty()) return "";
   return json::parse(must(p, c).body).at("ns");
+}
+
+// Operations that only read objects and the records keyed by them: what a
+// clone or pull asks for, batch after batch. They run on a read-only view of
+// the project, without its lock (see HubService::handle_op).
+const std::set<std::string> kObjectReads = {"missing", "get_objects", "reachable", "verification", "reviews"};
+
+json object_read(ObjectSource& p, const std::string& op, const json& req) {
+  if (op == "missing") {
+    json out = json::array();
+    for (auto& h : req.at("hashes"))
+      if (!p.has(h)) out.push_back(h);
+    return {{"missing", out}};
+  }
+  if (op == "get_objects") {
+    json out = json::array();
+    for (auto& h : req.at("hashes")) {
+      auto o = p.get(h);
+      if (o) out.push_back({{"h", h}, {"k", o->kind}, {"b", base64_encode(o->body)}});
+    }
+    return {{"objects", out}};
+  }
+  if (op == "reachable") {
+    std::unordered_set<Hash> have;
+    for (auto& h : req.value("have", json::array())) have.insert(h);
+    std::vector<Hash> out;
+    std::unordered_set<Hash> seen;
+    std::deque<Hash> q{req.at("from").get<std::string>()};
+    while (!q.empty()) {
+      Hash h = q.front();
+      q.pop_front();
+      if (!seen.insert(h).second || have.count(h)) continue;
+      auto o = p.get(h);
+      if (!o) continue;
+      out.push_back(h);
+      for (auto& r : object_refs(*o)) q.push_back(r);
+    }
+    return {{"hashes", out}};
+  }
+  if (op == "reviews") return p.reviews_after(req.value("after", 0LL));
+  if (op == "verification") {
+    auto one = [&](const Hash& ns) {
+      std::string rep = p.verification_report(ns);
+      json out = {{"ns", ns}, {"status", p.verification(ns)}};
+      try {
+        out["report"] = rep.empty() ? json::object() : json::parse(rep);
+      } catch (...) {
+        out["report"] = json::object();
+      }
+      return out;
+    };
+    if (req.at("ns").is_string()) return one(req["ns"]);
+    json all = json::array();
+    for (auto& ns : req["ns"]) all.push_back(one(ns));
+    return {{"reports", all}};
+  }
+  throw std::runtime_error("unknown operation " + op);
 }
 
 }  // namespace
@@ -182,50 +240,91 @@ HubService::HubService(HubBackend& backend, HubOptions opt) : backend_(backend),
 }
 HubService::~HubService() = default;
 
-Workspace* HubService::workspace(const std::string& project) {
-  auto it = workspaces_.find(project);
-  if (it == workspaces_.end()) {
-    auto p = backend_.project(project, false);
-    if (!p) return nullptr;
-    auto ws = std::make_unique<Workspace>(p, from_utf8(opt_.cache_dir), opt_.force_cache);
-    it = workspaces_.emplace(project, std::move(ws)).first;
-  }
-  it->second->refresh();
-  return it->second.get();
+HubService::ProjectLocks& HubService::locks(const std::string& project) {
+  std::lock_guard<std::mutex> g(maps_mu_);
+  auto& l = locks_[project];
+  if (!l) l = std::make_unique<ProjectLocks>();
+  return *l;
+}
+std::unique_lock<std::timed_mutex> HubService::lock_state(const std::string& project) {
+  return std::unique_lock<std::timed_mutex>(locks(project).state);
+}
+std::unique_lock<std::timed_mutex> HubService::lock_state(const std::string& project, std::chrono::milliseconds wait) {
+  return std::unique_lock<std::timed_mutex>(locks(project).state, wait);
+}
+std::unique_lock<std::timed_mutex> HubService::lock_publish(const std::string& project) {
+  return std::unique_lock<std::timed_mutex>(locks(project).publish);
 }
 
-json HubService::push(ProjectStore& p, const json& req, const Principal& who) {
+Workspace* HubService::workspace(const std::string& project) {
+  Workspace* ws = nullptr;
+  {
+    std::lock_guard<std::mutex> g(maps_mu_);
+    auto it = workspaces_.find(project);
+    if (it != workspaces_.end()) ws = it->second.get();
+  }
+  if (!ws) {
+    auto p = backend_.project(project, false);
+    if (!p) return nullptr;
+    auto made = std::make_unique<Workspace>(p, from_utf8(opt_.cache_dir), opt_.force_cache);
+    std::lock_guard<std::mutex> g(maps_mu_);
+    ws = workspaces_.emplace(project, std::move(made)).first->second.get();
+  }
+  ws->refresh();
+  return ws;
+}
+
+json HubService::push(const std::string& project, ProjectStore& p, const json& req, const Principal& who) {
   std::string branch = req.value("branch", "main");
   Hash old_head = req.value("old", ""), new_head = req.at("new");
   std::string agent = req.value("agent", "someone");
 
-  auto o = p.get(new_head);
+  // The checks below walk the pushed history: they read only objects, so on
+  // a read-only view they hold no lock, and a large push is checked while the
+  // project's other requests carry on. (Without a view they read the store
+  // itself, under the lock.) Nothing they find can be invalidated before the
+  // push lands: the branch moves only by compare-and-swap from old_head.
+  std::unique_ptr<ObjectSource> view = p.reader();
+  std::unique_lock<std::timed_mutex> held;
+  if (!view) held = lock_state(project);
+  ObjectSource& r = view ? *view : static_cast<ObjectSource&>(p);
+
+  auto o = r.get(new_head);
   if (!o || o->kind != "commit") throw std::runtime_error("push: commit #" + short_hash(new_head) + " not uploaded");
-  auto known = ancestors(p, old_head);
-  auto missing = missing_closure(p, new_head, known);
+  auto known = ancestors(r, old_head);
+  auto missing = missing_closure(r, new_head, known);
   if (!missing.empty())
     throw std::runtime_error("push: " + std::to_string(missing.size()) + " objects missing, e.g. #" +
                              short_hash(missing[0]));
-  if (!old_head.empty() && !ancestors(p, new_head).count(old_head))
+  auto pushed = ancestors(r, new_head);
+  if (!old_head.empty() && !pushed.count(old_head))
     throw std::runtime_error("push: not a fast-forward of " + branch + "; pull and merge first");
 
   // Locks: the pushing agent's locks replace its previous set on the hub; a
   // change to a definition someone else holds is refused.
-  Hash old_ns = commit_ns(p, old_head), new_ns = commit_ns(p, new_head);
-  auto before = lineage_hashes(p, old_ns), after = lineage_hashes(p, new_ns);
+  Hash old_ns = commit_ns(r, old_head), new_ns = commit_ns(r, new_head);
+  auto before = lineage_hashes(r, old_ns), after = lineage_hashes(r, new_ns);
   std::set<std::string> changed;
   for (auto& [id, h] : after)
     if (!before.count(id) || before[id] != h) changed.insert(id);
   for (auto& [id, h] : before)
     if (!after.count(id)) changed.insert(id);
   if (who.is_worker() && !who.scope.empty()) {
-    auto names = lineage_names(p, new_ns), old_names = lineage_names(p, old_ns);
+    auto names = lineage_names(r, new_ns), old_names = lineage_names(r, old_ns);
     for (auto& id : changed) {
       std::string n = names.count(id) ? names[id] : old_names[id];
       if (!Access::in_scope(who.scope, n))
         throw std::runtime_error("push: " + n + " is outside your key's scope (" + who.scope + ")");
     }
   }
+  // Requests resolved by the commits this push brings are done once it lands.
+  std::vector<std::string> landed;
+  for (auto& c : pushed)
+    if (!known.count(c)) landed.push_back(c);
+
+  // From here the push changes the project: under its lock, briefly.
+  view.reset();
+  if (!held.owns_lock()) held = lock_state(project);
   for (auto& l : p.coord().locks())
     if (changed.count(l.target) && l.holder != agent)
       throw std::runtime_error("push: " + l.name + " is locked on the hub by " + l.holder +
@@ -257,11 +356,6 @@ json HubService::push(ProjectStore& p, const json& req, const Principal& who) {
   if (!p.cas_branch(branch, old_head, new_head))
     throw std::runtime_error("push: " + branch + " moved on the hub; pull and retry");
   p.log_push(branch, old_head, new_head, agent);
-
-  // Requests resolved by the commits this push brought are done now.
-  std::vector<std::string> landed;
-  for (auto& c : ancestors(p, new_head))
-    if (!known.count(c)) landed.push_back(c);
   int done = p.coord().land(landed, new_head);
 
   // This agent's locks become the set it sent (released ones go to whoever queued).
@@ -306,9 +400,12 @@ json HubService::handle(const std::string& project, const std::string& op, const
     w.kind = req_in.value("kind", "");
     w.link = req_in.value("link", "");
     w.priority = req_in.value("priority", -1);
-    if (!p->coord().work(w.id) && w.title.empty())
-      throw std::runtime_error("new work item " + w.id + " needs a title (what it is for)");
-    p->coord().put_work(w);
+    {
+      auto held = lock_state(project);
+      if (!p->coord().work(w.id) && w.title.empty())
+        throw std::runtime_error("new work item " + w.id + " needs a title (what it is for)");
+      p->coord().put_work(w);
+    }
     auto issued = access_.issue_worker(who, w.id, req_in.value("scope", ""), req_in.value("hours", 24),
                                        req_in.value("label", ""));
     return {{"key", issued.key.to_json()}, {"text", issued.text}};
@@ -324,16 +421,21 @@ json HubService::handle_op(const std::string& project, const std::string& op, co
   auto p = backend_.project(project, false);
   if (!p) throw std::runtime_error("no project '" + project + "' on this hub");
 
+  // Object reads (a clone or pull, batch after batch) take no lock: each runs
+  // on its own read-only view, so fetching a whole project holds up nobody.
+  if (kObjectReads.count(op)) {
+    if (auto view = p->reader()) return object_read(*view, op, req);
+    auto held = lock_state(project);
+    return object_read(*p, op, req);
+  }
+  if (op == "push") return push(project, *p, req, who);  // locks only while it changes the project
+
+  // Everything else is one short step on the project's store, under its lock.
+  auto held = lock_state(project);
   if (op == "refs") {
     json locks = json::array();
     for (auto& l : p->coord().locks()) locks.push_back(lock_json(l));
     return {{"branches", p->branches()}, {"locks", locks}};
-  }
-  if (op == "missing") {
-    json out = json::array();
-    for (auto& h : req.at("hashes"))
-      if (!p->has(h)) out.push_back(h);
-    return {{"missing", out}};
   }
   if (op == "put_objects") {
     int n = 0;
@@ -353,32 +455,6 @@ json HubService::handle_op(const std::string& project, const std::string& op, co
     }
     return {{"stored", n}};
   }
-  if (op == "get_objects") {
-    json out = json::array();
-    for (auto& h : req.at("hashes")) {
-      auto o = p->get(h);
-      if (o) out.push_back({{"h", h}, {"k", o->kind}, {"b", base64_encode(o->body)}});
-    }
-    return {{"objects", out}};
-  }
-  if (op == "reachable") {
-    std::unordered_set<Hash> have;
-    for (auto& h : req.value("have", json::array())) have.insert(h);
-    std::vector<Hash> out;
-    std::unordered_set<Hash> seen;
-    std::deque<Hash> q{req.at("from").get<std::string>()};
-    while (!q.empty()) {
-      Hash h = q.front();
-      q.pop_front();
-      if (!seen.insert(h).second || have.count(h)) continue;
-      auto o = p->get(h);
-      if (!o) continue;
-      out.push_back(h);
-      for (auto& r : object_refs(*o)) q.push_back(r);
-    }
-    return {{"hashes", out}};
-  }
-  if (op == "push") return push(*p, req, who);
   if (op == "put_reviews") {
     int n = 0;
     for (auto& r : req.at("reviews")) {
@@ -386,23 +462,6 @@ json HubService::handle_op(const std::string& project, const std::string& op, co
       ++n;
     }
     return {{"stored", n}};
-  }
-  if (op == "reviews") return p->reviews_after(req.value("after", 0LL));
-  if (op == "verification") {
-    auto one = [&](const Hash& ns) {
-      std::string rep = p->verification_report(ns);
-      json out = {{"ns", ns}, {"status", p->verification(ns)}};
-      try {
-        out["report"] = rep.empty() ? json::object() : json::parse(rep);
-      } catch (...) {
-        out["report"] = json::object();
-      }
-      return out;
-    };
-    if (req.at("ns").is_string()) return one(req["ns"]);
-    json all = json::array();
-    for (auto& ns : req["ns"]) all.push_back(one(ns));
-    return {{"reports", all}};
   }
   if (op == "lock") {
     // How long it lasts is this project's setting here, whatever the client asks for.
@@ -429,10 +488,7 @@ int HubService::run_jobs() {
   while (auto j = backend_.next_job()) {
     std::string result;
     try {
-      Workspace* ws = workspace(j->project);
-      if (!ws) throw std::runtime_error("no project " + j->project);
-      if (j->kind == "publish") result = publish(ws->repo(), j->arg).dump();
-      else result = "unknown job kind";
+      result = run_job(*j);
     } catch (std::exception& e) {
       result = std::string("error: ") + e.what();
     }
@@ -442,30 +498,65 @@ int HubService::run_jobs() {
   return n;
 }
 
+// A publish renders the branch into the git working copy and commits it:
+// minutes for a large project. It holds the project's publish lock (one
+// publish or render of a project at a time) and works on a connection of its
+// own; the state lock is held only to bring the workspace up to date first.
+std::string HubService::run_job(const HubJob& j) {
+  if (j.kind != "publish") return "unknown job kind";
+  auto publishing = lock_publish(j.project);
+  std::optional<WorkspaceConnection> own;
+  {
+    auto held = lock_state(j.project);
+    Workspace* ws = workspace(j.project);
+    if (!ws) throw std::runtime_error("no project " + j.project);
+    own = ws->connect("hub");
+    if (!own) return publish(ws->repo(), j.arg).dump();  // a cached workspace changes only under its lock
+  }
+  return publish(*own->repo, j.arg).dump();
+}
+
 // Webhooks: each subscription gets its agent's new events, in order, as
-// {project, agent, events}. A failed post is retried on the next round.
+// {project, agent, events}. A failed post is retried on the next round. The
+// events are read under the project's lock and posted without it, so a slow
+// or unreachable subscriber holds up no one.
 int HubService::deliver_webhooks() {
+  struct Due {
+    long long sub, last;
+    std::string url, agent;
+    json events;
+  };
   int posts = 0;
   for (auto& name : backend_.projects()) {
     auto p = backend_.project(name, false);
     if (!p) continue;
-    Coordination& c = p->coord();
-    for (auto& sub : c.subscriptions()) {
-      auto events = c.events(sub.agent, sub.after, 50);
-      if (events.empty()) continue;
-      json arr = json::array();
-      for (auto& e : events) arr.push_back(e.to_json());
-      size_t scheme = sub.url.find("://");
-      size_t slash = sub.url.find('/', scheme + 3);
-      std::string base = sub.url.substr(0, slash);
-      std::string path = slash == std::string::npos ? "/" : sub.url.substr(slash);
+    std::vector<Due> due;
+    {
+      auto held = lock_state(name);
+      Coordination& c = p->coord();
+      for (auto& sub : c.subscriptions()) {
+        auto events = c.events(sub.agent, sub.after, 50);
+        if (events.empty()) continue;
+        json arr = json::array();
+        for (auto& e : events) arr.push_back(e.to_json());
+        due.push_back({sub.id, events.back().seq, sub.url, sub.agent, arr});
+      }
+    }
+    for (auto& d : due) {
+      size_t scheme = d.url.find("://");
+      size_t slash = d.url.find('/', scheme + 3);
+      std::string base = d.url.substr(0, slash);
+      std::string path = slash == std::string::npos ? "/" : d.url.substr(slash);
       try {
         httplib::Client cli(base);
         cli.set_connection_timeout(5);
         cli.set_read_timeout(10);
-        auto res = cli.Post(path, json{{"project", name}, {"agent", sub.agent}, {"events", arr}}.dump(), "application/json");
+        auto res = cli.Post(path, json{{"project", name}, {"agent", d.agent}, {"events", d.events}}.dump(), "application/json");
         ++posts;
-        if (res && res->status >= 200 && res->status < 300) c.set_subscription_cursor(sub.id, events.back().seq);
+        if (res && res->status >= 200 && res->status < 300) {
+          auto held = lock_state(name);
+          p->coord().set_subscription_cursor(d.sub, d.last);
+        }
       } catch (...) {
       }
     }
