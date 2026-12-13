@@ -718,9 +718,12 @@ hshub key orchestrator <project> --root <dir> [--days 30] [--label l]
 ```
 
 `tools\install-hub.ps1 [-HubDir dir]` sets up an always-on hub on Windows from a
-build: it copies `hshub.exe` and `hs.exe` into `<dir>in` (so rebuilding never needs
+build: it copies `hshub.exe` and `hs.exe` into `<dir>\bin` (so rebuilding never needs
 the hub stopped), keeps the data in `<dir>\data`, and starts it in the background
-(`start-hub.ps1` / `stop-hub.ps1` in that folder).
+(`start-hub.ps1` / `stop-hub.ps1` in that folder). With `-Autostart` (or
+`autostart-hub.ps1` in that folder; `-Remove` takes it away) a "hashstash hub" logon
+task starts it whenever you log in, as you and with no window, and starts it again if
+it stops (`run-hub.ps1`; restarts are noted in `hub-restarts.log`).
 
 The pages at `/ui/p/<project>/access` list a project's keys, create orchestrator
 keys, revoke keys, and switch key protection on or off.
