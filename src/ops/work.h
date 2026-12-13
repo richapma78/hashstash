@@ -97,8 +97,9 @@ struct WorkCommit {
 // commit() with the request gate: a commit that changes a definition with open
 // change requests from others must resolve them (resolves = request ids) or is
 // refused ([work] requests = "block", the default).
+// names: only these changes of the agent's (see commit()).
 WorkCommit commit_work(Repo& repo, const std::string& message, const std::vector<long long>& resolves = {},
-                       bool keep_locks = false);
+                       bool keep_locks = false, const std::vector<std::string>& names = {});
 
 // Events for this agent since its cursor. advance moves the cursor past them;
 // wait_seconds > 0 waits for one (long poll).

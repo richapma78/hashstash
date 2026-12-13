@@ -16,6 +16,7 @@
 #include "ops/sync.h"
 #include "ops/query.h"
 #include "ops/review.h"
+#include "ops/scope.h"
 #include "ops/tests.h"
 #include "ops/verify.h"
 #include "ops/work.h"
@@ -37,7 +38,10 @@ static const char* kInstructions =
     "refusal says what to do (wait, lock again, or merge with a change made without you). Then add or "
     "link test cases (every function and method needs its own tests); "
     "hs_verify; hs_commit with a description of what changed, check the diff it returns, then "
-    "hs_review your commit. Many agents share this code: hs_work start the feature or bug you are "
+    "hs_review your commit. A commit takes only what you wrote: other agents' uncommitted changes "
+    "stay out of it, and hs_verify tests that same state. Give hs_verify and hs_commit names to "
+    "commit only the definitions or files you consider final; the rest of yours stays uncommitted. "
+    "Many agents share this code: hs_work start the feature or bug you are "
     "on first (locks and requests show it). If hs_lock finds a definition locked, you are put in the "
     "queue for it and told how long to wait: run the command it gives (hs delay --retest-in <seconds> ...) "
     "in your shell; it returns when the time is up, or sooner once the lock is yours, then lock again "
@@ -326,14 +330,24 @@ json McpServer::tool_list() {
            {"name", "text"}),
       tool("hs_diff", "Per-definition diff (line-by-line inside each). Default: last commit to working state.",
            {{"name", name}, {"from", prop("string", "work | head | head~N | @<history id> | <commit>")}, {"to", prop("string", "Same forms")}}),
-      tool("hs_verify", "Check policy and run the linked tests of changed definitions. Required before push.",
-           {{"all", prop("boolean", "Check every definition")}}),
+      tool("hs_verify", "Check policy and run the linked tests of changed definitions. Required before push. "
+           "It tests the state your commit will take: the last commit plus your own changes (or the named ones), "
+           "without other agents' uncommitted changes; left_uncommitted lists what is not part of it.",
+           {{"all", prop("boolean", "Check every definition")},
+            {"names", {{"type", "array"}, {"items", {{"type", "string"}}},
+                       {"description", "Only these changes of yours: the same names you will give hs_commit"}}}}),
       tool("hs_commit",
-           "Commit the working state. The message must describe what changed and why. Returns the "
+           "Commit what you wrote: your own uncommitted changes, never another agent's (those stay in the "
+           "working state, listed in left_uncommitted). With names, only the named ones: commit what you "
+           "consider final and leave the rest of yours uncommitted. To take over a change another agent "
+           "left behind, lock it and name it. The message must describe what changed and why. Returns the "
            "line-by-line diff it committed (capped; hs_show for the rest) so you can confirm it. "
            "Refused while other agents' change requests are open on definitions you changed, unless "
            "resolves lists them (make their change first) or you decline them.",
            {{"message", prop("string", "Description of the change")},
+            {"names", {{"type", "array"}, {"items", {{"type", "string"}}},
+                       {"description", "Only these of your changes: qualified definition names, or a file path for "
+                                       "everything of yours in that file. Omit to commit all of yours."}}},
             {"keep_locks", prop("boolean", "Keep server checkouts through local testing and push; release explicitly when finished")},
             {"resolves", {{"type", "array"}, {"items", {{"type", "integer"}}},
                           {"description", "Ids of requests this commit makes the change for"}}}},
@@ -450,6 +464,14 @@ json McpServer::call_tool(const std::string& t, const json& a) {
     for (auto& l : list_locks(r)) locks.push_back(lock_row(l));
     json j = {{"branch", r.branch()}, {"agent", r.agent()}, {"changes", diff_to_json(s, d, false)},
               {"locks", locks}, {"verified", verification_status(r, r.work_ns_hash())}};
+    {
+      // Whose each uncommitted change is: hs_commit takes only yours.
+      json mine = json::array(), others = json::array();
+      for (auto& w : work_changes(r))
+        (w.by == r.agent() ? mine : others).push_back({{"name", w.name}, {"change", w.kind}, {"by", w.by}});
+      j["yours"] = mine;
+      if (!others.empty()) j["not_yours"] = others;
+    }
     try {
       json w = work_status(r);
       j["work"] = w["work"];
@@ -657,11 +679,17 @@ json McpServer::call_tool(const std::string& t, const json& a) {
     }
     return diff_to_json(s, d, true);
   }
-  if (t == "hs_verify") return verify(r, a.value("all", false));
+  if (t == "hs_verify") {
+    std::vector<std::string> names;
+    for (auto& n : a.value("names", json::array())) names.push_back(n.get<std::string>());
+    return verify(r, a.value("all", false), names);
+  }
   if (t == "hs_commit") {
     std::vector<long long> resolves;
     for (auto& id : a.value("resolves", json::array())) resolves.push_back(id.get<long long>());
-    auto wc = commit_work(r, need_str(a, "message"), resolves, a.value("keep_locks", false));
+    std::vector<std::string> names;
+    for (auto& n : a.value("names", json::array())) names.push_back(n.get<std::string>());
+    auto wc = commit_work(r, need_str(a, "message"), resolves, a.value("keep_locks", false), names);
     auto& c = wc.result;
     json j = {{"commit", short_hash(c.commit)}, {"changes", diff_to_json(r.store(), c.diff, true, 300)}};
     if (!wc.resolved.empty()) {
@@ -676,7 +704,13 @@ json McpServer::call_tool(const std::string& t, const json& a) {
       for (auto& q : wc.left_open) open.push_back(describe_request(q));
       j["still_open"] = open;
     }
-    if (verification_status(r, r.work_ns_hash()) != "passed") j["note"] = "not verified: run hs_verify before pushing";
+    if (!c.left.empty()) {
+      json left = json::array();
+      for (auto& w : c.left) left.push_back({{"name", w.name}, {"change", w.kind}, {"by", w.by}});
+      j["left_uncommitted"] = left;
+    }
+    if (verification_status(r, load_commit(r.store(), c.commit).ns) != "passed")
+      j["note"] = "not verified: run hs_verify (with the same names) before pushing";
     if (c.locks_released) j["locks_released"] = c.locks_released;
     if (c.locks_kept_for_push) {
       j["locks_kept_until_push"] = c.locks_kept_for_push;

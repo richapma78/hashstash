@@ -313,10 +313,12 @@ std::string describe_event(const Event& e) {
   return e.kind + ": " + e.data.dump();
 }
 
-WorkCommit commit_work(Repo& repo, const std::string& message, const std::vector<long long>& resolves, bool keep_locks) {
+WorkCommit commit_work(Repo& repo, const std::string& message, const std::vector<long long>& resolves, bool keep_locks,
+                       const std::vector<std::string>& names) {
   WorkCommit out;
   Store& s = repo.store();
-  auto d = diff_namespaces(s, load_namespace(s, repo.head_ns_hash()), repo.work_ns());
+  CommitScope scope = commit_scope(repo, names);  // what this commit takes, not all that is uncommitted
+  auto d = diff_namespaces(s, load_namespace(s, scope.base), load_namespace(s, scope.ns));
   std::set<std::string> touched;
   for (auto& c : d.defs) touched.insert(c.lineage);
   std::set<long long> resolve_ids(resolves.begin(), resolves.end());
@@ -355,7 +357,7 @@ WorkCommit commit_work(Repo& repo, const std::string& message, const std::vector
   }
   // Keep the locks until the requests are resolved, so releasing them doesn't
   // hand a lock to a requester whose change was just made.
-  out.result = commit(repo, message, true);
+  out.result = commit(repo, message, true, names);
   for (auto& r : to_resolve) out.resolved.push_back(coord->update_request(r.id, "resolve", repo.agent(), "", out.result.commit));
   if (!keep_locks) out.result.locks_released += release_after_commit(repo, &out.result.locks_kept_for_push);
   return out;

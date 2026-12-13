@@ -217,5 +217,46 @@ out=$("$HS" delay --retest-in 1); echo "$out"
 expect '[[ "$out" == *"The time is up. Try again immediately"* ]]' "a plain delay waits its time out"
 run unlock calc/ops.py:mul
 
+echo; echo "=== two agents in one store: a commit takes only what its agent wrote"
+cd "$W"; rm -rf calc-shared calc-shared-head; mkdir calc-shared && cd calc-shared
+export HS_AGENT=alice
+run init shared
+run import "$SRC"
+run commit -m "Import the calc sample"
+# edit_as <agent> <name> <old text> <new text> <reason>: one definition changed through that agent's scratch file.
+edit_as() {
+  local scratch
+  scratch=$(HS_AGENT=$1 "$HS" edit "$2" | sed -n 's/^Opened for editing in //p' | head -1)
+  python - "$scratch" "$3" "$4" <<'PY'
+import sys
+p, old, new = sys.argv[1:4]
+s = open(p, encoding="utf-8").read()
+assert old in s
+open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PY
+  HS_AGENT=$1 "$HS" update -m "$5"
+}
+edit_as alice calc/ops.py:add "return a + b" "return b + a" "add: operands the other way round"
+edit_as bob calc/ops.py:Calculator.clear "self.memory = 0" "self.memory = 0  # reset" "clear: say what it does"
+out=$("$HS" status); echo "$out"
+expect '[[ "$out" == *"Not yours (you are alice)"* && "$out" == *"1 of bob: calc/ops.py:Calculator.clear"* ]]' "status says which uncommitted change is another agent's"
+out=$("$HS" verify); echo "$out"
+expect '[[ "$out" == *"Verification passed"* ]]' "alice verifies what her commit will take"
+out=$("$HS" commit -m "add: operands the other way round"); echo "$out"
+taken="${out%%Left uncommitted*}"
+expect '[[ "$out" == Committed* && "$taken" == *"calc/ops.py:add"* && "$taken" != *"Calculator.clear"* ]]' "alice's commit holds her change and not bob's"
+expect '[[ "$out" == *"Left uncommitted"* && "$out" == *"1 of bob: calc/ops.py:Calculator.clear"* && "$out" != *"Not verified yet"* ]]' "it says what it left, and it is the state she verified"
+out=$("$HS" commit -m "again" 2>&1); echo "$out"
+expect '[[ "$out" == *"nothing of yours to commit"* && "$out" == *"1 of bob"* ]]' "nothing of hers is left to commit"
+"$HS" render --at head --out ../calc-shared-head > /dev/null
+expect 'grep -q "return b + a" ../calc-shared-head/calc/ops.py && ! grep -q "# reset" ../calc-shared-head/calc/ops.py' "the committed file has her change and not his"
+out=$("$HS" commit -m "take bob's" calc/ops.py:Calculator.clear 2>&1); echo "$out"
+expect '[[ "$out" == *"last written by bob"* ]]' "naming another agent's change does not take it"
+export HS_AGENT=bob
+out=$("$HS" commit -m "clear: say what it does" calc/ops.py:Calculator.clear); echo "$out"
+expect '[[ "$out" == Committed* && "$out" == *"Calculator.clear"* && "$out" != *"Left uncommitted"* ]]' "bob commits his change by name and nothing is left"
+out=$("$HS" status); echo "$out"
+expect '[[ "$out" == *"No uncommitted changes"* ]]' "everything is committed"
+
 echo
 if [ $fails -eq 0 ]; then echo "live_python: all checks passed"; else echo "live_python: $fails check(s) FAILED"; exit 1; fi

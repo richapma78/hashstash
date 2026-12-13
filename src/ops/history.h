@@ -7,6 +7,7 @@
 
 #include "ops/diff.h"
 #include "ops/repo.h"
+#include "ops/scope.h"
 
 namespace hs {
 
@@ -15,10 +16,15 @@ struct CommitResult {
   NamespaceDiff diff;
   int locks_released = 0;
   int locks_kept_for_push = 0;  // with a hub: released when the push lands (release_after_commit)
+  std::vector<WorkChange> left;  // uncommitted changes it did not take: other agents', or not named
 };
 
-// Commits the working namespace. message is required: what changed and why.
-CommitResult commit(Repo& repo, const std::string& message, bool keep_locks = false);
+// Commits what this agent wrote in the working state (ops/scope.h): all of
+// it, or with names only the named changes, the ones it considers final.
+// Other agents' uncommitted changes are never taken; they and the unnamed
+// ones stay in the working state. message is required: what changed and why.
+CommitResult commit(Repo& repo, const std::string& message, bool keep_locks = false,
+                    const std::vector<std::string>& names = {});
 
 // Commit log of the current branch (first parents), newest first. With a name,
 // only commits that changed that definition (followed through renames).

@@ -10,6 +10,7 @@
 #include "ops/diff.h"
 #include "ops/import_render.h"
 #include "ops/query.h"
+#include "ops/scope.h"
 #include "ops/tests.h"
 
 #include <chrono>
@@ -269,25 +270,68 @@ std::string verification_status(Repo& repo, const Hash& ns) {
   return st.step() ? st.text(0) : "";
 }
 
-nlohmann::json verify(Repo& repo, bool all) {
+nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only, bool whole_state) {
   OperationLog audit(repo.hs_dir()/"logs","verify",{{"agent",repo.agent()},{"all",all}});
   VerificationLock verification_lock(repo.hs_dir() / "verify");
   Store& s = repo.store();
-  Hash work_hash = repo.work_ns_hash();
+  // The state under test is the one a commit by this agent takes: HEAD and
+  // its own changes, without other agents' unfinished ones.
+  CommitScope scope;
+  if (whole_state) scope.base = repo.head_ns_hash(), scope.work = scope.ns = repo.work_ns_hash();
+  else scope = commit_scope(repo, only);
+  Hash work_hash = scope.ns;
+  const bool partial = scope.ns != scope.work;
   audit.annotate({{"namespace",work_hash}});
   Namespace work = load_namespace(s, work_hash);
   nlohmann::json report = {{"namespace", short_hash(work_hash)}};
+  if (!scope.left.empty()) {
+    nlohmann::json left = nlohmann::json::array();
+    for (auto& c : scope.left) left.push_back({{"name", c.name}, {"change", c.kind}, {"by", c.by}});
+    report["left_uncommitted"] = left;
+  }
+  // The index describes the whole working state. Where that holds more than
+  // the state under test, rows come from the tested namespace itself.
+  std::map<std::string, std::vector<FlatDef>> flat;
+  std::map<std::string, std::string> name_of_id;
+  auto to_row = [](const FlatDef& f) {
+    IndexRow r;
+    r.qname = f.qname, r.short_name = f.def.name, r.file = f.file, r.hash = f.hash, r.lineage = f.lineage;
+    r.kind = f.def.kind, r.lang = f.def.lang, r.parent = f.parent, r.seq = f.seq;
+    return r;
+  };
+  auto row_of = [&](const std::string& qname) -> std::optional<IndexRow> {
+    if (!partial) return row_by_qname(repo, qname);
+    std::string file = qname.substr(0, qname.find(':'));
+    auto it = flat.find(file);
+    if (it == flat.end()) it = flat.emplace(file, flatten_file(s, work, file)).first;
+    for (auto& f : it->second)
+      if (f.qname == qname) return to_row(f);
+    return std::nullopt;
+  };
+  auto rows_of_lineage = [&](const std::string& id) {
+    if (!partial) return rows_by_lineage(repo, id);
+    if (name_of_id.empty())
+      for (auto& [q, i] : work.lineage) name_of_id[i] = q;
+    std::vector<IndexRow> out;
+    auto it = name_of_id.find(id);
+    if (it != name_of_id.end())
+      if (auto r = row_of(it->second)) out.push_back(*r);
+    return out;
+  };
   nlohmann::json failures = nlohmann::json::array(), warnings = nlohmann::json::array();
 
   // Which definitions are under review.
   std::vector<IndexRow> targets;
   if (all) {
-    targets = list_defs(repo, "");
+    if (partial)
+      for (auto& f : flatten(s, work)) targets.push_back(to_row(f));
+    else
+      targets = list_defs(repo, "");
   } else {
     auto d = diff_namespaces(s, load_namespace(s, verify_base(repo)), work);
     for (auto& c : d.defs)
       if (c.kind != "removed")
-        if (auto r = row_by_qname(repo, c.new_name)) targets.push_back(*r);
+        if (auto r = row_of(c.new_name)) targets.push_back(*r);
   }
   nlohmann::json tnames = nlohmann::json::array();
   for (auto& t : targets) tnames.push_back(t.qname);
@@ -329,7 +373,7 @@ nlohmann::json verify(Repo& repo, bool all) {
     if (it == work.tests.end()) return;
     Hash suite = suite_hash(repo, work, t.qname);
     for (auto& tid : it->second)
-      for (auto& tr : rows_by_lineage(repo, tid)) {
+      for (auto& tr : rows_of_lineage(tid)) {
         test_rows[tr.qname] = tr;
         suites_of_test[tr.qname].insert(suite);
       }
@@ -351,7 +395,7 @@ nlohmann::json verify(Repo& repo, bool all) {
         for (auto& e : level) {
           std::string caller = e["name"].get<std::string>();
           if (covered.count(caller)) continue;
-          auto row = row_by_qname(repo, caller);
+          auto row = row_of(caller);
           if (!row) continue;
           if (!is_test_def(row->file, row->qname, &repo.config())) impacted.push_back(caller);
           add_tests_of(*row);
@@ -474,7 +518,7 @@ nlohmann::json verify(Repo& repo, bool all) {
   Stmt st(s.db(),
           "INSERT OR REPLACE INTO verification(ns, status, time, agent, report) VALUES (?, ?, ?, ?, ?)");
   st.bind(1, work_hash).bind(2, status).bind(3, now_seconds()).bind(4, repo.agent()).bind(5, report.dump()).run();
-  repo.record("verify", work_hash, "", status + ": " + std::to_string(ran.size()) + " tests, " +
+  repo.record("verify", scope.work, "", status + ": " + std::to_string(ran.size()) + " tests, " +
                                            std::to_string(failures.size()) + " failures");
   if (status == "passed") {
     try {  // no hub: requests resolved on this branch are done now their tests passed

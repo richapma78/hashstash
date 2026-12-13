@@ -3,14 +3,23 @@
 // (tests linked, size limits) for changed definitions, renders the working
 // namespace, runs the linked tests, and records the result against the
 // namespace hash. A push only accepts verified namespaces.
+//
+// What is verified is what a commit by this agent takes (ops/scope.h): HEAD
+// plus its own changes, or the named ones. Other agents' unfinished changes
+// in the working state are not part of it.
 #include <nlohmann/json.hpp>
+#include <string>
+#include <vector>
 
 #include "ops/repo.h"
 
 namespace hs {
 
 // all = check every definition, not just those changed since HEAD.
-nlohmann::json verify(Repo& repo, bool all = false);
+// only = the changes a commit will name. whole_state = the working state as
+// it is, whoever wrote it (the hub checking a push it received).
+nlohmann::json verify(Repo& repo, bool all = false, const std::vector<std::string>& only = {},
+                      bool whole_state = false);
 // "passed", "failed", or "" if never verified.
 std::string verification_status(Repo& repo, const Hash& ns);
 

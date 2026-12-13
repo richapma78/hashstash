@@ -325,7 +325,22 @@ void mark_for_push(Repo& repo, const std::string& target) {
 
 int release_after_commit(Repo& repo, int* kept_for_push) {
   if (kept_for_push) *kept_for_push = 0;
-  if (repo.coordination_override() || !coordinated_by_hub(repo)) return release_all(repo);
+  if (repo.coordination_override() || !coordinated_by_hub(repo)) {
+    // Nowhere to land: a lock goes once its work is committed. A commit takes
+    // only what its agent wrote or named (ops/scope.h), so a lock over work
+    // that is still uncommitted stays.
+    Unpushed left;
+    Store& s = repo.store();
+    left.hub = load_namespace(s, repo.head_ns_hash());
+    left.work = repo.work_ns();
+    left.diff = diff_namespaces(s, left.hub, left.work);
+    left.known = true;
+    if (left.diff.empty()) return release_all(repo);
+    int gone = 0;
+    for (auto& l : list_locks(repo))
+      if (l.holder == repo.agent() && !covers_unpushed(left, l)) gone += release_lock(repo, l.target);
+    return gone;
+  }
   Unpushed u = unpushed_work(repo);
   int released = 0;
   // Every lock held in this agent's name, however this store came to know of it.

@@ -243,9 +243,9 @@ json HubService::push(ProjectStore& p, const json& req, const Principal& who) {
     Repo& r = ws->repo();
     Hash keep = r.work_ns_hash();
     r.set_work_ns_hash(new_ns, "verify", "hub verification of #" + short_hash(new_head));
-    json v = verify(r, false);
+    json v = verify(r, false, {}, true);  // the pushed state as it is, whoever wrote it
     if (v["status"] != "passed") {
-      r.set_work_ns_hash(keep, "rollback", "hub verification failed");
+      r.set_work_ns_hash(keep, "verify", "hub verification failed");
       throw std::runtime_error("push: hub verification failed: " + v["failures"].dump());
     }
     report = v.dump();

@@ -7,18 +7,20 @@
 
 namespace hs {
 
-CommitResult commit(Repo& repo, const std::string& message, bool keep_locks) {
+CommitResult commit(Repo& repo, const std::string& message, bool keep_locks, const std::vector<std::string>& names) {
   if (trim(message).empty())
     throw std::runtime_error("a commit needs a description of what changed (-m \"...\")");
   Store& s = repo.store();
   CommitResult res;
-  Hash work = repo.work_ns_hash();
-  Hash head_ns = repo.head_ns_hash();
-  if (work == head_ns) throw std::runtime_error("nothing to commit");
-  res.diff = diff_namespaces(s, load_namespace(s, head_ns), load_namespace(s, work));
+  CommitScope scope = commit_scope(repo, names);
+  if (scope.work == scope.base) throw std::runtime_error("nothing to commit");
+  if (scope.ns == scope.base) throw std::runtime_error(nothing_taken_message(repo, scope));
+  Hash work = scope.work;  // stays as it is: what the commit left out is still uncommitted there
+  res.diff = diff_namespaces(s, load_namespace(s, scope.base), load_namespace(s, scope.ns));
+  res.left = scope.left;
 
   Commit c;
-  c.ns = work;
+  c.ns = scope.ns;
   if (auto h = repo.head_commit()) c.parents.push_back(*h);
   c.author = repo.agent();
   c.time = now_seconds();

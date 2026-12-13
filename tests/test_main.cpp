@@ -30,6 +30,7 @@
 #include "ops/import_render.h"
 #include "ops/repo.h"
 #include "ops/review.h"
+#include "ops/scope.h"
 #include "ops/diff.h"
 
 using namespace hs;
@@ -2681,6 +2682,252 @@ TEST(handed_over_lock_must_be_taken) {
     int queued = 0;
     for (auto& q : coordination(*r)->requests(mine)) queued += q.kind == "lock" && q.is_open();
     CHECK(queued == 0);
+  }
+  fs::remove_all(dir);
+}
+
+// ---- a commit takes only what its agent wrote ---------------------------------
+
+namespace {
+// One definition rewritten in the working state, as the repo's current agent.
+void rewrite(Repo& r, const std::string& name, const std::string& code) {
+  Namespace ns = r.work_ns();
+  auto e = replace_def(r, ns, resolve_name(r, name).qname, code, "", "test");
+  if (!e.ok) throw std::runtime_error(e.error);
+  commit_edits(r, ns, {&e});
+}
+void add_code(Repo& r, const std::string& file, const std::string& container, const std::string& code) {
+  Namespace ns = r.work_ns();
+  auto e = add_def(r, ns, file, container, "", code, "test");
+  if (!e.ok) throw std::runtime_error(e.error);
+  commit_edits(r, ns, {&e});
+}
+std::string file_at(Repo& r, const Hash& ns_hash, const std::string& file) {
+  Namespace ns = load_namespace(r.store(), ns_hash);
+  auto it = ns.files.find(file);
+  return it == ns.files.end() ? "<no file>" : render_entry(r.store(), it->second);
+}
+std::string head_file(Repo& r, const std::string& file) { return file_at(r, r.head_ns_hash(), file); }
+std::string work_file(Repo& r, const std::string& file) { return file_at(r, r.work_ns_hash(), file); }
+bool has(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+std::string error_of(const std::function<void()>& f) {
+  try {
+    f();
+  } catch (std::exception& e) {
+    return e.what();
+  }
+  return "";
+}
+}  // namespace
+
+TEST(commit_takes_only_what_its_agent_wrote) {
+  fs::path dir = temp_dir("scope");
+  {
+    auto r = Repo::init(dir, "scope");
+    r->set_agent("alice");
+    store_test_code(*r, "calc.py", "def one():\n    return 1\n\n\ndef two():\n    return 2\n\n\ndef three():\n    return 3\n");
+    commit(*r, "initial");
+
+    // Two agents change different definitions in the one working state.
+    rewrite(*r, "one", "def one():\n    return 11\n");
+    r->set_agent("bob");
+    rewrite(*r, "two", "def two():\n    return 22\n");
+    add_code(*r, "calc.py", "", "def four():\n    return 4\n");
+    auto changes = work_changes(*r);
+    CHECK(changes.size() == 3);
+    for (auto& c : changes) CHECK(c.by == (c.name == "calc.py:one" ? "alice" : "bob"));
+
+    // Alice's commit holds her change and nothing of Bob's; his work stays, uncommitted.
+    r->set_agent("alice");
+    Hash work_before = r->work_ns_hash();
+    auto ca = commit(*r, "one returns 11");
+    std::string head = head_file(*r, "calc.py");
+    CHECK(has(head, "return 11") && has(head, "return 2\n") && has(head, "return 3\n"));
+    CHECK(!has(head, "return 22") && !has(head, "def four"));
+    CHECK(ca.diff.defs.size() == 1 && ca.diff.defs[0].new_name == "calc.py:one");
+    CHECK(ca.left.size() == 2 && ca.left[0].by == "bob");
+    CHECK(r->work_ns_hash() == work_before);
+    CHECK(has(work_file(*r, "calc.py"), "return 22") && has(work_file(*r, "calc.py"), "def four"));
+    // The commit keeps every definition's identity: nothing reads as removed and added again.
+    {
+      Namespace h = load_namespace(r->store(), r->head_ns_hash()), w = r->work_ns();
+      for (auto q : {"calc.py:one", "calc.py:two", "calc.py:three"}) CHECK(h.lineage.count(q) && h.lineage[q] == w.lineage[q]);
+      CHECK(!h.lineage.count("calc.py:four"));
+    }
+    // She has nothing more: the rest is Bob's, and the refusal says so.
+    std::string none = error_of([&] { commit(*r, "again"); });
+    CHECK(has(none, "nothing of yours to commit") && has(none, "2 of bob") && has(none, "you are alice"));
+    // Naming someone else's change does not take it either.
+    std::string his = error_of([&] { commit(*r, "take two", false, {"two"}); });
+    CHECK(has(his, "last written by bob") && has(his, "lock it"));
+
+    // Bob commits the one he considers final, by name; his other change stays uncommitted.
+    r->set_agent("bob");
+    CHECK(has(error_of([&] { commit(*r, "x", false, {"one"}); }), "has no uncommitted change"));
+    auto cb = commit(*r, "two returns 22", false, {"two"});
+    head = head_file(*r, "calc.py");
+    CHECK(has(head, "return 11") && has(head, "return 22") && !has(head, "def four"));
+    CHECK(cb.left.size() == 1 && cb.left[0].name == "calc.py:four" && cb.left[0].by == "bob");
+    // The rest: now everything is committed, and HEAD is the working state itself.
+    auto cb2 = commit(*r, "four");
+    CHECK(cb2.left.empty());
+    CHECK(r->head_ns_hash() == r->work_ns_hash());
+    CHECK(work_changes(*r).empty());
+  }
+  fs::remove_all(dir);
+}
+
+TEST(commit_puts_a_class_together_per_method) {
+  fs::path dir = temp_dir("scope_class");
+  {
+    auto r = Repo::init(dir, "scope_class");
+    r->set_agent("alice");
+    store_test_code(*r, "calc.py",
+                    "class Calc:\n    def a(self):\n        return 1\n\n    def b(self):\n        return 2\n\n\ndef last():\n    return 9\n");
+    commit(*r, "initial");
+
+    rewrite(*r, "Calc.a", "def a(self):\n    return 10\n");
+    r->set_agent("bob");
+    rewrite(*r, "Calc.b", "def b(self):\n    return 20\n");
+    add_code(*r, "calc.py", "Calc", "def c(self):\n    return 3\n");
+    Namespace ns = r->work_ns();
+    auto gone = delete_def(*r, ns, "calc.py:last");
+    CHECK(gone.ok);
+    commit_edits(*r, ns, {&gone});
+
+    // Alice's method inside the class, without Bob's method change, his new method or his deletion.
+    r->set_agent("alice");
+    commit(*r, "a returns 10");
+    std::string head = head_file(*r, "calc.py");
+    CHECK(has(head, "        return 10\n") && has(head, "        return 2\n") && has(head, "def last"));
+    CHECK(!has(head, "return 20") && !has(head, "def c"));
+    CHECK(has(head, "class Calc:\n    def a(self):\n        return 10\n\n    def b(self):\n        return 2\n"));
+    {
+      Namespace h = load_namespace(r->store(), r->head_ns_hash()), w = r->work_ns();
+      for (auto q : {"calc.py:Calc", "calc.py:Calc.a", "calc.py:Calc.b"}) CHECK(h.lineage.count(q) && h.lineage[q] == w.lineage[q]);
+      CHECK(h.lineage.count("calc.py:last") && !h.lineage.count("calc.py:Calc.c"));
+    }
+    // Bob's turn brings HEAD to the working state exactly.
+    r->set_agent("bob");
+    auto cb = commit(*r, "b returns 20, c added, last removed");
+    CHECK(cb.left.empty());
+    CHECK(head_file(*r, "calc.py") == work_file(*r, "calc.py"));
+    CHECK(r->head_ns_hash() == r->work_ns_hash());
+  }
+  fs::remove_all(dir);
+}
+
+TEST(a_change_inside_another_agents_new_code_waits_for_it) {
+  fs::path dir = temp_dir("scope_new");
+  {
+    auto r = Repo::init(dir, "scope_new");
+    r->set_agent("alice");
+    store_test_code(*r, "calc.py", "def one():\n    return 1\n");
+    commit(*r, "initial");
+
+    // Bob adds a class and a new file; Alice adds a method to his class and a function to his file.
+    r->set_agent("bob");
+    add_code(*r, "calc.py", "", "class Box:\n    def get(self):\n        return 1\n");
+    store_test_code(*r, "extra.py", "def e1():\n    return 1\n");
+    r->set_agent("alice");
+    add_code(*r, "calc.py", "Box", "def put(self):\n    return 2\n");
+    add_code(*r, "extra.py", "", "def e2():\n    return 2\n");
+    rewrite(*r, "one", "def one():\n    return 11\n");
+
+    // Her commit cannot hold what sits inside his uncommitted class and file: it says so and leaves it.
+    auto ca = commit(*r, "one returns 11");
+    std::string head = head_file(*r, "calc.py");
+    CHECK(has(head, "return 11") && !has(head, "class Box"));
+    CHECK(head_file(*r, "extra.py") == "<no file>");
+    int hers_left = 0;
+    for (auto& c : ca.left) hers_left += c.by == "alice";
+    CHECK(hers_left == 2);
+    // His commit takes his class without her method, and his file without her function.
+    r->set_agent("bob");
+    commit(*r, "Box and extra");
+    head = head_file(*r, "calc.py");
+    CHECK(has(head, "class Box") && has(head, "def get") && !has(head, "def put"));
+    CHECK(has(head_file(*r, "extra.py"), "def e1") && !has(head_file(*r, "extra.py"), "def e2"));
+    // Now hers fit.
+    r->set_agent("alice");
+    auto ca2 = commit(*r, "put and e2");
+    CHECK(ca2.left.empty() && r->head_ns_hash() == r->work_ns_hash());
+  }
+  fs::remove_all(dir);
+}
+
+TEST(verify_and_locks_follow_what_a_commit_takes) {
+  fs::path dir = temp_dir("scope_verify");
+  {
+    auto r = Repo::init(dir, "scope_verify");
+    r->set_agent("alice");
+    store_test_code(*r, "calc.py", "def one():\n    return 1\n\n\ndef two():\n    return 2\n\n\ndef three():\n    return 3\n");
+    commit(*r, "initial");
+    IndexRow one = resolve_name(*r, "one"), two = resolve_name(*r, "two"), three = resolve_name(*r, "three");
+
+    acquire_lock(*r, one.lineage, one.qname);
+    acquire_lock(*r, three.lineage, three.qname);
+    rewrite(*r, "one", "def one():\n    return 11\n");
+    rewrite(*r, "three", "def three():\n    return 33\n");
+    r->set_agent("bob");
+    rewrite(*r, "two", "def two():\n    return 22\n");
+
+    // Verification is of the state the commit takes: HEAD plus the named change, not the whole working state.
+    r->set_agent("alice");
+    json v = verify(*r, false, {"one"});
+    CHECK(v["status"] == "passed");
+    CHECK(v["left_uncommitted"].size() == 2);
+    CHECK(verification_status(*r, r->work_ns_hash()).empty());
+    auto c = commit(*r, "one returns 11", false, {"one"});
+    Hash committed = load_commit(r->store(), c.commit).ns;
+    CHECK(verification_status(*r, committed) == "passed");
+    CHECK(committed != r->work_ns_hash());
+    // Her lock over the committed definition is released; the one over her uncommitted change stays.
+    CHECK(!lock_on(*r, one.lineage));
+    CHECK(lock_on(*r, three.lineage) && lock_on(*r, three.lineage)->holder == "alice");
+    CHECK(c.left.size() == 2);
+
+    // An abandoned change is taken over by locking it and naming it.
+    CHECK(has(error_of([&] { commit(*r, "take two", false, {"two"}); }), "last written by bob"));
+    acquire_lock(*r, two.lineage, two.qname);
+    auto c2 = commit(*r, "two returns 22 (taken over from bob)", false, {"two"});
+    CHECK(has(head_file(*r, "calc.py"), "return 22") && !has(head_file(*r, "calc.py"), "return 33"));
+    CHECK(c2.left.size() == 1 && c2.left[0].name == "calc.py:three");
+
+    // The MCP tools: status says whose each change is, hs_commit takes names and reports what it left.
+    r->set_agent("bob");
+    rewrite(*r, "two", "def two():\n    return 222\n");
+    r->set_agent("alice");
+    McpServer mcp(*r);
+    auto status = tool_call(mcp, "hs_status", json::object());
+    CHECK(!status.error && status.value["yours"].size() == 1 && status.value["yours"][0]["name"] == "calc.py:three");
+    CHECK(status.value["not_yours"].size() == 1 && status.value["not_yours"][0]["by"] == "bob");
+    auto done = tool_call(mcp, "hs_commit", {{"message", "three returns 33"}, {"names", {"calc.py:three"}}});
+    CHECK(!done.error && done.value["left_uncommitted"].size() == 1 && done.value["left_uncommitted"][0]["by"] == "bob");
+    CHECK(has(head_file(*r, "calc.py"), "return 33") && !has(head_file(*r, "calc.py"), "return 222"));
+    auto nothing = tool_call(mcp, "hs_commit", {{"message", "again"}});
+    CHECK(nothing.error && nothing.says("nothing of yours to commit"));
+  }
+  fs::remove_all(dir);
+}
+
+TEST(a_rollback_belongs_to_the_agent_that_made_it) {
+  fs::path dir = temp_dir("scope_rollback");
+  {
+    auto r = Repo::init(dir, "scope_rollback");
+    r->set_agent("alice");
+    store_test_code(*r, "calc.py", "def one():\n    return 1\n");
+    commit(*r, "initial");
+    long long first = history(*r, 1)[0].id;
+    rewrite(*r, "one", "def one():\n    return 11\n");
+    commit(*r, "one returns 11");
+    // Bob goes back to the first state: undoing Alice's committed change is his change now.
+    r->set_agent("bob");
+    rollback(*r, first);
+    auto changes = work_changes(*r);
+    CHECK(changes.size() == 1 && changes[0].by == "bob");
+    auto c = commit(*r, "back to 1");
+    CHECK(c.left.empty() && has(head_file(*r, "calc.py"), "return 1\n"));
   }
   fs::remove_all(dir);
 }

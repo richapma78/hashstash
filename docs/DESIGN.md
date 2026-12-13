@@ -34,7 +34,8 @@ Code lives in the database. There is no checked-out working tree of source files
 2. `hs update` parses the scratch file, stores each changed definition under its
    new hash, and repoints its name. Nothing is ever overwritten: old hashes remain
    in history.
-3. `hs commit -m "..."` records the new namespace state.
+3. `hs commit -m "..."` records the last commit plus what the committing agent wrote
+   (section 7a): in a store with one agent, the new namespace state.
 4. `hs render` generates source files into an output folder for compilers, test
    runners, or `git`.
 
@@ -490,6 +491,38 @@ not enough.
   changed the *same* definition; inside it, a line-level three-way merge resolves
   most of those automatically.
 
+## 7a. What a commit takes
+
+A store's working namespace is shared by every agent that writes to it. A commit
+takes only the committing agent's changes, or the ones of them it names
+(`ops/scope.h`). Everything else stays in the working namespace, uncommitted.
+
+* **Targets.** The difference between HEAD and the working namespace is listed
+  per target: a definition's lineage id (its own text and its place), `module:<file>`
+  (a file's module-level code), `file:<path>` (a new, deleted or unsplit file),
+  `tests:<lineage>`, `notes:<lineage>` and `ignore:<pattern>`. Spacing alone is not
+  a change.
+* **Ownership.** Nothing is stored for it. The writer of a target is the agent of
+  the newest lifecycle step whose own before/after difference contains it. Steps
+  that put a state in place only for a verification run are skipped; a rollback
+  belongs to the agent that made it. With one writer since the working state last
+  equalled HEAD, no comparison is needed.
+* **Composition.** The committed namespace is HEAD with the taken targets applied.
+  Each scope (a file's crumbtrail, a definition's parts) is aligned piece by piece
+  between HEAD and the working state, a child definition matching by lineage
+  whatever its text. A taken addition or removal is applied, any other piece stays
+  as HEAD has it, and a child with changes of both kinds is put together the same
+  way one level down. Lineage ids carry over, so nothing reads as removed and
+  added again. With every change taken the result is the working namespace
+  itself; with none, the commit is refused.
+* **Verification** runs on that composed namespace and is recorded against its
+  hash, the hash the commit then has. The hub verifies a pushed state as it is.
+* **Locks.** A commit releases the locks over what it committed and keeps those
+  over work that is still uncommitted.
+* **Limits.** Ownership is read from the last 600 lifecycle steps. A pull still
+  needs a working state without uncommitted changes: merging on pull (section 7)
+  is the same per-definition composition, not yet applied there.
+
 ## 8. Sync
 
 Like git, sync is a hash exchange. The client and hub compare commit
@@ -613,7 +646,7 @@ hs update [-m reason]            store edits from the scratch file
 hs rm <name>                     delete a definition
 hs status                        uncommitted changes, held locks, open edits
 hs diff [name] [--from r --to r] per-definition diff
-hs commit -m <msg>               description required
+hs commit -m <msg> [name...]     description required; takes the agent's own changes, or the named ones
 hs log [name]                    project or per-definition history
 hs history / rollback @<id>      lifecycle steps; restore without losing the latest
 hs verify [--all] [-v]           policy checks and linked tests; required before push

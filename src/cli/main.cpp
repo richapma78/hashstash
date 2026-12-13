@@ -18,6 +18,7 @@
 #include "ops/query.h"
 #include "ops/repo.h"
 #include "ops/review.h"
+#include "ops/scope.h"
 #include "ops/tests.h"
 #include "ops/verify.h"
 #include "ops/work.h"
@@ -67,11 +68,14 @@ Edit (code lives in the store; edits happen in scratch files)
 
 Review and history
   hs diff [name] [--from ref] [--to ref] [--stat]
-  hs commit -m "what changed and why" [--keep-locks] [--resolves ids]
+  hs commit -m "what changed and why" [name...] [--keep-locks] [--resolves ids]
+                                      commits what you wrote, never another agent's changes;
+                                      with names (definitions, or a file path) only those
   hs log [name] [-n N]
   hs history [-n N]                   lifecycle steps (import, update, commit, verify...)
   hs rollback @<id>                   restore a step's state (the latest stays in history)
-  hs verify [--all] [-v]              check policy and run linked tests (one line per function)
+  hs verify [name...] [--all] [-v]    check policy and run linked tests (one line per function)
+                                      on what your commit will take (the same names)
   hs show [commit]                    a commit: per-function line diffs, test summary, reviews
   hs review [commit] approve|changes|comment [-m text]
                                       record your review (a person's, or an AI's under an agent)
@@ -354,19 +358,28 @@ int cmd_status(Repo& repo, const Args&) {
   auto locks = list_locks(repo);
   auto scratch = scratch_files(repo);
   std::string verified = verification_status(repo, repo.work_ns_hash());
+  // Whose each uncommitted change is: a commit takes only its own agent's.
+  std::vector<WorkChange> others;
+  json whose = json::array();
+  for (auto& w : work_changes(repo)) {
+    whose.push_back({{"name", w.name}, {"change", w.kind}, {"by", w.by}});
+    if (w.by != repo.agent()) others.push_back(w);
+  }
   if (g_json) {
     json l = json::array();
     for (auto& k : locks) l.push_back({{"name", k.name}, {"holder", k.holder}, {"until", format_time(k.expires)}});
     json sc = json::array();
     for (auto& p : scratch) sc.push_back(to_generic(p));
-    out_json({{"branch", repo.branch()}, {"changes", diff_to_json(s, d, false)}, {"locks", l},
-              {"scratch", sc}, {"verified", verified}});
+    out_json({{"branch", repo.branch()}, {"agent", repo.agent()}, {"changes", diff_to_json(s, d, false)}, {"locks", l},
+              {"scratch", sc}, {"verified", verified}, {"written_by", whose}});
     return 0;
   }
   auto head = repo.head_commit();
   std::cout << "On branch " << repo.branch() << (head ? " at #" + short_hash(*head) : " (no commits yet)") << "\n";
   if (d.empty()) std::cout << "No uncommitted changes.\n";
   else std::cout << "Uncommitted changes:\n" << diff_to_text(s, d, false);
+  if (!others.empty())
+    std::cout << "Not yours (you are " << repo.agent() << "): hs commit leaves these out.\n" << left_summary(others);
   if (!verified.empty()) std::cout << "Working state verification: " << verified << "\n";
   if (!locks.empty()) {
     std::cout << "Locks:\n";
@@ -599,14 +612,18 @@ int cmd_commit(Repo& repo, const Args& a) {
         id.clear();
       }
   }
-  auto wc = commit_work(repo, a.get("-m"), resolves, a.has("--keep-locks"));
+  std::vector<std::string> names(a.pos.begin() + 1, a.pos.end());
+  auto wc = commit_work(repo, a.get("-m"), resolves, a.has("--keep-locks"), names);
   auto& r = wc.result;
   if (g_json) {
     json res = json::array(), open = json::array();
     for (auto& q : wc.resolved) res.push_back(q.to_json());
     for (auto& q : wc.left_open) open.push_back(q.to_json());
+    json left = json::array();
+    for (auto& w : r.left) left.push_back({{"name", w.name}, {"change", w.kind}, {"by", w.by}});
     return out_json({{"commit", r.commit}, {"changes", diff_to_json(repo.store(), r.diff, false)},
-                     {"resolved", res}, {"left_open", open}, {"requests_done", wc.landed}}), 0;
+                     {"resolved", res}, {"left_open", open}, {"requests_done", wc.landed},
+                     {"left_uncommitted", left}}), 0;
   }
   std::cout << "Committed #" << short_hash(r.commit) << " on " << repo.branch() << "\n";
   for (auto& q : wc.resolved)
@@ -618,6 +635,8 @@ int cmd_commit(Repo& repo, const Args& a) {
   auto lines = split_lines(diff_to_text(repo.store(), r.diff, false));
   for (size_t i = 0; i < lines.size() && i < 25; ++i) std::cout << lines[i];
   if (lines.size() > 25) std::cout << "  ... and " << lines.size() - 25 << " more (hs log --json for all)\n";
+  if (!r.left.empty())
+    std::cout << "Left uncommitted (not yours, or not named):\n" << left_summary(r.left);
   if (r.locks_released) std::cout << "Released " << r.locks_released << " lock(s).\n";
   if (r.locks_kept_for_push)
     std::cout << "Kept " << r.locks_kept_for_push << " lock(s) until this commit is on the hub: hs push passes them on.\n";
@@ -679,7 +698,7 @@ int cmd_rollback(Repo& repo, const Args& a) {
 }
 
 int cmd_verify(Repo& repo, const Args& a) {
-  json r = verify(repo, a.has("--all"));
+  json r = verify(repo, a.has("--all"), std::vector<std::string>(a.pos.begin() + 1, a.pos.end()));
   if (g_json) return out_json(r), r["status"] == "passed" ? 0 : 1;
   if (!r["impacted"].empty()) {
     std::cout << "  also testing callers:";
