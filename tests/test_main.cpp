@@ -1518,11 +1518,15 @@ TEST(local_verify_before_server_push) {
     acquire_lock(*a, add.lineage, add.qname);
     Request queued = make_request(*b, add.qname, "lock", "");
     CHECK(throws([&] { acquire_lock(*b, add.lineage, add.qname); }));
+    // B is queued for it: A's activity no longer renews the lock, so B waits
+    // at most what is left on it. A verifies and pushes within that time.
     Stmt shorten(shared->store().db(), "UPDATE lock SET expires = ? WHERE target = ?");
-    shorten.bind(1, now_seconds()+2).bind(2, add.lineage).run();
+    long long left = now_seconds()+600;
+    shorten.bind(1, left).bind(2, add.lineage).run();
     renew_locks(*a);
     auto held = lock_on(*shared, add.lineage);
-    CHECK(held && held->expires > now_seconds()+60);
+    CHECK(held && held->expires == left);
+    CHECK(lock_on(*a, add.lineage)->expires == left);
     Namespace ns = a->work_ns();
     auto edit = replace_def(*a, ns, add.qname,
                             "def add(a, b):\n    return sum((a, b))\n", add.hash, "same arithmetic");
@@ -1591,8 +1595,11 @@ TEST(editor_virtual_documents_and_diffs) {
     CHECK(doc["regions"][0]["start_line"]==0);
     auto region=doc["regions"][0];
     CHECK(!fs::exists(dir/"calc.py"));
-    editor_checkout(*r,"calc.py",region["target"],"acquire");
-    editor_save(*r,"calc.py",region["target"],region["hash"],"def one():\n    return 9\n","change one");
+    auto held=editor_checkout(*r,"calc.py",region["target"],"acquire");
+    CHECK(held["key"].get<std::string>().rfind("lk_",0)==0 && held["expires_in_seconds"].get<long long>()>0);
+    CHECK(held["original"]=="def one():\n    return 1\n" && held["hash"]==region["hash"]);
+    std::string key=held["key"], original=held["original"];
+    editor_save(*r,"calc.py",region["target"],key,original,"def one():\n    return 9\n","change one");
     auto old=editor_document(*r,"calc.py","head"), now=editor_document(*r,"calc.py");
     CHECK(old["code"].get<std::string>().find("return 1")!=std::string::npos);
     CHECK(now["code"].get<std::string>().find("return 9")!=std::string::npos);
@@ -1600,7 +1607,13 @@ TEST(editor_virtual_documents_and_diffs) {
     CHECK(diff.defs.size()==1 && diff.defs[0].new_name=="calc.py:one");
     auto lines=diff_to_json(r->store(),diff,true).dump();
     CHECK(lines.find("return 9")!=std::string::npos && lines.find("return 1")!=std::string::npos);
-    CHECK(throws([&]{ editor_save(*r,"calc.py",region["target"],region["hash"],"def one():\n    return 0\n","stale"); }));
+    // The text it was based on is no longer the stored text: refused, nothing stored.
+    std::string refusal;
+    try { editor_save(*r,"calc.py",region["target"],key,original,"def one():\n    return 0\n","stale"); }
+    catch (WriteRefused& e) { refusal=e.reason; }
+    CHECK(refusal=="original_changed");
+    CHECK(throws([&]{ editor_save(*r,"calc.py",region["target"],"lk_wrong","def one():\n    return 9\n","def one():\n    return 0\n","wrong key"); }));
+    CHECK(editor_document(*r,"calc.py")["code"].get<std::string>().find("return 9")!=std::string::npos);
     CHECK(!fs::exists(dir/"calc.py"));
     CHECK(throws([&]{editor_document(*r,"../calc.py");}));
   }
@@ -1624,17 +1637,26 @@ TEST(editor_fragments_and_blob_saves) {
     auto doc=editor_document(*r,"a.py");
     CHECK(doc["regions"].size()==2 && doc["regions"][1]["kind"]=="fragment");
     CHECK(doc["regions"][1]["start_line"]==1);
-    editor_save(*r,"a.py","body-id",frag,"    return 3\n","change the stored fragment");
+    CHECK(throws([&]{ editor_save(*r,"a.py","body-id","","    return 1\n","    return 3\n","no lock"); }));
+    auto part=editor_checkout(*r,"a.py","body-id","acquire");
+    CHECK(part["original"]=="    return 1\n" && part["hash"]==frag);
+    editor_save(*r,"a.py","body-id",part["key"],part["original"],"    return 3\n","change the stored fragment",frag);
     CHECK(editor_document(*r,"a.py")["code"]=="def f():\n    return 3\n");
     auto diff=diff_namespaces(r->store(),load_namespace(r->store(),r->head_ns_hash()),r->work_ns());
     CHECK(diff.defs.size()==1 && diff.defs[0].kind=="changed");
-    auto blob=put_blob_text(*r,"docs/example.md","","stored directly\n","add docs");
+    auto blob=put_blob_text(*r,"docs/example.md","","","stored directly\n","add docs");
     CHECK(editor_document(*r,"docs/example.md")["code"]=="stored directly\n");
-    CHECK(throws([&]{put_blob_text(*r,"docs/example.md","","stale","wrong base");}));
-    put_blob_text(*r,"docs/example.md",blob["hash"],"updated in store\n","update docs");
+    // Its creator holds the lock; a change needs that key and the stored text.
+    std::string blob_key=blob["key"];
+    CHECK(blob_key==lock_key(*lock_on(*r,"file:docs/example.md")));
+    CHECK(throws([&]{put_blob_text(*r,"docs/example.md",blob_key,"","stale","wrong original");}));
+    CHECK(throws([&]{put_blob_text(*r,"docs/example.md","","stored directly\n","keyless","no key");}));
+    CHECK(editor_document(*r,"docs/example.md")["code"]=="stored directly\n");
+    put_blob_text(*r,"docs/example.md",blob_key,"stored directly\n","updated in store\n","update docs");
+    CHECK(editor_document(*r,"docs/example.md")["code"]=="updated in store\n");
     CHECK(!fs::exists(dir/"docs"/"example.md"));
-    CHECK(throws([&]{put_blob_text(*r,"a.py","","whole file replacement","wrong workflow");}));
-    CHECK(throws([&]{put_blob_text(*r,".hs/config.toml","","unsafe","not source");}));
+    CHECK(throws([&]{put_blob_text(*r,"a.py","","","whole file replacement","wrong workflow");}));
+    CHECK(throws([&]{put_blob_text(*r,".hs/config.toml","","","unsafe","not source");}));
   }
   fs::remove_all(dir);
 }
@@ -1722,10 +1744,10 @@ TEST(publish_mirror_parity) {
     CHECK(run_command(dir/"primary.git","git init -q --bare").code==0);
     CHECK(run_command(dir/"mirror.git","git init -q --bare").code==0);
     auto r=Repo::init(dir/"store","mirror");
-    put_blob_text(*r,".gitignore","","README.md\n","stored export policy uses explicit namespace rules");
-    put_blob_text(*r,".gitattributes","","*.txt text eol=crlf\n","prove filters do not alter exports");
-    put_blob_text(*r,"README.md","","included despite gitignore\n","store owns the source manifest");
-    put_blob_text(*r,"sample.txt","","raw LF bytes\n","exact bytes");
+    put_blob_text(*r,".gitignore","","","README.md\n","stored export policy uses explicit namespace rules");
+    put_blob_text(*r,".gitattributes","","","*.txt text eol=crlf\n","prove filters do not alter exports");
+    put_blob_text(*r,"README.md","","","included despite gitignore\n","store owns the source manifest");
+    put_blob_text(*r,"sample.txt","","","raw LF bytes\n","exact bytes");
     commit(*r,"baseline");
     std::string config=read_file(r->hs_dir()/"config.toml")+
       "\n[publish]\ngit_dir = \""+to_generic(dir/"out")+"\"\nremote = \""+to_generic(dir/"primary.git")+
@@ -1749,7 +1771,7 @@ TEST(publish_mirror_parity) {
     CHECK(run_command(dir/"drift","git -c user.name=test -c user.email=test@localhost commit -q --allow-empty -m external-change").code==0);
     CHECK(run_command(dir/"drift","git push -q origin main").code==0);
     auto doc=editor_document(*r,"sample.txt");
-    put_blob_text(*r,"sample.txt",doc["hash"],"next version\n","new source");
+    put_blob_text(*r,"sample.txt",lock_key(acquire_lock(*r,"file:sample.txt","sample.txt")),doc["code"],"next version\n","new source");
     commit(*r,"next version");
     CHECK(throws([&]{publish(*r);}));
     CHECK(primary==run_command(dir/"primary.git","git rev-parse refs/heads/main").output);
@@ -1921,7 +1943,7 @@ TEST(diff_json_keeps_utf8_and_binary_summary) {
     r->set_agent("encoding-test");
     Namespace empty=r->work_ns();
     std::string unicode="Greek: \xce\xb1; literal \\x96\n";
-    put_blob_text(*r,"unicode.txt","",unicode,"valid UTF8");
+    put_blob_text(*r,"unicode.txt","","",unicode,"valid UTF8");
     auto j=diff_to_json(r->store(),diff_namespaces(r->store(),empty,r->work_ns()),true);
     CHECK(j["module_code"][0]["text"]==unicode);
     CHECK(!j["module_code"][0].contains("text_encoding"));
@@ -2012,8 +2034,8 @@ TEST(mcp_batch_import_lock_rollback) {
   fs::path dir=temp_dir("mcp_batch_locks");
   {
     auto r=Repo::init(dir,"batch-locks");r->set_agent("importer");
-    put_blob_text(*r,"a_owned.txt","","old","initial owned artifact");
-    r->set_agent("other");put_blob_text(*r,"z_locked.txt","","other","other-owned artifact");
+    put_blob_text(*r,"a_owned.txt","","","old","initial owned artifact");
+    r->set_agent("other");put_blob_text(*r,"z_locked.txt","","","other","other-owned artifact");
     auto ns=r->work_ns();r->set_agent("importer");
     json files=json::array({
       {{"file","a_owned.txt"},{"base",ns.files.at("a_owned.txt").hash},{"content","new"},{"encoding","utf8"}},
@@ -2056,5 +2078,609 @@ TEST(mcp_batch_import_capacity_and_single_history_step) {
     CHECK(r->store().must_get(r->work_ns().files.at("large.bin").hash).body.size()==limit);
   }
   if(fs::weakly_canonical(dir).parent_path()!=fs::weakly_canonical(fs::temp_directory_path()) || !starts_with(to_generic(dir.filename()),"hs_test_mcp_batch_")) throw std::runtime_error("unsafe test cleanup");
+  fs::remove_all(dir);
+}
+
+// ---- writing under a lock: key, original text, queue and delay ---------------
+
+namespace {
+// One MCP tool call: {"error": bool, "text": what the agent reads, "json": the result}.
+struct ToolAnswer {
+  bool error = false;
+  std::string text;
+  json value;
+  bool says(const std::string& part) const { return text.find(part) != std::string::npos; }
+};
+ToolAnswer tool_call(McpServer& mcp, const std::string& tool, const json& args) {
+  json res = mcp.handle({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+                         {"params", {{"name", tool}, {"arguments", args}}}})["result"];
+  ToolAnswer a;
+  a.error = res["isError"].get<bool>();
+  a.text = res["content"][0]["text"].get<std::string>();
+  if (!a.error) a.value = json::parse(a.text);
+  return a;
+}
+// The lock as it would be a while after it was taken (keys depend on the time
+// a lock was taken, which has one-second resolution).
+void age_lock(Repo& r, const std::string& target, int seconds) {
+  Stmt st(r.store().db(), "UPDATE lock SET acquired = acquired - ? WHERE target = ?");
+  st.bind(1, (long long)seconds).bind(2, target).run();
+}
+void expire_lock(Repo& r, const std::string& target) {
+  Stmt st(r.store().db(), "UPDATE lock SET expires = 1 WHERE target = ?");
+  st.bind(1, target).run();
+}
+}  // namespace
+
+TEST(write_needs_lock_key_and_original_text) {
+  fs::path dir = temp_dir("lock_keys");
+  {
+    auto r = Repo::init(dir, "keys");
+    r->set_agent("alice");
+    store_test_code(*r, "calc.py", "def one():\n    return 1\n\ndef two():\n    return 2\n");
+    commit(*r, "initial");
+    McpServer mcp(*r);
+    std::string one = "def one():\n    return 1\n", nine = "def one():\n    return 9\n";
+    std::string target = resolve_name(*r, "one").lineage;
+
+    // No key, no write: the answer says what a write needs.
+    auto bare = tool_call(mcp, "hs_edit_def", {{"name", "one"}, {"code", nine}, {"reason", "no lock"}});
+    CHECK(bare.error && bare.says("missing argument: key") && bare.says("hs_lock"));
+    auto unlocked = tool_call(mcp, "hs_edit_def", {{"name", "one"}, {"key", "lk_made_up"}, {"original", one}, {"code", nine}, {"reason", "no lock"}});
+    CHECK(unlocked.error && unlocked.says("you do not hold a lock on calc.py:one"));
+
+    // Locking gives the key, how long the lock lasts, and the original text.
+    auto locked = tool_call(mcp, "hs_lock", {{"names", {"one"}}});
+    CHECK(!locked.error && locked.value[0]["locked"] == "calc.py:one");
+    std::string key = locked.value[0]["key"];
+    long long lasts = locked.value[0]["expires_in_seconds"];
+    CHECK(key.rfind("lk_", 0) == 0 && lasts > 890 && lasts <= 900);
+    CHECK(locked.value[0]["original"] == one);
+    CHECK(locked.value[0]["next"].get<std::string>().find("You hold this lock for") != std::string::npos);
+    CHECK(locked.value[0]["next"].get<std::string>().find("within that time") != std::string::npos);
+    // Locking again renews it: the same key.
+    CHECK(tool_call(mcp, "hs_lock", {{"names", {"one"}}}).value[0]["key"] == key);
+
+    // The wrong key, or text that is not the stored text: refused, nothing stored.
+    auto wrong_key = tool_call(mcp, "hs_edit_def", {{"name", "one"}, {"key", "lk_made_up"}, {"original", one}, {"code", nine}, {"reason", "x"}});
+    CHECK(wrong_key.error && wrong_key.says("not the key of the lock you hold"));
+    auto wrong_text = tool_call(mcp, "hs_edit_def", {{"name", "one"}, {"key", key}, {"original", "def one():\n    return 5\n"}, {"code", nine}, {"reason", "x"}});
+    CHECK(wrong_text.error && wrong_text.says("is not the text stored now") && wrong_text.says("no longer valid"));
+    CHECK(wrong_text.says("treat the lock as expired") && wrong_text.says("merge") && wrong_text.says("must be preserved"));
+    CHECK(render_def(r->store(), resolve_name(*r, "one").hash) == one);
+
+    // Key, original and new text: stored. Line endings and indentation of the original do not matter.
+    auto stored = tool_call(mcp, "hs_edit_def", {{"name", "one"}, {"key", key}, {"original", "  def one():\r\n      return 1\r\n"}, {"code", nine}, {"reason", "nine"}});
+    CHECK(!stored.error && stored.value["stored"].size() == 1);
+    CHECK(render_def(r->store(), resolve_name(*r, "one").hash) == nine);
+    // The same write again is based on text that is gone.
+    auto again = tool_call(mcp, "hs_edit_def", {{"name", "one"}, {"key", key}, {"original", one}, {"code", "def one():\n    return 7\n"}, {"reason", "x"}});
+    CHECK(again.error && again.says("is not the text stored now"));
+    CHECK(tool_call(mcp, "hs_lock", {{"names", {"one"}}}).value[0]["original"] == nine);
+
+    // The lock runs out: its key stops working, and a new lock has a new key.
+    age_lock(*r, target, 120);
+    std::string old_key = lock_key(*lock_on(*r, target));
+    expire_lock(*r, target);
+    auto expired = tool_call(mcp, "hs_edit_def", {{"name", "one"}, {"key", old_key}, {"original", nine}, {"code", one}, {"reason", "x"}});
+    CHECK(expired.error && expired.says("you do not hold a lock") && expired.says("lock calc.py:one again"));
+    auto relocked = tool_call(mcp, "hs_lock", {{"names", {"one"}}});
+    CHECK(relocked.value[0]["key"] != old_key);
+    auto stale = tool_call(mcp, "hs_edit_def", {{"name", "one"}, {"key", old_key}, {"original", nine}, {"code", one}, {"reason", "x"}});
+    CHECK(stale.error && stale.says("from an earlier lock"));
+    CHECK(render_def(r->store(), resolve_name(*r, "one").hash) == nine);
+
+    // Deleting is a write too.
+    CHECK(tool_call(mcp, "hs_delete_def", {{"name", "one"}}).error);
+    CHECK(tool_call(mcp, "hs_delete_def", {{"name", "one"}, {"key", relocked.value[0]["key"]}, {"original", one}}).error);
+    CHECK(!tool_call(mcp, "hs_delete_def", {{"name", "one"}, {"key", relocked.value[0]["key"]}, {"original", nine}}).error);
+    CHECK(throws([&] { resolve_name(*r, "one"); }));
+
+    // Files that are not parsed source: created with an empty original, changed under the file's lock.
+    auto made = tool_call(mcp, "hs_write_blob", {{"file", "docs/notes.md"}, {"original", ""}, {"code", "first\n"}, {"reason", "notes"}});
+    CHECK(!made.error && made.value["key"].get<std::string>().rfind("lk_", 0) == 0);
+    CHECK(tool_call(mcp, "hs_write_blob", {{"file", "docs/notes.md"}, {"original", "first\n"}, {"code", "second\n"}, {"reason", "x"}}).error);
+    auto file_lock = tool_call(mcp, "hs_lock", {{"names", {"file:docs/notes.md"}}});
+    CHECK(file_lock.value[0]["original"] == "first\n" && file_lock.value[0]["key"] == made.value["key"]);
+    CHECK(tool_call(mcp, "hs_write_blob", {{"file", "docs/notes.md"}, {"key", made.value["key"]}, {"original", "other\n"}, {"code", "second\n"}, {"reason", "x"}}).error);
+    CHECK(!tool_call(mcp, "hs_write_blob", {{"file", "docs/notes.md"}, {"key", made.value["key"]}, {"original", "first\n"}, {"code", "second\n"}, {"reason", "second"}}).error);
+    CHECK(editor_document(*r, "docs/notes.md")["code"] == "second\n");
+  }
+  fs::remove_all(dir);
+}
+
+TEST(locked_by_another_agent_queues_and_delays) {
+  fs::path dir = temp_dir("lock_queue");
+  {
+    auto r = Repo::init(dir, "queue");
+    r->set_agent("alice");
+    store_test_code(*r, "calc.py", "def two():\n    return 2\n");
+    commit(*r, "initial");
+    McpServer mcp(*r);
+    std::string two = "def two():\n    return 2\n";
+    IndexRow row = resolve_name(*r, "two");
+
+    r->set_agent("bob");
+    LockInfo bobs = acquire_lock(*r, row.lineage, row.qname);
+
+    // A write under someone else's lock: told to wait out what is left on it.
+    r->set_agent("alice");
+    auto write = tool_call(mcp, "hs_edit_def", {{"name", "two"}, {"key", lock_key(bobs)}, {"original", two}, {"code", "def two():\n    return 3\n"}, {"reason", "x"}});
+    CHECK(write.error && write.says("locked by bob") && write.says("hs delay --retest-in ") && write.says("returns when that time is up"));
+    try {
+      require_lock_key(*r, row.lineage, row.qname, lock_key(bobs));
+      CHECK(false);
+    } catch (WriteRefused& e) {
+      CHECK(e.reason == "locked" && e.wait_seconds > 890 && e.wait_seconds <= 900);
+    }
+    CHECK(render_def(r->store(), row.hash) == two);
+
+    // Locking it: in the queue, with the wait and the delay command to run.
+    auto first = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    CHECK(!first.error && first.value[0]["locked"] == false && first.value[0]["queued"] == true);
+    CHECK(first.value[0]["locked_by"] == "bob" && first.value[0]["position"] == 1 && first.value[0]["ahead"] == 0);
+    long long left = first.value[0]["lock_expires_in_seconds"];
+    CHECK(left > 890 && left <= 900);
+    CHECK(first.value[0]["estimated_wait_seconds"] == left && first.value[0]["retest_in_seconds"] == left);
+    CHECK(first.value[0]["run"].get<std::string>().rfind("hs delay --retest-in " + std::to_string(left) + " --lock \"calc.py:two\" --agent \"alice\" --project \"", 0) == 0);
+    std::string next = first.value[0]["next"];
+    CHECK(next.find("You are in the queue for the lock: position 1") != std::string::npos);
+    CHECK(next.find("call hs_lock for two again immediately") != std::string::npos);
+
+    // The next agent waits for the lock and for the one ahead of it; one delay is at most a lock period.
+    r->set_agent("carol");
+    auto second = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    CHECK(second.value[0]["position"] == 2 && second.value[0]["ahead"] == 1);
+    long long left2 = second.value[0]["lock_expires_in_seconds"];
+    CHECK(second.value[0]["estimated_wait_seconds"] == left2 + 900 + 120);
+    CHECK(second.value[0]["retest_in_seconds"] == 900 && second.value[0]["run"].get<std::string>().rfind("hs delay --retest-in 900 ", 0) == 0);
+    CHECK(second.value[0]["next"].get<std::string>().find("1 request is ahead of yours") != std::string::npos);
+
+    // Trying again keeps the place and tells the holder nothing new.
+    r->set_agent("bob");
+    size_t told = inbox(*r, true).size();
+    r->set_agent("alice");
+    auto retry = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    CHECK(retry.value[0]["request"] == first.value[0]["request"] && retry.value[0]["position"] == 1);
+    r->set_agent("bob");
+    CHECK(told == 2 && inbox(*r, true).empty());
+
+    // Released: the first in the queue holds it, with its own key; the old key is no good.
+    release_lock(*r, row.lineage);
+    r->set_agent("alice");
+    auto mine = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    CHECK(mine.value[0]["locked"] == "calc.py:two" && mine.value[0]["original"] == two);
+    CHECK(!tool_call(mcp, "hs_edit_def", {{"name", "two"}, {"key", mine.value[0]["key"]}, {"original", two}, {"code", "def two():\n    return 3\n"}, {"reason", "three"}}).error);
+    r->set_agent("carol");
+    auto waiting = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    CHECK(waiting.value[0]["locked_by"] == "alice" && waiting.value[0]["position"] == 1);
+
+    // With a need, the change goes to the holder instead (no queue, no delay).
+    auto asked = tool_call(mcp, "hs_lock", {{"names", {"two"}}, {"need", "two() must return 4 instead of 3, because the report totals depend on it"}});
+    CHECK(!asked.error && asked.value[0]["checked_out"] == false && asked.value[0]["request"]["kind"] == "change");
+  }
+  fs::remove_all(dir);
+}
+
+TEST(lock_wait_is_capped_by_max_delay) {
+  fs::path dir = temp_dir("lock_delay");
+  {
+    auto r = Repo::init(dir, "delay");
+    write_file(r->hs_dir() / "config.toml", read_file(r->hs_dir() / "config.toml") + "\n[locks]\nminutes = 2\nmax_delay = 30\n");
+    r = Repo::open(r->root());
+    CHECK(r->config().lock_minutes == 2 && r->config().lock_max_delay == 30);
+    store_test_code(*r, "a.py", "def f():\n    return 1\n");
+    IndexRow row = resolve_name(*r, "f");
+    r->set_agent("holder");
+    LockInfo held = acquire_lock(*r, row.lineage, row.qname);
+    CHECK(lock_seconds_left(held) > 110 && lock_seconds_left(held) <= 120);
+    CHECK(lock_terms(*r, held).find("another 2 minutes") != std::string::npos);
+    r->set_agent("waiter");
+    LockWait wait = queue_for_lock(*r, row.lineage, row.qname, held);
+    CHECK(wait.position == 1 && wait.estimate_seconds == wait.held_seconds_left);
+    CHECK(wait.retest_in == 30 && wait.command.rfind("hs delay --retest-in 30 --lock \"a.py:f\" --agent \"waiter\"", 0) == 0);
+    CHECK(wait.instructions("try again").find("One delay is at most 30 seconds") != std::string::npos);
+    // The lease runs out while the waiter is in the queue: it is handed the lock.
+    expire_lock(*r, row.lineage);
+    LockInfo got = acquire_lock(*r, row.lineage, row.qname);
+    CHECK(got.holder == "waiter" && lock_key(got) != lock_key(held));
+    CHECK(require_lock_key(*r, row.lineage, row.qname, lock_key(got)).holder == "waiter");
+    // A lock on a class covers a write to its methods.
+    CHECK(delay_command(0) == "hs delay --retest-in 1");
+  }
+  fs::remove_all(dir);
+}
+
+TEST(scratch_edits_are_stored_under_their_lock) {
+  fs::path dir = temp_dir("scratch_keys");
+  {
+    auto r = Repo::init(dir, "scratch");
+    r->set_agent("alice");
+    store_test_code(*r, "calc.py", "def one():\n    return 1\n");
+    commit(*r, "initial");
+    IndexRow row = resolve_name(*r, "one");
+    std::vector<LockInfo> locks;
+    auto files = open_for_edit(*r, {"one"}, &locks);
+    CHECK(files.size() == 1 && locks.size() == 1);
+    std::string text = read_file(files[0]);
+    CHECK(text.find(" key=" + lock_key(locks[0])) != std::string::npos);
+    // The lock is lost and retaken: the section's key is from the earlier lock.
+    age_lock(*r, row.lineage, 300);
+    std::string old_key = lock_key(*lock_on(*r, row.lineage));
+    size_t at = text.find(" key=");
+    text = text.substr(0, at) + " key=" + old_key + text.substr(text.find('\n', at));
+    size_t body = text.find("return 1");
+    text.replace(body, 8, "return 5");
+    write_file(files[0], text);
+    release_lock(*r, row.lineage);
+    acquire_lock(*r, row.lineage, row.qname);
+    auto refused = apply_scratch(*r, "five");
+    CHECK(refused.size() == 1 && !refused[0].outcome.ok && refused[0].outcome.error.find("from an earlier lock") != std::string::npos);
+    CHECK(render_def(r->store(), resolve_name(*r, "one").hash) == "def one():\n    return 1\n");
+    // Opening it again gives the section the key of the lock held now.
+    open_for_edit(*r, {"one"});
+    std::string reopened = read_file(files[0]);
+    CHECK(reopened.find(" key=" + lock_key(*lock_on(*r, row.lineage))) != std::string::npos);
+    CHECK(reopened.find("return 5") != std::string::npos);
+    auto done = apply_scratch(*r, "five");
+    CHECK(done.size() == 1 && done[0].outcome.ok);
+    CHECK(render_def(r->store(), resolve_name(*r, "one").hash) == "def one():\n    return 5\n");
+  }
+  fs::remove_all(dir);
+}
+
+TEST(hub_lock_keys_and_queue) {
+  fs::path dir = temp_dir("hub_keys");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    HubService svc(*backend);
+    svc.handle("demo", "create", {});
+    InProcessHub hub(svc, "demo");
+    set_lock_transport_override(&hub);
+    auto a = Repo::init(dir / "a", "demo");
+    a->set_agent("agent-a");
+    set_remote(*a, "origin", "http://unused/demo");
+    import_path(*a, fs::path(HS_FIXTURES) / "sample_project");
+    autolink_tests(*a);
+    commit(*a, "import");
+    mark_verified(*a);
+    push(*a, hub);
+    auto b = Repo::init(dir / "b", "demo");
+    b->set_agent("agent-b");
+    set_remote(*b, "origin", "http://unused/demo");
+    pull(*b, hub);
+    IndexRow mul = resolve_name(*a, "mul");
+
+    // The hub gives the lock; its key is the same wherever it is worked out, and stays through renewals.
+    LockInfo held = acquire_lock(*a, mul.lineage, mul.qname);
+    std::string key = lock_key(held);
+    CHECK(lock_key(acquire_lock(*a, mul.lineage, mul.qname)) == key);
+    renew_locks(*a);
+    CHECK(lock_key(*lock_on(*a, mul.lineage)) == key);
+    CHECK(require_lock_key(*a, mul.lineage, mul.qname, key).holder == "agent-a");
+    bool seen = false;
+    for (auto& l : current_locks(*b)) seen = seen || (l.holder == "agent-a" && lock_key(l) == key);
+    CHECK(seen);
+
+    // B is refused with the time left on A's lock, queues, and is told how long to wait.
+    try {
+      require_lock_key(*b, mul.lineage, mul.qname, key);
+      CHECK(false);
+    } catch (WriteRefused& e) {
+      CHECK(e.reason == "locked" && e.wait_seconds > 0 && std::string(e.what()).find("hs delay --retest-in ") != std::string::npos);
+    }
+    LockWait wait = queue_for_lock(*b, mul.lineage, mul.qname, held);
+    CHECK(wait.position == 1 && wait.ahead == 0 && wait.retest_in == wait.held_seconds_left);
+
+    // A releases: the hub hands the lock to B. A's key is dead, though A's store has not heard.
+    release_lock(*a, mul.lineage);
+    LockInfo handed = acquire_lock(*b, mul.lineage, mul.qname);
+    CHECK(handed.holder == "agent-b");
+    CHECK(require_lock_key(*b, mul.lineage, mul.qname, lock_key(handed)).holder == "agent-b");
+    try {
+      require_lock_key(*a, mul.lineage, mul.qname, key);
+      CHECK(false);
+    } catch (WriteRefused& e) {
+      CHECK(e.reason == "locked");
+    }
+    // The hub loses B's lock (broken by force): B's store still shows it, the hub decides.
+    CHECK(lock_on(*b, mul.lineage).has_value());
+    svc.handle("demo", "unlock", {{"target", mul.lineage}, {"agent", "agent-b"}, {"force", true}});
+    try {
+      require_lock_key(*b, mul.lineage, mul.qname, lock_key(handed));
+      CHECK(false);
+    } catch (WriteRefused& e) {
+      CHECK(e.reason == "not_locked");
+    }
+    CHECK(!lock_on(*b, mul.lineage).has_value());
+    set_lock_transport_override(nullptr);
+  }
+  fs::remove_all(dir);
+}
+
+// ---- a lock another agent is waiting for is not renewed ------------------------
+
+TEST(contended_lock_is_not_renewed) {
+  fs::path dir = temp_dir("lock_contended");
+  {
+    auto r = Repo::init(dir, "contended");
+    r->set_agent("alice");
+    store_test_code(*r, "calc.py", "def two():\n    return 2\n");
+    commit(*r, "initial");
+    McpServer mcp(*r);
+    std::string two = "def two():\n    return 2\n", three = "def two():\n    return 3\n", thirty = "def two():\n    return 30\n";
+    IndexRow row = resolve_name(*r, "two");
+    Stmt shorten(r->store().db(), "UPDATE lock SET expires = ? WHERE target = ?");
+    auto set_expiry = [&](long long t) {
+      shorten.bind(1, t).bind(2, row.lineage).run();
+      shorten.reset();
+    };
+
+    // Nobody is waiting: any tool call renews the lock.
+    auto first = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    CHECK(first.value[0]["waiting"] == 0 && first.value[0]["renewable"] == true);
+    age_lock(*r, row.lineage, 300);
+    std::string key = lock_key(*lock_on(*r, row.lineage));
+    long long soon = now_seconds() + 120;
+    set_expiry(soon);
+    tool_call(mcp, "hs_view", {{"name", "two"}});
+    CHECK(lock_on(*r, row.lineage)->expires > soon + 600);
+
+    // Bob queues for it. From now on it keeps the time it has, and alice is told.
+    set_expiry(soon);
+    r->set_agent("bob");
+    auto queued = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    CHECK(queued.value[0]["queued"] == true && queued.value[0]["position"] == 1);
+    long long wait = queued.value[0]["estimated_wait_seconds"];
+    CHECK(wait > 110 && wait <= 120);
+    CHECK(queued.value[0]["next"].get<std::string>().find("cannot renew the lock while you wait") != std::string::npos);
+    r->set_agent("alice");
+    bool told = false;
+    for (auto& e : inbox(*r, true))
+      told = told || (e.kind == "request_new" && describe_event(e).find("is not renewed while anyone waits: it runs out at") != std::string::npos);
+    CHECK(told);
+    tool_call(mcp, "hs_view", {{"name", "two"}});
+    renew_locks(*r);
+    CHECK(lock_on(*r, row.lineage)->expires == soon);
+    // Locking it again does not renew it either: same key, same time, and it says why.
+    auto again = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    CHECK(again.value[0]["key"] == key && again.value[0]["waiting"] == 1 && again.value[0]["renewable"] == false);
+    CHECK(again.value[0]["expires_in_seconds"].get<long long>() <= 120);
+    CHECK(again.value[0]["next"].get<std::string>().find("will NOT be renewed: 1 other agent is waiting") != std::string::npos);
+    CHECK(lock_on(*r, row.lineage)->expires == soon);
+    CHECK(tool_call(mcp, "hs_locks", json::object()).value[0]["waiting"] == 1);
+    // A write under it is stored, and reminds the holder that others wait.
+    auto wrote = tool_call(mcp, "hs_edit_def", {{"name", "two"}, {"key", key}, {"original", two}, {"code", three}, {"reason", "alice: three"}});
+    CHECK(!wrote.error && wrote.value["lock"]["waiting"] == 1 && wrote.value["lock"]["renewable"] == false);
+    CHECK(lock_on(*r, row.lineage)->expires == soon);
+
+    // Its time runs out: the lock goes to bob. Alice's key is dead; locking again puts her behind carol.
+    r->set_agent("carol");
+    CHECK(tool_call(mcp, "hs_lock", {{"names", {"two"}}}).value[0]["position"] == 2);
+    expire_lock(*r, row.lineage);
+    r->set_agent("alice");
+    auto late = tool_call(mcp, "hs_edit_def", {{"name", "two"}, {"key", key}, {"original", three}, {"code", "def two():\n    return 4\n"}, {"reason", "late"}});
+    CHECK(late.error && late.says("locked by bob") && late.says("back of the queue"));
+    auto requeued = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    CHECK(requeued.value[0]["queued"] == true && requeued.value[0]["locked_by"] == "bob");
+    CHECK(requeued.value[0]["position"] == 2 && requeued.value[0]["ahead"] == 1);
+
+    // Bob gets the text as alice left it, changes it and lets go; then carol; then alice again.
+    r->set_agent("bob");
+    CHECK(lock_turn(*r, row.lineage, row.qname) == LockTurn::mine);
+    auto bobs = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    CHECK(bobs.value[0]["locked"] == "calc.py:two" && bobs.value[0]["waiting"] == 2 && bobs.value[0]["original"] == three);
+    CHECK(!tool_call(mcp, "hs_edit_def", {{"name", "two"}, {"key", bobs.value[0]["key"]}, {"original", three}, {"code", thirty}, {"reason", "bob: thirty"}}).error);
+    release_lock(*r, row.lineage);
+    r->set_agent("alice");
+    CHECK(lock_turn(*r, row.lineage, row.qname) == LockTurn::waiting);
+    r->set_agent("carol");
+    CHECK(lock_turn(*r, row.lineage, row.qname) == LockTurn::mine);
+    release_lock(*r, row.lineage);
+    r->set_agent("alice");
+    CHECK(lock_turn(*r, row.lineage, row.qname) == LockTurn::mine);
+    auto back = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
+    std::string new_key = back.value[0]["key"];
+    CHECK(new_key != key && back.value[0]["original"] == thirty && back.value[0]["waiting"] == 0);
+    CHECK(back.value[0]["recent_changes"][0]["by"] == "bob" && back.value[0]["recent_changes"][0]["why"] == "bob: thirty");
+    CHECK(back.value[0]["recent_changes"][1]["by"] == "alice");
+    // Her old version over bob's: refused. Merged into the text as it is now: stored.
+    auto over = tool_call(mcp, "hs_edit_def", {{"name", "two"}, {"key", new_key}, {"original", three}, {"code", "def two():\n    return 4\n"}, {"reason", "x"}});
+    CHECK(over.error && over.says("is not the text stored now") && over.says("merge"));
+    CHECK(!tool_call(mcp, "hs_edit_def", {{"name", "two"}, {"key", new_key}, {"original", thirty}, {"code", "def two():\n    return 34\n"}, {"reason", "merged"}}).error);
+    CHECK(lock_turn(*r, "file:nothing.md", "nothing.md") == LockTurn::free);
+  }
+  fs::remove_all(dir);
+}
+
+TEST(hub_contended_lock_is_not_renewed) {
+  fs::path dir = temp_dir("hub_contended");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    HubService svc(*backend);
+    svc.handle("demo", "create", {});
+    InProcessHub hub(svc, "demo");
+    set_lock_transport_override(&hub);
+    struct ClearTransport { ~ClearTransport() { set_lock_transport_override(nullptr); } } clear_transport;
+    auto a = Repo::init(dir / "a", "demo");
+    a->set_agent("agent-a");
+    set_remote(*a, "origin", "http://unused/demo");
+    import_path(*a, fs::path(HS_FIXTURES) / "sample_project");
+    autolink_tests(*a);
+    commit(*a, "import");
+    mark_verified(*a);
+    push(*a, hub);
+    auto b = Repo::init(dir / "b", "demo");
+    b->set_agent("agent-b");
+    set_remote(*b, "origin", "http://unused/demo");
+    pull(*b, hub);
+    Repo* shared = backend->project("demo", false)->native_repo();
+    IndexRow mul = resolve_name(*a, "mul");
+    Stmt shorten(shared->store().db(), "UPDATE lock SET expires = ? WHERE target = ?");
+    auto set_expiry = [&](long long t) {
+      shorten.bind(1, t).bind(2, mul.lineage).run();
+      shorten.reset();
+    };
+
+    // Nobody waiting: the hub renews it, and this store's copy follows the hub.
+    std::string head;
+    LockInfo held = acquire_lock(*a, mul.lineage, mul.qname, &head);
+    CHECK(held.waiting == 0 && head == *a->head_commit());
+    long long soon = now_seconds() + 200;
+    set_expiry(soon);
+    renew_locks(*a);
+    CHECK(lock_on(*shared, mul.lineage)->expires > soon + 300);
+    CHECK(lock_on(*a, mul.lineage)->expires == lock_on(*shared, mul.lineage)->expires);
+
+    // B queues on the hub: no renewal any more, by activity or by locking again.
+    set_expiry(soon);
+    try {
+      acquire_lock(*b, mul.lineage, mul.qname);
+      CHECK(false);
+    } catch (LockedError& e) {
+      LockWait w = queue_for_lock(*b, mul.lineage, mul.qname, e.held);
+      CHECK(w.position == 1 && w.estimate_seconds > 190 && w.estimate_seconds <= 200);
+    }
+    renew_locks(*a);
+    CHECK(lock_on(*shared, mul.lineage)->expires == soon && lock_on(*a, mul.lineage)->expires == soon);
+    LockInfo again = acquire_lock(*a, mul.lineage, mul.qname);
+    CHECK(again.waiting == 1 && again.expires == soon && lock_key(again) == lock_key(held));
+    CHECK(lock_terms(*a, again).find("will NOT be renewed") != std::string::npos);
+    CHECK(lock_on(*shared, mul.lineage)->expires == soon);
+    // A push carries the holder's locks: that does not renew it either.
+    coordination(*a)->sync_locks("agent-a", {LockRec{mul.lineage, mul.qname, "agent-a", "", 0, now_seconds() + 5000}});
+    CHECK(lock_on(*shared, mul.lineage)->expires == soon);
+
+    // The time runs out: the hub hands it to B, wherever A's store thinks it is.
+    Stmt expire(shared->store().db(), "UPDATE lock SET expires = 1 WHERE target = ?");
+    expire.bind(1, mul.lineage).run();
+    CHECK(lock_turn(*b, mul.lineage, mul.qname) == LockTurn::mine);
+    CHECK(lock_turn(*a, mul.lineage, mul.qname) == LockTurn::waiting);
+    // A's stale list of its locks (a push) does not take it back.
+    coordination(*a)->sync_locks("agent-a", {LockRec{mul.lineage, mul.qname, "agent-a", "", held.acquired, now_seconds() + 900}});
+    CHECK(lock_on(*shared, mul.lineage)->holder == "agent-b");
+    // A locks again: in the queue, behind nobody but the holder.
+    try {
+      acquire_lock(*a, mul.lineage, mul.qname);
+      CHECK(false);
+    } catch (LockedError& e) {
+      LockWait w = queue_for_lock(*a, mul.lineage, mul.qname, e.held);
+      CHECK(e.held.holder == "agent-b" && w.position == 1);
+    }
+
+    // B changes mul, commits and pushes. The lock stays B's until the change is
+    // on the hub: the push passes it to A, not the commit.
+    LockInfo bs = acquire_lock(*b, mul.lineage, mul.qname);
+    CHECK(bs.waiting == 1);
+    std::string old_code = render_def(b->store(), mul.hash);
+    Namespace ns = b->work_ns();
+    auto edit = replace_def(*b, ns, mul.qname, old_code + "    # checked by b\n", mul.hash, "b: note");
+    CHECK(edit.ok);
+    commit_edits(*b, ns, {&edit}, "b: note");
+    auto done = commit(*b, "b changes mul");
+    CHECK(done.locks_released == 0 && done.locks_kept_for_push == 1);
+    CHECK(lock_on(*shared, mul.lineage)->holder == "agent-b");
+    mark_verified(*b);
+    push(*b, hub);
+    CHECK(lock_on(*shared, mul.lineage)->holder == "agent-a" && lock_on(*shared, mul.lineage)->acquired == 0);
+    CHECK(!lock_on(*b, mul.lineage) || lock_on(*b, mul.lineage)->holder != "agent-b");
+
+    // A's store has not pulled: the lock answer says so, and after the pull gives B's text to merge into.
+    McpServer ma(*a);
+    auto got = tool_call(ma, "hs_lock", {{"names", {"mul"}}});
+    CHECK(got.value[0]["hub_ahead"] == true && got.value[0]["next"].get<std::string>().find("hs_pull") != std::string::npos);
+    CHECK(got.value[0]["key"] != lock_key(held) || held.acquired == now_seconds());
+    pull(*a, hub);
+    got = tool_call(ma, "hs_lock", {{"names", {"mul"}}});
+    CHECK(!got.value[0].contains("hub_ahead"));
+    CHECK(got.value[0]["original"].get<std::string>().find("# checked by b") != std::string::npos);
+    CHECK(got.value[0]["recent_changes"][0]["by"] == "agent-b");
+
+    // A commit keeps only the locks that cover work the hub does not have; undoing the work lets go of those too.
+    IndexRow add = resolve_name(*a, "calc/ops.py:add");
+    acquire_lock(*a, add.lineage, add.qname);
+    Namespace na = a->work_ns();
+    auto ea = replace_def(*a, na, mul.qname, render_def(a->store(), resolve_name(*a, "mul").hash) + "    # and by a\n", "", "a: note");
+    CHECK(ea.ok);
+    commit_edits(*a, na, {&ea}, "a: note");
+    long long before_edit = history(*a, 1)[0].id - 1;
+    auto kept = commit(*a, "a changes mul");
+    CHECK(kept.locks_kept_for_push == 1 && kept.locks_released == 1);
+    CHECK(lock_on(*shared, mul.lineage)->holder == "agent-a" && !lock_on(*shared, add.lineage));
+    rollback(*a, before_edit);
+    CHECK(!lock_on(*shared, mul.lineage) && !lock_on(*a, mul.lineage));
+
+    // A lock list from a push that names a lock the hub no longer has: a new hold, a new key.
+    acquire_lock(*a, mul.lineage, mul.qname);
+    release_lock(*a, mul.lineage);
+    coordination(*a)->sync_locks("agent-a", {LockRec{mul.lineage, mul.qname, "agent-a", "", 12345, 0}});
+    CHECK(lock_on(*shared, mul.lineage)->holder == "agent-a" && lock_on(*shared, mul.lineage)->acquired != 12345);
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+TEST(handed_over_lock_must_be_taken) {
+  fs::path dir = temp_dir("lock_claim");
+  {
+    auto r = Repo::init(dir, "claim");
+    store_test_code(*r, "a.py", "def f():\n    return 1\n");
+    IndexRow row = resolve_name(*r, "f");
+    r->set_agent("holder");
+    LockInfo held = acquire_lock(*r, row.lineage, row.qname);
+    r->set_agent("gone");
+    LockWait first = queue_for_lock(*r, row.lineage, row.qname, held);
+    CHECK(first.claim_seconds == 120 && first.instructions("lock it again").find("must be taken within 120 seconds") != std::string::npos);
+    r->set_agent("waiting");
+    LockWait second = queue_for_lock(*r, row.lineage, row.qname, held);
+    CHECK(second.position == 2 && second.estimate_seconds == second.held_seconds_left + 900 + 120);
+
+    // Released: handed to the first in the queue, who has the claim time to take it.
+    r->set_agent("holder");
+    release_lock(*r, row.lineage);
+    auto handed = lock_on(*r, row.lineage);
+    CHECK(handed && handed->holder == "gone" && handed->acquired == 0);
+    CHECK(lock_seconds_left(*handed) > 110 && lock_seconds_left(*handed) <= 120);
+    // Being active is not taking it.
+    r->set_agent("gone");
+    renew_locks(*r);
+    CHECK(lock_on(*r, row.lineage)->acquired == 0 && lock_seconds_left(*lock_on(*r, row.lineage)) <= 120);
+    bool told = false;
+    for (auto& e : inbox(*r, true))
+      told = told || (e.kind == "lock_granted" && describe_event(e).find("within 120 seconds") != std::string::npos);
+    CHECK(told);
+
+    // It never takes it: the lock passes to the next, who takes it and gets a whole lease.
+    expire_lock(*r, row.lineage);
+    r->set_agent("waiting");
+    CHECK(lock_turn(*r, row.lineage, row.qname) == LockTurn::mine);
+    LockInfo taken = acquire_lock(*r, row.lineage, row.qname);
+    CHECK(taken.holder == "waiting" && taken.acquired != 0 && lock_seconds_left(taken) > 890);
+    CHECK(require_lock_key(*r, row.lineage, row.qname, lock_key(taken)).holder == "waiting");
+    // The one that went away starts again at the back.
+    r->set_agent("gone");
+    try {
+      acquire_lock(*r, row.lineage, row.qname);
+      CHECK(false);
+    } catch (LockedError& e) {
+      CHECK(e.held.holder == "waiting" && queue_for_lock(*r, row.lineage, row.qname, e.held).position == 1);
+    }
+    // Asking the holder for the change instead gives up the place in the queue.
+    Need need;
+    need.text = "f must return 2 instead of 1, because the callers now count from two";
+    try {
+      acquire_lock(*r, row.lineage, row.qname);
+      CHECK(false);
+    } catch (LockedError& e) {
+      Request asked = request_from_blocked_checkout(*r, e, need);
+      CHECK(asked.kind == "change");
+    }
+    RequestFilter mine;
+    mine.agent = "gone";
+    mine.role = "requester";
+    int queued = 0;
+    for (auto& q : coordination(*r)->requests(mine)) queued += q.kind == "lock" && q.is_open();
+    CHECK(queued == 0);
+  }
   fs::remove_all(dir);
 }

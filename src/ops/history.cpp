@@ -35,7 +35,7 @@ CommitResult commit(Repo& repo, const std::string& message, bool keep_locks) {
     res.commit = put_commit(s, c);
     s.set_ref("branch/" + repo.branch(), res.commit);
     repo.record("commit", work, res.commit, c.message);
-    if (!keep_locks) res.locks_released += release_all(repo);
+    if (!keep_locks) res.locks_released += release_after_commit(repo, &res.locks_kept_for_push);
   });
   return res;
 }
@@ -115,6 +115,12 @@ HistoryEntry rollback(Repo& repo, long long id) {
   if (!e) throw std::runtime_error("no history entry @" + std::to_string(id));
   if (!repo.store().has(e->ns)) throw std::runtime_error("history entry @" + std::to_string(id) + " was pruned");
   repo.set_work_ns_hash(e->ns, "rollback", "back to @" + std::to_string(id) + " (" + e->step + ")");
+  // Locks kept until a push for work that is now undone have nothing left to wait for.
+  try {
+    release_landed_locks(repo);
+  } catch (std::exception&) {
+    // the hub can't be told now: they run out on their own
+  }
   return *e;
 }
 

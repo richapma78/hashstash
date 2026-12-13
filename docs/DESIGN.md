@@ -28,8 +28,9 @@ server and the hub all run the same code.
 Code lives in the database. There is no checked-out working tree of source files.
 
 1. `hs edit net.http.parse_header` locks the definition and writes it to a scratch
-   file (`.hs/scratch/<lang file>`), or an agent calls the MCP tool `hs_edit_def`
-   with new source text.
+   file (`.hs/scratch/<agent>/<lang file>`), or an agent locks it with the MCP tool
+   `hs_lock` and calls `hs_edit_def` with the lock's key, the original text and the
+   new source text.
 2. `hs update` parses the scratch file, stores each changed definition under its
    new hash, and repoints its name. Nothing is ever overwritten: old hashes remain
    in history.
@@ -311,12 +312,48 @@ so they follow renames, roll back with history and sync with pushes.
 * They are **hard**: the hub refuses pushes that change a definition someone else
   has locked. A local store enforces its own locks the same way.
 * They are **leases**: each lock expires (default 15 minutes) unless renewed, so a
-  crashed agent can't hold code forever. Any activity by the holder renews it.
+  crashed agent can't hold code forever. Any activity by the holder renews it -
+  **unless another agent is queued for it**. Then it is not renewed, by activity or
+  by locking it again: it runs out at the time its holder was last told and goes to
+  the first in the queue. The rule is applied where the lock is decided (the
+  coordination: the hub, or the local store), in the same transaction as the acquire.
 * `hs lock`, `hs unlock` and `hs locks` (list), with matching MCP tools.
-* Opening a definition for editing (`hs edit`, MCP `hs_edit_def`) takes its lock.
+* Opening a definition for editing (`hs edit`, MCP `hs_lock`) takes its lock.
   Edits happen in the local store; syncing with a hub carries the locks with it.
-* A lock is held until the definition is **committed**, not until the whole feature
-  is done, so locks stay short.
+* A lock is held until the change has **landed**, not until the whole feature is
+  done, so locks stay short. Without a hub that is the commit. With a hub it is the
+  push: a commit keeps the locks that cover work the hub does not have, and the push
+  that carries the commit releases them (handing one on earlier would give the next
+  agent the old text and get the push refused). A lock whose work was rolled back is
+  released at once.
+
+### Writing under a lock: key, original text, new text
+
+* Taking a lock returns its **key**, the seconds until it expires, and the **original
+  text** as it is now. The key marks this hold of the lock: it is derived from the
+  target, the holder and the time the lock was taken, so it stays the same through
+  renewals and changes when the lock is lost and taken again. Nothing is added to
+  the store format for it.
+* Every write (`hs_edit_def`, `hs_delete_def`, `hs_editor_save`, `hs_write_blob` on
+  an existing file, and each section `hs update` stores) presents the key and the
+  original text it was based on. It is refused, and nothing is stored, unless the
+  key is the key of a lock the caller holds on the target now (asked of the hub when
+  there is one, not of the local copy) and the original is the stored text (compared
+  without regard to line endings, common indentation, and blank lines at the ends).
+* The refusal says what to do. Another agent holds it: wait with `hs delay` for the
+  time left on that lock, then lock again. The lock ran out or the key is from an
+  earlier hold: lock again. The text changed: lock again to fetch it, find out what
+  changed and why, merge, and write the merged version. The writer never puts its
+  old version over newer text.
+* **Waiting.** An agent that finds a lock taken is queued for it (one lock request
+  per agent and target; asking again keeps the place) and told its position, the
+  longest it can wait, and the command `hs delay --retest-in <seconds> --lock <name>
+  --agent <agent> --project <store>`. The delay returns when the time is up, or
+  sooner once the lock is the agent's or free.
+* **Handing over.** A lock handed to a queued agent is not yet taken. The agent has
+  `[locks] claim_seconds` (default 120) to lock it, which starts its lease; if it
+  does not, the lock passes to the next in the queue. A holder whose lock ran out
+  locks again from the back of the queue and merges into the text as it is then.
 
 ### Work items, requests and events
 
@@ -369,11 +406,12 @@ lock is the thing to avoid, so locks carry intent and agents queue work, not the
 
 **Checking out with a need.** An agent should state what it needs whenever it checks
 something out: `hs edit <name> --need "..." [--test-file f --test-code file]`,
-`hs lock ... --need`, or `need` (with `test_file`, `test_code`) on the MCP tools
-`hs_lock`, `hs_edit_def` and `hs_delete_def`. If the definition is free, the checkout
-just happens. If another agent holds it, the need is logged to the holder as a change
-request in the same step, and the caller is told it was queued (CLI exit code 4; MCP
-returns `checked_out: false` with the request) and carries on with other work.
+`hs lock ... --need`, or `need` (with `test_file`, `test_code`) on the MCP tool
+`hs_lock`. If the definition is free, the checkout just happens. If another agent
+holds it, the need is logged to the holder as a change request in the same step, and
+the caller is told it was queued (CLI exit code 4; MCP returns `checked_out: false`
+with the request) and carries on with other work. Without a need the caller is put in
+the queue for the lock itself and told how long to wait (CLI exit code 5).
 
 The need is the whole brief for whoever makes the change, possibly an agent that never
 saw the requester's work, so it must say what must change and why, the expected
@@ -568,7 +606,8 @@ hs ls [prefix]                   list definitions
 hs view <name>                   show a definition
 hs find <text>                   search the index
 hs context <name>                code, notes, context history, tests, graph, changes
-hs edit <name>...                lock and open definitions in a scratch file
+hs edit <name>...                lock and open definitions in a scratch file (each section
+                                 carries its lock's key; says how long the locks last)
 hs new <file>[:<Class>]          add a section for new code
 hs update [-m reason]            store edits from the scratch file
 hs rm <name>                     delete a definition
@@ -585,7 +624,11 @@ hs ui [--port 7421]              review pages in the browser
 hs tests ...                     show / link / unlink / suggest / autolink / missing / summary
 hs note <name> <a>-<b> <text>    comment on a region, kept beside the code
 hs why <name> <text>             record origin / design / change context
-hs lock / unlock / locks
+hs lock / unlock / locks          lock prints the key and the seconds it lasts; if taken,
+                                 queues for it and prints the delay to run (exit 5)
+hs delay --retest-in <seconds> [--lock <name> --agent <a> --project <dir>]
+                                 wait for a lock; returns when the time is up, or sooner
+                                 once the lock is yours or free; then try again
 hs work start <id> --title ... / work / work list / work done
 hs request <name> --need ... [--test-file f --test-code file] | --lock
 hs request accept|decline|cancel <id> / hs requests

@@ -14,6 +14,7 @@ struct CommitResult {
   Hash commit;
   NamespaceDiff diff;
   int locks_released = 0;
+  int locks_kept_for_push = 0;  // with a hub: released when the push lands (release_after_commit)
 };
 
 // Commits the working namespace. message is required: what changed and why.

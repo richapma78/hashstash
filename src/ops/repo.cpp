@@ -37,7 +37,9 @@ warn_lines = 60   # warn when a definition is longer than this
 max_lines  = 0    # refuse longer definitions (0 = never refuse)
 
 [locks]
-minutes = 15      # a lock expires unless renewed within this time
+minutes = 15      # a lock expires unless renewed within this time; one that another agent waits for is not renewed
+# max_delay = 300 # seconds: the longest single "hs delay" a waiting agent is told to run (default: one lock period)
+# claim_seconds = 120 # a lock handed to a queued agent passes on unless the agent takes it within this time
 
 [tests]
 require = "warn"  # every function/method needs linked test cases: off | warn | block
@@ -137,6 +139,8 @@ void Repo::load_config() {
     else if (key == "size.warn_lines") num(config_.warn_lines);
     else if (key == "size.max_lines") num(config_.max_lines);
     else if (key == "locks.minutes") num(config_.lock_minutes);
+    else if (key == "locks.max_delay") num(config_.lock_max_delay);
+    else if (key == "locks.claim_seconds") num(config_.lock_claim_seconds);
     else if (key == "tests.require") config_.tests_require = unquote(val);
     else if (key == "work.requests") config_.requests_on_commit = unquote(val);
     else if (key == "tests.python") config_.test_command_python = unquote(val);

@@ -42,8 +42,9 @@ curl -s -X POST "$URL/api/p/$PROJECT/locks" -d '{}' ; echo
 echo "=== alice edits, verifies, pushes; bob pulls"
 cd alice
 export HS_AGENT=alice
-"$HS" edit src/core/hash.cpp:hs.short_hash > /dev/null
-python - .hs/scratch/edit.cpp <<'EOF'
+# hs edit says where the scratch file is (each agent has its own folder).
+scratch=$("$HS" edit src/core/hash.cpp:hs.short_hash | sed -n 's/^Opened for editing in //p' | head -1)
+python - "$scratch" <<'EOF'
 import sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()

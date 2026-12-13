@@ -112,10 +112,11 @@ cd "$W/acc-alice"
 HS_ORCH_KEY="$ORCH" "$HS" key issue FEAT-1 --scope "calc/**" --out ../w2.env > /dev/null
 export HS_WORK_KEY=$(sed 's/^HS_WORK_KEY=//' ../w2.env); export HS_AGENT=fresh-agent
 cd "$W" && "$HS" clone "$URL/$PROJECT" acc-w2 > /dev/null && cd acc-w2
-"$HS" edit calc/ops.py:mul > /dev/null
+# hs edit says where the scratch file is (each agent has its own folder).
+scratch=$("$HS" edit calc/ops.py:mul | sed -n 's/^Opened for editing in //p' | head -1)
 out=$?
 expect '[[ $out == 0 ]]' "the new agent can open FEAT-1's locked function"
-python - .hs/scratch/edit.py <<'EOF'
+python - "$scratch" <<'EOF'
 import sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()

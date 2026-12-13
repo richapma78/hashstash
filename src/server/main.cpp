@@ -103,7 +103,7 @@ std::string mcp_refusal(Access& access, const std::string& project, const Princi
         for (auto& n : args[k]) names.push_back(n.get<std::string>());
     }
   for (auto& n : names) {
-    std::string q = n;
+    std::string q = starts_with(n, "file:") ? n.substr(5) : n;  // a whole-file lock: scoped by its path
     try {
       q = resolve_name(repo, n).qname;
     } catch (...) {

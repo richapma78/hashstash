@@ -35,7 +35,7 @@ run verify --all
 
 step edit through a scratch file
 run edit mul
-SCRATCH=.hs/scratch/edit.py
+SCRATCH=$(ls .hs/scratch/*/edit.py | head -1)  # each agent has its own scratch folder
 cat "$SCRATCH"
 # Replace the body of mul with a direct multiplication plus a helper.
 python - "$SCRATCH" <<'EOF'

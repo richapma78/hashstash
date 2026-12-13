@@ -300,8 +300,7 @@ EditOutcome replace_def(Repo& repo, Namespace& ns_io, const std::string& qname,
       }
     }
     if (!base.empty() && !starts_with(current, base))
-      throw std::runtime_error(qname + " changed since it was opened (now #" + short_hash(current) +
-                               "); re-open it and reapply your change");
+      throw WriteRefused("original_changed", 0, original_changed_message(qname));
     Def old = load_def(s, current);
     std::string old_text = render_def(s, current);
     std::string clean = clean_text(text);
@@ -473,6 +472,19 @@ EditOutcome delete_def(Repo& repo, Namespace& ns_io, const std::string& qname) {
   });
 }
 
+std::string original_changed_message(const std::string& name) {
+  return "Not stored: the original text you sent for " + name + " is not the text stored now. Either it was changed "
+         "since you read it, or what you sent is not the text you were given. Your change is no longer valid and "
+         "your lock no longer covers it: treat the lock as expired. Lock " + name + " again (hs_lock; on the command "
+         "line hs lock, or hs edit to open it again) to get a new key and the new original text. Then find out what "
+         "changed and why (hs_log, hs_diff, hs_context) and merge: decide what the correct version is, keeping "
+         "whatever of the other change must be preserved. Write that with the new key and the new original text.";
+}
+
+void require_original_text(const std::string& name, const std::string& original, const std::string& current) {
+  if (clean_text(original) != clean_text(current)) throw WriteRefused("original_changed", 0, original_changed_message(name));
+}
+
 void commit_edits(Repo& repo, const Namespace& ns, std::vector<EditOutcome*> outcomes,
                   const std::string& reason) {
   std::string summary = reason;
@@ -550,17 +562,39 @@ static void append_section(Repo& repo, const Language& lang, const std::string& 
   write_file(p, cur);
 }
 
-std::vector<fs::path> open_for_edit(Repo& repo, const std::vector<std::string>& names) {
+// A section already open for this version of the definition gets the key of
+// the lock just taken (an earlier lock may have run out since it was opened).
+static void refresh_section_key(Repo& repo, const Language& lang, const std::string& stem, const std::string& header) {
+  fs::path p = scratch_for(repo, lang);
+  if (!fs::exists(p)) return;
+  std::string out;
+  bool changed = false;
+  for (auto& l : split_lines(read_file(p))) {
+    std::string t = trim(l);
+    if (t != header && (t == stem || starts_with(t, stem + " "))) {
+      out += header + (ends_with(l, "\r\n") ? "\r\n" : ends_with(l, "\n") ? "\n" : "");
+      changed = true;
+    } else {
+      out += l;
+    }
+  }
+  if (changed) write_file(p, out);
+}
+
+std::vector<fs::path> open_for_edit(Repo& repo, const std::vector<std::string>& names, std::vector<LockInfo>* locks) {
   std::set<fs::path> files;
   Store& s = repo.store();
   for (auto& n : names) {
     IndexRow r = resolve_name(repo, n);
     if (r.kind == "module") throw std::runtime_error("can't edit module code yet: " + r.qname);
-    acquire_lock(repo, r.lineage, r.qname);
+    LockInfo held = acquire_lock(repo, r.lineage, r.qname);
+    if (locks) locks->push_back(held);
     const Language* lang = language_by_name(r.lang);
     if (!lang) throw std::runtime_error("no language adapter for " + r.qname);
     std::string body = clean_text(render_def(s, r.hash));
-    std::string header = lang->comment_prefix() + " @hs:edit " + r.qname + " base=" + short_hash(r.hash);
+    std::string stem = lang->comment_prefix() + " @hs:edit " + r.qname + " base=" + short_hash(r.hash);
+    std::string header = stem + " key=" + lock_key(held);
+    refresh_section_key(repo, *lang, stem, header);
     append_section(repo, *lang, header, body);
     files.insert(scratch_for(repo, *lang));
   }
@@ -621,7 +655,17 @@ std::vector<ScratchResult> apply_scratch(Repo& repo, const std::string& reason) 
       if (words.size() < 2) {
         o.error = "malformed section header";
       } else if (words[0] == "edit") {
-        o = replace_def(repo, ns, words[1], sec.body, opt("base"), reason);
+        // Stored only under the lock the section was opened with.
+        try {
+          if (opt("key").empty())
+            throw std::runtime_error("this section has no lock key (it was opened by an older hs): run hs edit " +
+                                     words[1] + " again to lock it and open it with its key");
+          if (std::string id = lineage_of(ns, words[1]); !id.empty()) require_lock_key(repo, id, words[1], opt("key"));
+          o = replace_def(repo, ns, words[1], sec.body, opt("base"), reason);
+        } catch (std::exception& e) {
+          o.ok = false;
+          o.error = e.what();
+        }
       } else if (words[0] == "delete") {
         o = delete_def(repo, ns, words[1]);
       } else {  // new

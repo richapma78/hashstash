@@ -38,12 +38,16 @@ cd "$W"; export HS_AGENT=bob
 run clone "$URL/$PROJECT" calc-bob
 (cd calc-bob && "$HS" lock calc/ops.py:Calculator.clear)
 cd "$W/calc-alice"; export HS_AGENT=alice
-out=$("$HS" lock calc/ops.py:Calculator.clear 2>&1); echo "$out"
-expect '[[ "$out" == *"locked by bob"* ]]' "hub lock refuses alice"
+out=$("$HS" lock calc/ops.py:Calculator.clear 2>&1); code=$?; echo "$out"
+expect '[[ $code == 5 && "$out" == *"locked by bob"* && "$out" == *"You are in the queue for the lock: position 1"* && "$out" == *"hs delay --retest-in "* ]]' "hub lock refuses alice, queues her and says how long to wait"
+# Alice does not wait for this one: she gives up her place in the queue.
+rid=$("$HS" requests --json | python -c "import json,sys; print([r['id'] for r in json.load(sys.stdin) if r['kind']=='lock'][0])")
+run request cancel "$rid"
 
 echo; echo "=== alice edits mul"
-"$HS" edit calc/ops.py:mul > /dev/null
-python - .hs/scratch/edit.py <<'EOF'
+# hs edit says where the scratch file is (each agent has its own folder).
+scratch=$("$HS" edit calc/ops.py:mul | sed -n 's/^Opened for editing in //p' | head -1)
+python - "$scratch" <<'EOF'
 import sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
@@ -83,8 +87,9 @@ expect '[[ "$out" == fast-forward* ]]' "bob pulls"
 
 echo; echo "=== a broken add is caught through its caller, then rolled back"
 cd "$W/calc-alice"; export HS_AGENT=alice
-"$HS" edit calc/ops.py:add > /dev/null
-python - .hs/scratch/edit.py <<'EOF'
+# hs edit says where the scratch file is (each agent has its own folder).
+scratch=$("$HS" edit calc/ops.py:add | sed -n 's/^Opened for editing in //p' | head -1)
+python - "$scratch" <<'EOF'
 import sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
@@ -126,8 +131,9 @@ waiter=$!
 cd "$W/calc-bob"; export HS_AGENT=bob
 out=$("$HS" inbox); echo "$out"
 expect '[[ "$out" == *"needs a change in calc/ops.py:add"* ]]' "bob is told about the request"
-"$HS" edit calc/ops.py:add > /dev/null
-python - .hs/scratch/edit.py <<'EOF'
+# hs edit says where the scratch file is (each agent has its own folder).
+scratch=$("$HS" edit calc/ops.py:add | sed -n 's/^Opened for editing in //p' | head -1)
+python - "$scratch" <<'EOF'
 import sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
@@ -179,6 +185,37 @@ EOF
 ); echo "$out"
 expect '[[ "$out" == *"channel capability: True"* ]]' "hs mcp --channel declares claude/channel"
 expect '[[ "$out" == *"pushed: hashstash:"*"you now hold the lock on calc/ops.py:Calculator.apply"* ]]' "the granted lock is pushed into the session"
+
+echo; echo "=== waiting for a lock: queue, delay, hand-over, and writing under the key"
+cd "$W/calc-bob"; export HS_AGENT=bob
+run pull
+out=$("$HS" lock calc/ops.py:mul); echo "$out"
+expect '[[ "$out" == *"Key: lk_"* && "$out" == *"You hold this lock for"* ]]' "a lock says its key and how long it lasts"
+cd "$W/calc-alice"; export HS_AGENT=alice
+out=$("$HS" lock calc/ops.py:mul 2>&1); code=$?; echo "$out"
+expect '[[ $code == 5 && "$out" == *"position 1"* ]]' "alice is queued behind bob"
+cmd=$(echo "$out" | sed -n 's/.*Run `\(hs delay --retest-in [0-9]*\)[^`]*`.*/\1/p' | head -1)
+expect '[[ "$cmd" == "hs delay --retest-in "* ]]' "the answer names the delay to run"
+# Bob can no longer renew it, and is told so.
+cd "$W/calc-bob"; export HS_AGENT=bob
+out=$("$HS" lock calc/ops.py:mul); echo "$out"
+expect '[[ "$out" == *"will NOT be renewed: 1 other agent is waiting"* ]]' "a lock someone waits for is not renewed"
+# Alice waits with the delay she was given; it returns as soon as bob lets go.
+cd "$W/calc-alice"; export HS_AGENT=alice
+start=$(date +%s)
+("$HS" delay --retest-in 60 --lock calc/ops.py:mul > ../alice-delay.txt; echo "exit $?" >> ../alice-delay.txt) &
+delay=$!
+sleep 2
+(cd "$W/calc-bob" && HS_AGENT=bob "$HS" unlock calc/ops.py:mul)
+wait $delay
+took=$(( $(date +%s) - start ))
+out=$(cat ../alice-delay.txt); echo "$out (after $took s)"
+expect '[[ "$out" == *"The lock is yours now"* && "$out" == *"Try again immediately"* && $took -lt 30 ]]' "the delay returns when the lock is handed over"
+out=$("$HS" lock calc/ops.py:mul); echo "$out"
+expect '[[ "$out" == *"Locked calc/ops.py:mul"* ]]' "alice takes the lock she was handed"
+out=$("$HS" delay --retest-in 1); echo "$out"
+expect '[[ "$out" == *"The time is up. Try again immediately"* ]]' "a plain delay waits its time out"
+run unlock calc/ops.py:mul
 
 echo
 if [ $fails -eq 0 ]; then echo "live_python: all checks passed"; else echo "live_python: $fails check(s) FAILED"; exit 1; fi

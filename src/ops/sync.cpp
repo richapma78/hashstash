@@ -33,11 +33,13 @@ class HttpTransport : public HubTransport {
     base_ = url.substr(0, slash);
     project_ = url.substr(slash + 1);
     while (!project_.empty() && project_.back() == '/') project_.pop_back();
-    client_ = std::make_unique<httplib::Client>(base_);
-    client_->set_connection_timeout(10);
-    client_->set_read_timeout(600);
-    client_->set_write_timeout(600);
-    if (const char* t = std::getenv("HS_TOKEN"); t && *t) client_->set_bearer_token_auth(t);
+    // "localhost" names both ::1 and 127.0.0.1, and a hub listens on IPv4:
+    // trying IPv6 first costs seconds on every call (Windows retries a refused
+    // connection), so IPv4 goes first and the other is the fallback.
+    std::string host = base_.substr(scheme + 3);
+    host = host.substr(0, host.find(':'));
+    ipv4_first_ = host == "localhost";
+    connect(ipv4_first_);
   }
   json call(const std::string& op, const json& req) override {
     OperationLog audit({},"hub.call",{{"operation",op},{"project",project_}});
@@ -45,6 +47,11 @@ class HttpTransport : public HubTransport {
     if(!current_trace_id().empty())headers.emplace("X-HS-Trace",current_trace_id());
     if (std::string k = access_key(); !k.empty()) headers.emplace("X-HS-Key", k);
     auto res = client_->Post("/api/p/" + project_ + "/" + op, headers, req.dump(), "application/json");
+    if (!res && ipv4_first_ && res.error() == httplib::Error::Connection) {
+      ipv4_first_ = false;  // not listening on IPv4: any address it has
+      connect(false);
+      res = client_->Post("/api/p/" + project_ + "/" + op, headers, req.dump(), "application/json");
+    }
     if (!res) throw std::runtime_error("hub " + base_ + " unreachable (" + httplib::to_string(res.error()) + ")");
     audit.annotate({{"http_status",res->status}});
     json body;
@@ -58,7 +65,18 @@ class HttpTransport : public HubTransport {
   }
 
  private:
+  void connect(bool ipv4) {
+    client_ = std::make_unique<httplib::Client>(base_);
+    if (ipv4) client_->set_address_family(AF_INET);
+    client_->set_keep_alive(true);  // a pull or push is many calls: one connection
+    client_->set_connection_timeout(10);
+    client_->set_read_timeout(600);
+    client_->set_write_timeout(600);
+    if (const char* t = std::getenv("HS_TOKEN"); t && *t) client_->set_bearer_token_auth(t);
+  }
+
   std::string base_, project_;
+  bool ipv4_first_ = false;
   std::unique_ptr<httplib::Client> client_;
 };
 
@@ -117,7 +135,7 @@ void sync_locks_down(Repo& repo, const std::string& remote, const json& locks) {
     for (auto& l : locks) {
       Stmt& st = l.at("holder") == repo.agent() ? own : ins;
       st.bind(1, l.at("target").get<std::string>()).bind(2, l.at("name").get<std::string>())
-          .bind(3, l.at("holder").get<std::string>()).bind(4, now_seconds())
+          .bind(3, l.at("holder").get<std::string>()).bind(4, l.value("acquired", now_seconds()))
           .bind(5, l.at("expires").get<long long>());
       if (&st == &ins) ins.bind(6, remote).bind(7, l.value("work", ""));
       else own.bind(6, l.value("work", ""));
@@ -289,10 +307,16 @@ json push(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
   }
   flush();
 
+  // The agent's locks travel with the push - except those kept only until its
+  // commits land (release_after_commit): the hub releases those once the push
+  // is in, to whoever is queued for them.
   json locks = json::array();
-  for (auto& l : list_locks(repo))
-    if (l.holder == repo.agent())
-      locks.push_back({{"target", l.target}, {"name", l.name}, {"work", l.work}, {"expires", l.expires}});
+  {
+    Stmt st(s.db(), "SELECT target, name, work, expires FROM lock WHERE holder = ? AND expires > ? AND origin != ?");
+    st.bind(1, repo.agent()).bind(2, now_seconds()).bind(3, std::string(kReleaseOnPush));
+    while (st.step())
+      locks.push_back({{"target", st.text(0)}, {"name", st.text(1)}, {"work", st.text(2)}, {"expires", st.integer(3)}});
+  }
   json verification = {{"status", status}};
   try {
     verification["report"] = json::parse(report);
@@ -301,6 +325,10 @@ json push(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
   json res = hub.call("push", {{"branch", branch}, {"old", theirs}, {"new", *head}, {"agent", repo.agent()},
                                {"verification", verification}, {"locks", locks}});
   s.set_ref("remote/" + remote + "/" + branch, *head);
+  {
+    Stmt landed(s.db(), "DELETE FROM lock WHERE holder = ? AND origin = ?");
+    landed.bind(1, repo.agent()).bind(2, std::string(kReleaseOnPush)).run();
+  }
   repo.record("push", ns, *head, "pushed " + branch + " to " + remote);
   log_push(s, branch, theirs, *head, repo.agent());
   int sent = send_reviews(repo, hub);

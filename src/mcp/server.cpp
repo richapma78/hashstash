@@ -30,12 +30,25 @@ static const char* kInstructions =
     "hashstash is a version control system for AI/SI agentic coding. Code is stored per "
     "definition (function, method, class), not per file, and normal source files are generated "
     "with hs_render. Workflow: hs_find / hs_context to understand a definition (code, notes, "
-    "context history, tests, callers, callees, change log); hs_lock it; hs_edit_def with the new "
-    "code and a reason; add or link test cases (every function and method needs its own tests); "
+    "context history, tests, callers, callees, change log); hs_lock it: you get the lock's key, how "
+    "long the lock lasts before it expires, and the original text. Make your change within that time "
+    "and write it with hs_edit_def: the key, that original text, the new code and a reason. A write is "
+    "refused unless the key is the key of your lock and the original is still the stored text; the "
+    "refusal says what to do (wait, lock again, or merge with a change made without you). Then add or "
+    "link test cases (every function and method needs its own tests); "
     "hs_verify; hs_commit with a description of what changed, check the diff it returns, then "
     "hs_review your commit. Many agents share this code: hs_work start the feature or bug you are "
-    "on first (locks and requests show it). If a definition is locked, don't wait: hs_request the "
-    "change you need (the holder makes it before committing) or queue for the lock. hs_commit refuses "
+    "on first (locks and requests show it). If hs_lock finds a definition locked, you are put in the "
+    "queue for it and told how long to wait: run the command it gives (hs delay --retest-in <seconds> ...) "
+    "in your shell; it returns when the time is up, or sooner once the lock is yours, then lock again "
+    "immediately. Or pass need to hs_lock (or hs_request) so the holder makes your change before "
+    "committing. A lock another agent is waiting for is NOT renewed: when you are told others are "
+    "waiting, write, verify, commit and push before it runs out (with a hub the push passes the lock on "
+    "together with your change; without one the commit does). If it runs out first, lock it again - you "
+    "join the back of the queue - and merge your change into the text you are given then; never write "
+    "your old version over it. A lock handed to you from the queue must be taken (hs_lock) within the "
+    "time you are told, or it passes to the next agent. Keep locks short: lock only what you are about "
+    "to change, write it, verify, commit, push. hs_commit refuses "
     "while others' requests are open on what you changed: hs_request_respond accept (adds their "
     "tests), make the change, hs_verify, then hs_commit with resolves. hs_inbox tells you when "
     "your requests are answered or done. Keep definitions small: responses "
@@ -85,15 +98,29 @@ std::vector<std::string> str_list(const json& a, const char* key) {
   return a[key].get<std::vector<std::string>>();
 }
 
-// A checkout found the definition held by another agent. With a need, it is
-// logged to the holder as a change request and the call succeeds with that
-// news; without one, the call fails and says how to retry.
-json blocked(Repo& r, const LockedError& e, const json& a) {
+// What a write must carry besides the new text: the key of the lock it is
+// made under and the original text it was based on.
+std::string write_arg(const json& a, const char* key) {
+  if (a.contains(key) && a[key].is_string() && (!a[key].get<std::string>().empty() || std::string(key) == "original"))
+    return a[key].get<std::string>();
+  throw std::runtime_error(std::string("missing argument: ") + key + ". A write needs the key of your lock and the "
+                           "original text you based the change on: lock it first (hs_lock gives both), then send key, "
+                           "original and the new text.");
+}
+
+Need need_of(const json& a) {
   Need n;
   n.text = a.value("need", "");
   n.test_file = a.value("test_file", "");
   n.test_code = a.value("test_code", "");
-  if (n.empty()) throw std::runtime_error(e.what());
+  return n;
+}
+
+// A checkout found the definition held by another agent, and the caller gave
+// a need: it is logged to the holder as a change request and the call succeeds
+// with that news.
+json blocked(Repo& r, const LockedError& e, const json& a) {
+  Need n = need_of(a);
   Request q = request_from_blocked_checkout(r, e, n);
   return {{"checked_out", false},
           {"name", e.name},
@@ -104,6 +131,93 @@ json blocked(Repo& r, const LockedError& e, const json& a) {
           {"next", "Not checked out: " + e.held.holder + " holds it and must implement your need (R-" +
                        std::to_string(q.id) + ") before committing it, or decline with a reason. Carry on with "
                        "other work; hs_inbox tells you when it is done."}};
+}
+
+// Takes the lock and tells the agent what it has to write under it: the key,
+// how long the lease lasts, and the text as it is now (read once the lock is
+// held, so nobody can change it in between). If another agent holds it: with a
+// need, the need goes to the holder; without, the agent joins the queue and is
+// told how long to wait and the delay command to run.
+json lock_for_write(Repo& r, const json& a, const std::string& asked) {
+  bool file = starts_with(asked, "file:");
+  std::string target, name;
+  if (file) {
+    name = asked.substr(5);
+    target = asked;
+    editor_document(r, name);  // it must be a stored file
+  } else {
+    IndexRow row = resolve_name(r, asked);
+    target = row.lineage;
+    name = row.qname;
+  }
+  LockInfo held;
+  std::string hub_head;
+  for (int attempt = 0;; ++attempt) {
+    try {
+      held = acquire_lock(r, target, name, &hub_head);
+      break;
+    } catch (LockedError& e) {
+      if (!file && !need_of(a).empty()) return blocked(r, e, a);
+      try {
+        LockWait wait = queue_for_lock(r, target, name, e.held);
+        json j = wait.to_json();
+        j["next"] = "Not locked. " + wait.instructions("call hs_lock for " + asked + " again");
+        return j;
+      } catch (std::exception&) {
+        if (attempt) throw;  // released between the two calls: take it
+      }
+    }
+  }
+  json j = {{"locked", file ? asked : name},
+            {"key", lock_key(held)},
+            {"expires_in_seconds", lock_seconds_left(held)},
+            {"until", format_time(held.expires)},
+            {"waiting", held.waiting},
+            {"renewable", held.waiting == 0}};
+  if (file) {
+    json doc = editor_document(r, name);
+    j["hash"] = doc["hash"];
+    if (doc["binary"].get<bool>()) j["binary"] = true;
+    else j["original"] = doc["code"];
+  } else {
+    IndexRow row = resolve_name(r, name);
+    j["hash"] = short_hash(row.hash);
+    j["original"] = render_def(r.store(), row.hash);
+    // How it got to be this text: the last changes and why they were made.
+    json changes = json::array();
+    Attach notes = attach_of(r.store(), r.work_ns(), row.lineage);
+    for (auto it = notes.context.rbegin(); it != notes.context.rend() && changes.size() < 3; ++it)
+      if (it->kind == "change")
+        changes.push_back({{"by", it->author}, {"when", format_time(it->time)}, {"why", it->text},
+                           {"version", short_hash(it->def_hash)}});
+    if (!changes.empty()) j["recent_changes"] = changes;
+  }
+  std::string next;
+  // The hub is ahead of this store: the text here may not be the text as it is now.
+  if (!hub_head.empty() && !r.store().has(hub_head)) {
+    j["hub_ahead"] = true;
+    next = "The hub has commits this store has not pulled, so the original given here may be out of date: call "
+           "hs_pull now, then hs_lock again, and base your change on the text you are given then. ";
+  }
+  next += lock_terms(r, held) + " To write: " +
+          (file ? "hs_write_blob {file, key, original, code, reason}" : "hs_edit_def {name, key, original, code, reason}") +
+          ", with original exactly as given here. If you had this before and lost the lock, or waited in the queue "
+          "for it, the original here is the text as it is now: compare it with what you had (recent_changes, hs_log, "
+          "hs_diff) and merge your change into it.";
+  j["next"] = next;
+  return j;
+}
+
+json lock_row(const LockInfo& l) {
+  return {{"name", l.name}, {"holder", l.holder}, {"work", l.work}, {"until", format_time(l.expires)},
+          {"expires_in_seconds", lock_seconds_left(l)}, {"waiting", l.waiting}};
+}
+
+// After a write under a lock others are queued for: say so, with the time left.
+void note_waiting(Repo& r, json& out, const LockInfo& held) {
+  if (held.waiting <= 0 || !out.is_object()) return;
+  out["lock"] = {{"waiting", held.waiting}, {"expires_in_seconds", lock_seconds_left(held)},
+                 {"until", format_time(held.expires)}, {"renewable", false}, {"note", lock_terms(r, held)}};
 }
 
 }  // namespace
@@ -117,14 +231,17 @@ json McpServer::tool_list() {
   json need_prop = {{"type", "string"}, {"description", need_desc}};
   json need_test_file = prop("string", "With need: the test file your test belongs in (e.g. tests/test_ops.py)");
   json need_test_code = prop("string", "With need: test code proving the change; added and linked when they accept");
+  json lock_key_prop = prop("string", "The key of your lock, as hs_lock (or hs_editor_checkout acquire) gave it");
+  json original_prop = prop("string", "The original text your change is based on, exactly as it was given to you with the "
+                                      "lock. The write is refused if it is no longer the stored text");
   return json::array({
       tool("hs_diagnostics", "Read recent structured operation logs. Source text and credentials are excluded.", {{"limit", prop("integer", "Recent events, up to 500")}}),
       tool("hs_state", "Read the current namespace and commit IDs for efficient editor refresh."),
       tool("hs_files", "List stored file paths and hashes without rendering to disk.", {{"prefix", prop("string", "Path prefix")}}),
       tool("hs_read_file", "Read a virtual file and its stored regions; positions are zero-based UTF-16.", {{"file", prop("string", "Stored file path")},{"ref",prop("string","work | head | head~N | @history | commit")}}, {"file"}),
       tool("hs_queue", "Authoritative holders and ordered waiting lists, highest priority then oldest.", {{"target", prop("string", "Optional lineage or fragment ID")}}),
-      tool("hs_editor_checkout", "Acquire, queue for, or release a virtual document region.", {{"file",prop("string","Stored file path")},{"target",prop("string","Region ID")},{"action",prop("string","acquire | queue | release")}}, {"file","target","action"}),
-      tool("hs_editor_save", "Save a checked-out region in the local store with an optimistic base hash.", {{"file",prop("string","Stored file path")},{"target",prop("string","Region ID")},{"base",prop("string","Full hash before editing")},{"code",prop("string","Updated region text")},{"reason",reason}}, {"file","target","base","code","reason"}),
+      tool("hs_editor_checkout", "Acquire, queue for, or release a virtual document region. acquire returns the lock's key, how long it lasts before it expires, and the region's original text: write within that time. queue (when another agent holds it) returns your place and how long to wait: run the hs delay command it gives, then acquire again.", {{"file",prop("string","Stored file path")},{"target",prop("string","Region ID")},{"action",prop("string","acquire | queue | release")}}, {"file","target","action"}),
+      tool("hs_editor_save", "Save a region you hold the lock on: the lock's key, the original text you based the change on, and the new text. Refused, with what to do next, if the key is not the key of your lock or the original is no longer the stored text.", {{"file",prop("string","Stored file path")},{"target",prop("string","Region ID")},{"key",lock_key_prop},{"original",original_prop},{"code",prop("string","Updated region text")},{"reason",reason},{"base",prop("string","Optional: the region's full hash before editing, checked as well")}}, {"file","target","key","original","code","reason"}),
       tool("hs_import_files", "Atomically import1-1000 external files with one index update.64MiB aggregate decoded limit; current base hashes and whole-file ownership required; no server filesystem paths read.",
            {{"files",{{"type","array"},{"minItems",1},{"maxItems",1000},{"items",{{"type","object"},
              {"properties",{{"file",prop("string","Project-relative path")},{"base",prop("string","Current hash or empty for creation")},
@@ -135,7 +252,7 @@ json McpServer::tool_list() {
             {"content",prop("string","UTF-8 text or canonical base64, maximum 256 MiB decoded")},
             {"encoding",{{"type","string"},{"enum",{"utf8","base64"}}}},{"reason",reason}},
            {"file","base","content","encoding","reason"}),
-      tool("hs_write_blob", "Store UTF-8 text for unparsed files, including docs and editor metadata, without importing disk files.", {{"file",prop("string","Stored file path")},{"base",prop("string","Current hash; empty for creation")},{"code",prop("string","Contents")},{"reason",reason}}, {"file","base","code","reason"}),
+      tool("hs_write_blob", "Store UTF-8 text for unparsed files, including docs and editor metadata, without importing disk files. To change a stored file, lock it first (hs_lock with 'file:<path>') and send the lock's key and the original text; to create one, send an empty original (no key needed: the answer carries the key of the lock you get on it).", {{"file",prop("string","Stored file path")},{"key",lock_key_prop},{"original",prop("string","The file's text as you read it with the lock; empty to create a file")},{"code",prop("string","Contents")},{"reason",reason}}, {"file","original","code","reason"}),
       tool("hs_status", "Branch, uncommitted changes, locks, verification state."),
       tool("hs_find", "Search definitions by words in names, signatures and docstrings.",
            {{"query", prop("string", "Search words")}}, {"query"}),
@@ -156,30 +273,44 @@ json McpServer::tool_list() {
             {"depth", prop("integer", "Depth for reach/impact (default 3)")}},
            {"query"}),
       tool("hs_lock",
-           "Check out (lock) definitions so no other agent can change them (expires unless renewed by activity). "
-           "Always pass need: if a definition turns out to be checked out by another agent, need is logged to "
-           "them as a change request they must implement before committing it, instead of failing.",
-           {{"names", str_array("Definitions to lock")}, {"need", need_prop}, {"test_file", need_test_file},
-            {"test_code", need_test_code}},
+           "Lock (check out) definitions so no other agent can change them, and get what a write needs: the "
+           "lock's key, how long the lock lasts before it expires, and the original text as it is now. Make your "
+           "change and write it within that time (hs_edit_def with that key and original). Every tool call you "
+           "make renews your locks, but NOT a lock another agent is waiting for (waiting > 0, renewable false): "
+           "that one runs out at the time given and goes to the next in the queue, so write, verify, commit and "
+           "(with a hub) push before then. Locking it again after that puts you at the back of the queue; merge your change into "
+           "the original you are given then (recent_changes says how it got there). A whole file is locked as "
+           "'file:<path>'. If another agent holds it, you are put in the queue for the lock and told how long to "
+           "wait at most, from what is left on the lock and how many requests are ahead of yours: run the "
+           "command given (hs delay --retest-in <seconds> ...) in your shell; it returns when the time is up, or "
+           "sooner once the lock is yours, then call hs_lock again immediately (a lock handed to you must be "
+           "taken within the time you were told, or it passes on). Or pass need: it is logged to the "
+           "holder as a change request they must implement before committing it, and you carry on with other "
+           "work.",
+           {{"names", str_array("Definitions to lock ('file:<path>' for a whole file)")}, {"need", need_prop},
+            {"test_file", need_test_file}, {"test_code", need_test_code}},
            {"names"}),
       tool("hs_unlock", "Release locks.", {{"names", str_array("Definitions to unlock")}, {"all", prop("boolean", "Release all checkouts held by this agent")}, {"force", prop("boolean", "Break another agent's lock")}}),
-      tool("hs_locks", "List active locks."),
+      tool("hs_locks", "List active locks, with the seconds left on each and how many agents are waiting for it (a lock others wait for is not renewed)."),
       tool("hs_edit_def",
-           "Replace a definition's code. The code may contain several definitions (e.g. split into "
-           "helpers): the one keeping the name keeps its identity, history and tests. Locks it for "
-           "you if free. Pass base (the hash from hs_view/hs_context) to detect concurrent changes.",
-           {{"name", name}, {"code", prop("string", "New source code for the definition")},
-            {"base", prop("string", "Hash the edit is based on (optional)")}, {"reason", reason},
-            {"need", need_prop}, {"test_file", need_test_file}, {"test_code", need_test_code}},
-           {"name", "code", "reason"}),
+           "Replace a definition's code. You must hold its lock: send the lock's key, the original text you based "
+           "the change on (both from hs_lock) and the new code. Refused, with what to do next, if another agent "
+           "holds the lock (wait with hs delay for what is left on it, then lock again), if your lock ran out or "
+           "the key is from an earlier lock (lock again), or if original is no longer the stored text (it changed "
+           "without you: lock again to fetch the new text, find out why, and merge). The code may contain several "
+           "definitions (e.g. split into helpers): the one keeping the name keeps its identity, history and tests.",
+           {{"name", name}, {"key", lock_key_prop}, {"original", original_prop},
+            {"code", prop("string", "New source code for the definition")}, {"reason", reason}},
+           {"name", "key", "original", "code", "reason"}),
       tool("hs_add_def", "Add new definitions to a file (created if missing), optionally inside a class and after a member.",
            {{"file", prop("string", "File path, e.g. 'pkg/mod.py'")}, {"container", prop("string", "Class path inside the file, e.g. 'Server'")},
             {"after", prop("string", "Member to insert after")}, {"code", prop("string", "Source code")}, {"reason", reason}},
            {"file", "code", "reason"}),
-      tool("hs_delete_def", "Delete a definition.",
-           {{"name", name}, {"reason", reason}, {"need", need_prop}, {"test_file", need_test_file},
-            {"test_code", need_test_code}},
-           {"name"}),
+      tool("hs_delete_def",
+           "Delete a definition you hold the lock on: send the lock's key and the original text (both from "
+           "hs_lock). Refused like hs_edit_def if the key or the original no longer holds.",
+           {{"name", name}, {"key", lock_key_prop}, {"original", original_prop}, {"reason", reason}},
+           {"name", "key", "original"}),
       tool("hs_tests", "Linked test cases of a definition, its suite hash, and suggested tests.", {{"name", name}}, {"name"}),
       tool("hs_link_tests", "Link test cases to a definition (many tests per definition).",
            {{"name", name}, {"tests", str_array("Test definitions")}}, {"name", "tests"}),
@@ -308,16 +439,15 @@ json McpServer::call_tool(const std::string& t, const json& a) {
   if (t == "hs_read_file") return editor_document(r, need_str(a,"file"), a.value("ref","work"));
   if (t == "hs_queue") return checkout_queues(r, a.value("target",""));
   if (t == "hs_editor_checkout") return editor_checkout(r,need_str(a,"file"),need_str(a,"target"),need_str(a,"action"));
-  if (t == "hs_editor_save") return editor_save(r,need_str(a,"file"),need_str(a,"target"),need_str(a,"base"),a.value("code",""),need_str(a,"reason"));
+  if (t == "hs_editor_save") return editor_save(r,need_str(a,"file"),need_str(a,"target"),write_arg(a,"key"),write_arg(a,"original"),a.value("code",""),need_str(a,"reason"),a.value("base",""));
   if (t == "hs_import_files") return import_files_payload(r, a.at("files"), need_str(a,"reason"));
   if (t == "hs_import_file") return import_file_payload(r,need_str(a,"file"),a.value("base",""),a.value("content",""),need_str(a,"encoding"),need_str(a,"reason"));
-  if (t == "hs_write_blob") return put_blob_text(r,need_str(a,"file"),a.value("base",""),a.value("code",""),need_str(a,"reason"));
+  if (t == "hs_write_blob") return put_blob_text(r,need_str(a,"file"),a.value("key",""),write_arg(a,"original"),a.value("code",""),need_str(a,"reason"));
   if (t == "hs_status") {
     Store& s = r.store();
     auto d = diff_namespaces(s, load_namespace(s, r.head_ns_hash()), r.work_ns());
     json locks = json::array();
-    for (auto& l : list_locks(r))
-      locks.push_back({{"name", l.name}, {"holder", l.holder}, {"work", l.work}, {"until", format_time(l.expires)}});
+    for (auto& l : list_locks(r)) locks.push_back(lock_row(l));
     json j = {{"branch", r.branch()}, {"agent", r.agent()}, {"changes", diff_to_json(s, d, false)},
               {"locks", locks}, {"verified", verification_status(r, r.work_ns_hash())}};
     try {
@@ -361,17 +491,12 @@ json McpServer::call_tool(const std::string& t, const json& a) {
   if (t == "hs_lock" || t == "hs_unlock") {
     json out = json::array();
     for (auto& n : str_list(a, "names")) {
-      IndexRow row = resolve_name(r, n);
       if (t == "hs_lock") {
-        LockInfo l;
-        try {
-          l = acquire_lock(r, row.lineage, row.qname);
-        } catch (LockedError& e) {
-          out.push_back(blocked(r, e, a));
-          continue;
-        }
-        out.push_back({{"locked", row.qname}, {"until", format_time(l.expires)}});
+        out.push_back(lock_for_write(r, a, n));
+      } else if (starts_with(n, "file:")) {
+        out.push_back({{"unlocked", n}, {"was_locked", release_lock(r, n, a.value("force", false))}});
       } else {
+        IndexRow row = resolve_name(r, n);
         out.push_back({{"unlocked", row.qname}, {"was_locked", release_lock(r, row.lineage, a.value("force", false))}});
       }
     }
@@ -379,8 +504,7 @@ json McpServer::call_tool(const std::string& t, const json& a) {
   }
   if (t == "hs_locks") {
     json out = json::array();
-    for (auto& l : list_locks(r))
-      out.push_back({{"name", l.name}, {"holder", l.holder}, {"work", l.work}, {"until", format_time(l.expires)}});
+    for (auto& l : current_locks(r)) out.push_back(lock_row(l));
     return out;
   }
   if (t == "hs_work") {
@@ -461,18 +585,17 @@ json McpServer::call_tool(const std::string& t, const json& a) {
     return out;
   }
   if (t == "hs_edit_def") {
+    // A write under a lock: the key must be the key of this agent's lock and
+    // the original the text stored now, or it is refused with what to do next.
     IndexRow row = resolve_name(r, need_str(a, "name"));
-    try {
-      // Held by someone else: say so (and log the need) before trying the edit.
-      if (auto b = blocking_lock(r, row.lineage)) throw LockedError(row.qname, *b);
-      if (!lock_on(r, row.lineage)) acquire_lock(r, row.lineage, row.qname);
-      Namespace ns = r.work_ns();
-      EditOutcome o = replace_def(r, ns, row.qname, need_str(a, "code"), a.value("base", ""), need_str(a, "reason"));
-      if (o.ok) commit_edits(r, ns, {&o}, need_str(a, "reason"));
-      return outcome_json(o);
-    } catch (LockedError& e) {
-      return blocked(r, e, a);
-    }
+    LockInfo held = require_lock_key(r, row.lineage, row.qname, write_arg(a, "key"));
+    require_original_text(row.qname, write_arg(a, "original"), render_def(r.store(), row.hash));
+    Namespace ns = r.work_ns();
+    EditOutcome o = replace_def(r, ns, row.qname, need_str(a, "code"), row.hash, need_str(a, "reason"));
+    if (o.ok) commit_edits(r, ns, {&o}, need_str(a, "reason"));
+    json out = outcome_json(o);
+    note_waiting(r, out, held);
+    return out;
   }
   if (t == "hs_add_def") {
     Namespace ns = r.work_ns();
@@ -482,16 +605,15 @@ json McpServer::call_tool(const std::string& t, const json& a) {
     return outcome_json(o);
   }
   if (t == "hs_delete_def") {
-    try {
-      IndexRow row = resolve_name(r, qn());
-      if (auto b = blocking_lock(r, row.lineage)) throw LockedError(row.qname, *b);
-      Namespace ns = r.work_ns();
-      EditOutcome o = delete_def(r, ns, qn());
-      if (o.ok) commit_edits(r, ns, {&o}, a.value("reason", ""));
-      return outcome_json(o);
-    } catch (LockedError& e) {
-      return blocked(r, e, a);
-    }
+    IndexRow row = resolve_name(r, need_str(a, "name"));
+    LockInfo held = require_lock_key(r, row.lineage, row.qname, write_arg(a, "key"));
+    require_original_text(row.qname, write_arg(a, "original"), render_def(r.store(), row.hash));
+    Namespace ns = r.work_ns();
+    EditOutcome o = delete_def(r, ns, row.qname);
+    if (o.ok) commit_edits(r, ns, {&o}, a.value("reason", ""));
+    json out = outcome_json(o);
+    note_waiting(r, out, held);
+    return out;
   }
   if (t == "hs_tests") return tests_info(r, need_str(a, "name"));
   if (t == "hs_link_tests" || t == "hs_unlink_tests") {
@@ -555,6 +677,12 @@ json McpServer::call_tool(const std::string& t, const json& a) {
       j["still_open"] = open;
     }
     if (verification_status(r, r.work_ns_hash()) != "passed") j["note"] = "not verified: run hs_verify before pushing";
+    if (c.locks_released) j["locks_released"] = c.locks_released;
+    if (c.locks_kept_for_push) {
+      j["locks_kept_until_push"] = c.locks_kept_for_push;
+      j["locks"] = "your locks are kept until this commit is on the hub: hs_push now passes them on with your change "
+                   "(others may be waiting for them)";
+    }
     j["review"] = "check the diff above is what you intended; hs_review records your review";
     return j;
   }

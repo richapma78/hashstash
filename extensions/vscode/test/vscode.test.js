@@ -15,7 +15,8 @@ async function run() {
     const source=await vscode.workspace.openTextDocument(api.documentUri('calc.py'));
     await vscode.window.showTextDocument(source);
     const initial=await api.read('calc.py'),r=initial.regions[0];
-    await ai.call('hs_edit_def',{name:r.name,base:r.hash,code:'def add(a, b):\n    return a + b + 1\n',reason:'AI updates local store'});
+    const [held]=await ai.call('hs_lock',{names:[r.name]});
+    await ai.call('hs_edit_def',{name:r.name,key:held.key,original:held.original,code:'def add(a, b):\n    return a + b + 1\n',reason:'AI updates local store'});
     await until(()=>source.getText().includes('a + b + 1'),'AI change did not appear in the source view');
     const folds=await vscode.commands.executeCommand('vscode.executeFoldingRangeProvider',source.uri);
     assert.ok(folds.some(f=>f.start===0&&f.end>=1),'stored definition folds');

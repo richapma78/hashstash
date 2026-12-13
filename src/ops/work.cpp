@@ -33,7 +33,7 @@ std::shared_ptr<Coordination> coordination(Repo& repo) {
     HubTransport& t = *owned;
     return hub_coordination(t, std::move(owned));
   }
-  return sql_coordination(repo.store(), repo.config().lock_minutes);
+  return sql_coordination(repo.store(), repo.config().lock_minutes, repo.config().lock_claim_seconds);
 }
 
 nlohmann::json apply_access_key(Repo& repo) {
@@ -159,7 +159,22 @@ Request make_request(Repo& repo, const std::string& name, const std::string& kin
 }
 
 Request request_from_blocked_checkout(Repo& repo, const LockedError& e, const Need& need) {
-  return make_request(repo, e.name, "change", need.text, need.test_file, need.test_code);
+  Request made = make_request(repo, e.name, "change", need.text, need.test_file, need.test_code);
+  // The holder makes the change, so the agent no longer waits for the lock
+  // itself: a place it took in the queue is given up.
+  try {
+    auto c = coordination(repo);
+    RequestFilter mine;
+    mine.agent = repo.agent();
+    mine.role = "requester";
+    mine.target = made.target;
+    for (auto& r : c->requests(mine))
+      if (r.kind == "lock" && r.is_open())
+        c->update_request(r.id, "cancel", repo.agent(), "asked the holder for the change instead", "");
+  } catch (std::exception&) {
+    // the place in the queue stays; a lock handed over and not taken passes on
+  }
+  return made;
 }
 
 std::string request_details(const Request& r) {
@@ -275,7 +290,13 @@ std::string describe_event(const Event& e) {
   std::string id = "R-" + std::to_string(r.id);
   if (e.kind == "request_new")
     return id + ": " + r.requester + (r.requester_work.empty() ? "" : " (" + r.requester_work + ")") +
-           (r.kind == "lock" ? " is waiting for your lock on " + r.name
+           (r.kind == "lock" ? " is waiting for your lock on " + r.name + ". It is not renewed while anyone waits" +
+                                   (e.data.value("lock_expires", 0LL) > 0
+                                        ? ": it runs out at " + format_time(e.data.value("lock_expires", 0LL))
+                                        : std::string()) +
+                                   ". Write your change, verify, commit and push before then (the lock passes on "
+                                   "when your change lands, or when you unlock); after that you lock it again from "
+                                   "the back of the queue and merge your change into the text as it is then"
                              : " needs a change in " + r.name + ", which you hold: " + r.text +
                                    ". Accept it, make the change, and commit with resolves [" + std::to_string(r.id) +
                                    "], or decline it");
@@ -336,7 +357,7 @@ WorkCommit commit_work(Repo& repo, const std::string& message, const std::vector
   // hand a lock to a requester whose change was just made.
   out.result = commit(repo, message, true);
   for (auto& r : to_resolve) out.resolved.push_back(coord->update_request(r.id, "resolve", repo.agent(), "", out.result.commit));
-  if (!keep_locks) out.result.locks_released += release_all(repo);
+  if (!keep_locks) out.result.locks_released += release_after_commit(repo, &out.result.locks_kept_for_push);
   return out;
 }
 

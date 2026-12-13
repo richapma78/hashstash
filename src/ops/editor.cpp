@@ -24,11 +24,40 @@ void check_editor_path(const std::string& file) {
     if (part == ".." || part == "." || part == ".hs" || part == ".git")
       throw std::runtime_error("metadata and parent paths cannot be stored as source");
 }
-json region_in(Repo& repo, const std::string& file, const std::string& target) {
+struct StoredRegion {
+  json region;
+  std::string text;  // its bytes in the document
+};
+StoredRegion region_in(Repo& repo, const std::string& file, const std::string& target) {
   auto document = editor_document(repo, file);
+  const std::string& code = document["code"].get_ref<const std::string&>();
   for (auto& region : document["regions"])
-    if (region["target"] == target) return region;
+    if (region["target"] == target) {
+      size_t from = region["start_byte"], to = region["end_byte"];
+      return {region, from <= to && to <= code.size() ? code.substr(from, to - from) : std::string()};
+    }
   throw std::runtime_error("the stored region no longer exists; refresh the document");
+}
+// Another agent's lock on this region, or on one that overlaps it.
+std::optional<LockInfo> lock_in_the_way(Repo& repo, const std::string& target, const std::string& name) {
+  for (auto& l : current_locks(repo))
+    if (l.holder != repo.agent() && (l.target == target || checkout_names_overlap(l.name, name))) return l;
+  return std::nullopt;
+}
+void add_lock_terms(Repo& repo, json& out, const LockInfo& held) {
+  out["key"] = lock_key(held);
+  out["expires_in_seconds"] = lock_seconds_left(held);
+  out["until"] = format_time(held.expires);
+  out["waiting"] = held.waiting;        // other agents queued for it
+  out["renewable"] = held.waiting == 0;  // a lock others wait for is not renewed
+  out["terms"] = lock_terms(repo, held);
+}
+// After a write under a lock others are queued for: say so, with the time left.
+json with_waiting(Repo& repo, json out, const LockInfo& held) {
+  if (held.waiting > 0)
+    out["lock"] = {{"waiting", held.waiting}, {"expires_in_seconds", lock_seconds_left(held)},
+                   {"until", format_time(held.expires)}, {"renewable", false}, {"note", lock_terms(repo, held)}};
+  return out;
 }
 }
 
@@ -135,32 +164,43 @@ json checkout_queues(Repo& repo, const std::string& target) {
 
 json editor_checkout(Repo& repo, const std::string& file, const std::string& target,
                      const std::string& action) {
-  json region = region_in(repo, file, target);
-  std::string name = region["name"];
+  std::string name = region_in(repo, file, target).region["name"];
   if (action == "release") return {{"released",release_lock(repo,target)}};
   if (action == "queue") {
-    Request r;
-    r.kind = "lock"; r.target = target; r.name = name; r.requester = repo.agent();
-    r.requester_work = current_work_id(repo);
-    return coordination(repo)->add_request(r).to_json();
+    auto held = lock_in_the_way(repo, target, name);
+    if (!held) throw std::runtime_error(name + " is not locked: lock it and make the change yourself");
+    LockWait wait = queue_for_lock(repo, target, name, *held);
+    json out = coordination(repo)->request(wait.request)->to_json();
+    out["wait"] = wait.to_json();
+    out["next"] = wait.instructions("acquire the checkout again");
+    return out;
   }
   if (action != "acquire") throw std::runtime_error("checkout action must be acquire, queue or release");
   auto held = acquire_lock(repo,target,name);
-  return {{"checked_out",true},{"target",target},{"holder",held.holder},{"expires",held.expires}};
+  auto stored = region_in(repo, file, target);  // read under the lock: what a save must be based on
+  json out = {{"checked_out",true},{"target",target},{"holder",held.holder},{"expires",held.expires},
+              {"hash",stored.region["hash"]},{"original",stored.text}};
+  add_lock_terms(repo, out, held);
+  return out;
 }
 
 json editor_save(Repo& repo, const std::string& file, const std::string& target,
-                 const std::string& base, const std::string& code, const std::string& reason) {
-  if (base.empty() || trim(reason).empty()) throw std::runtime_error("a base hash and change reason are required");
-  json region = region_in(repo,file,target);
-  if (region["hash"] != base) throw std::runtime_error("stored region changed; refresh and reconcile your edit");
-  acquire_lock(repo,target,region["name"]);
+                 const std::string& key, const std::string& original, const std::string& code,
+                 const std::string& reason, const std::string& base_in) {
+  if (trim(reason).empty()) throw std::runtime_error("a change reason is required");
+  auto stored = region_in(repo,file,target);
+  json& region = stored.region;
+  std::string name = region["name"];
+  LockInfo held = require_lock_key(repo,target,name,key);
+  require_original_text(name,original,stored.text);
+  Hash base = region["hash"];
+  if (!base_in.empty() && base_in != base) throw WriteRefused("original_changed",0,original_changed_message(name));
   Namespace ns = repo.work_ns();
   if (region["kind"] != "fragment") {
     auto outcome = replace_def(repo,ns,region["name"],code,base,reason);
     if (!outcome.ok) throw std::runtime_error(outcome.error);
     commit_edits(repo,ns,{&outcome},reason);
-    return {{"stored",outcome.changed},{"namespace",repo.work_ns_hash()}};
+    return with_waiting(repo,{{"stored",outcome.changed},{"namespace",repo.work_ns_hash()}},held);
   }
   Store& s = repo.store();
   Hash before = repo.work_ns_hash();
@@ -172,7 +212,7 @@ json editor_save(Repo& repo, const std::string& file, const std::string& target,
       if (part.type == Part::Frag) {
         Frag f = load_frag(s,part.hash);
         if (f.id != target) continue;
-        if (part.hash != base) throw std::runtime_error("stored fragment changed; refresh and reconcile your edit");
+        if (part.hash != base) throw WriteRefused("original_changed",0,original_changed_message(name));
         f.text = code; part.hash = put_frag(s,f); found = true;
       } else if (part.type == Part::Def) {
         Def d = load_def(s,part.hash);
@@ -191,28 +231,43 @@ json editor_save(Repo& repo, const std::string& file, const std::string& target,
     if (repo.work_ns_hash() != before) throw std::runtime_error("working store changed; retry from current definitions");
     repo.set_work_ns(ns,"update",reason);
   });
-  return {{"stored",json::array({region["name"]})},{"namespace",repo.work_ns_hash()}};
+  return with_waiting(repo,{{"stored",json::array({region["name"]})},{"namespace",repo.work_ns_hash()}},held);
 }
 
-json put_blob_text(Repo& repo, const std::string& file, const std::string& base,
-                   const std::string& code, const std::string& reason) {
+json put_blob_text(Repo& repo, const std::string& file, const std::string& key,
+                   const std::string& original, const std::string& code, const std::string& reason) {
   check_editor_path(file);
   if (trim(reason).empty()) throw std::runtime_error("a change reason is required");
   if (!is_utf8(code) || code.find('\0') != std::string::npos) throw std::runtime_error("expected UTF-8 text");
   if (language_for_path(file)) throw std::runtime_error("edit parsed source through its stored definitions");
   Store& s = repo.store();
+  std::string target = "file:" + file;
+  // Changing a stored file is a write under its lock; a new file has nothing to lock yet.
+  bool existed = repo.work_ns().files.count(file) > 0;
+  std::optional<LockInfo> held;
+  if (existed) held = require_lock_key(repo,target,file,key);
   Hash hash;
   s.transaction([&] {
     Namespace ns = repo.work_ns();
     auto old = ns.files.find(file);
-    if (old == ns.files.end() ? !base.empty() : old->second.kind != "blob" || old->second.hash != base)
-      throw std::runtime_error("stored file changed; read its current hash before saving");
-    acquire_lock(repo,"file:"+file,file);
+    if ((old != ns.files.end()) != existed) throw WriteRefused("original_changed",0,original_changed_message(file));
+    if (!existed) {
+      if (!trim(original).empty())
+        throw WriteRefused("original_changed",0,"Not stored: there is no stored file " + file + " (it may have been "
+                           "deleted since you read it). To create it, send an empty original; if you meant to change "
+                           "an existing file, find out why it is gone (hs_log, hs_diff) before writing it again.");
+      held = acquire_lock(repo,target,file);  // its creator holds it until the change is committed
+    } else {
+      if (old->second.kind != "blob") throw std::runtime_error("edit parsed source through its stored definitions");
+      require_original_text(file,original,s.must_get(old->second.hash).body);
+    }
     hash = s.put("blob",code);
     ns.files[file] = {"blob",hash};
     repo.set_work_ns(ns,"update",reason);
   });
-  return {{"file",file},{"hash",hash},{"namespace",repo.work_ns_hash()}};
+  json out = {{"file",file},{"hash",hash},{"namespace",repo.work_ns_hash()}};
+  if (!existed) add_lock_terms(repo,out,*held);
+  return with_waiting(repo,out,*held);
 }
 
     json import_file_payload(Repo& repo, const std::string& file, const std::string& base,

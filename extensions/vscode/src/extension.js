@@ -162,6 +162,8 @@ async function activate(context) {
     const d=drafts.get(uri.toString());
     if(!d)throw vscode.FileSystemError.FileNotFound(uri);
     if(d.code===undefined)d.code=regionText(await read(connections.get(d.connection),d.file,d.namespace),d.target);
+    // What the edit is based on: the stored text when the region was opened (or last saved).
+    if(d.original===undefined)d.original=d.code;
     return d;
   }
   const draftProvider={
@@ -172,11 +174,27 @@ async function activate(context) {
     async writeFile(uri,bytes) {
       const d=await draftData(uri),c=connections.get(d.connection);
       const code=Buffer.from(bytes).toString('utf8');
-      await c.client.call('hs_editor_save',{file:d.file,target:d.target,base:d.base,code,reason:'Edit '+d.name+' in VS Code'});
+      // A save is a write under the lock: its key (taking the lock again gives the key of the
+      // hold as it is now) and the text this edit is based on. The store refuses it if another
+      // agent holds the lock, or if the stored text is no longer that text: then it changed
+      // without this editor, and the two versions have to be merged rather than one written
+      // over the other.
+      const held=await c.client.call('hs_editor_checkout',{file:d.file,target:d.target,action:'acquire'});
+      try {
+        await c.client.call('hs_editor_save',{file:d.file,target:d.target,key:held.key,original:d.original,
+          code,reason:'Edit '+d.name+' in VS Code'});
+      } catch(e) {
+        if(/is not the text stored now/.test(e.message))
+          throw new Error(d.name+' was changed in the store since you opened it, so this save would overwrite that '+
+            'change. Compare it with the stored version, merge the two here, then reopen the region to save. '+e.message);
+        throw e;
+      }
+      if(held.waiting>0)vscode.window.showWarningMessage(held.waiting+' other agent(s) are waiting for '+d.name+
+        ': the checkout is not renewed and runs out at '+held.until+'. Commit before then.');
       c.documents.delete(d.file);
       const doc=await read(c,d.file),region=doc.regions.find(r=>r.target===d.target);
       if(!region)throw new Error('Saved region changed identity; reopen it from the source view');
-      d.base=region.hash;d.namespace=doc.namespace;d.name=region.name;d.code=regionText(doc,d.target);d.mtime=Date.now();
+      d.base=region.hash;d.namespace=doc.namespace;d.name=region.name;d.code=regionText(doc,d.target);d.original=d.code;d.mtime=Date.now();
       await rememberDrafts();await refresh(c,true);
       draftChanged.fire([{type:vscode.FileChangeType.Changed,uri}]);
     },
@@ -187,15 +205,18 @@ async function activate(context) {
   };
   async function editRegion(argument) {
     const s=await selectedRegion(argument),c=editable(s);
-    await c.client.call('hs_editor_checkout',{file:s.file,target:s.region.target,action:'acquire'});
+    const held=await c.client.call('hs_editor_checkout',{file:s.file,target:s.region.target,action:'acquire'});
     c.documents.delete(s.file);
     const doc=await read(c,s.file),region=doc.regions.find(r=>r.target===s.region.target);
     if(!region)throw new Error('Region moved; refresh and select it again');
+    if(held.waiting>0)vscode.window.showWarningMessage(held.waiting+' other agent(s) are waiting for '+region.label+
+      ': your checkout is not renewed and runs out at '+held.until+'.');
     const uri=vscode.Uri.from({scheme:'hashstash-edit',authority:c.id,
       path:'/'+region.target+path.posix.extname(s.file)});
     if(!drafts.has(uri.toString())) {
+      const text=regionText(doc,region.target);
       drafts.set(uri.toString(),{connection:c.id,file:s.file,target:region.target,base:region.hash,
-        namespace:doc.namespace,name:region.name,code:regionText(doc,region.target),mtime:Date.now()});
+        namespace:doc.namespace,name:region.name,code:text,original:text,mtime:Date.now()});
       await rememberDrafts();
     }
     const document=await vscode.workspace.openTextDocument(uri);
@@ -221,7 +242,9 @@ async function activate(context) {
     const s=await selectedRegion(argument),c=editable(s);
     const result=await c.client.call('hs_editor_checkout',{file:s.file,target:s.region.target,action});
     await refresh(c);
-    if(action==='queue')vscode.window.showInformationMessage('Queued for '+s.region.label+'. The Checkouts view shows your position.');
+    if(action==='queue')vscode.window.showInformationMessage('Queued for '+s.region.label+
+      (result.wait?': position '+result.wait.position+', at most '+result.wait.estimated_wait_seconds+' seconds (the holder cannot renew it while you wait).':'.')+
+      ' The Checkouts view shows your position.');
     return result;
   }
   function mcpConfiguration() {

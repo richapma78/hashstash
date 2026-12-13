@@ -1,8 +1,10 @@
 // hs: the hashstash client command line.
+#include <chrono>
 #include <cstdio>
 #include <iostream>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ops/context.h"
@@ -53,9 +55,12 @@ Browse
                                       context history, tests, callers, changes
 
 Edit (code lives in the store; edits happen in scratch files)
-  hs edit <name>...                   lock definitions and open them for editing
+  hs edit <name>...                   lock definitions and open them for editing; says how long
+                                      the locks last (store your edits within that time)
   hs new <file>[:<Class>] [--after n] add a section for new code
-  hs update [-m reason]               store the edits from the scratch files
+  hs update [-m reason]               store the edits from the scratch files: each is stored only
+                                      under the lock it was opened with (its key is in the section
+                                      header) and if the definition is still as it was opened
   hs rm <name>                        delete a definition
   hs rm --file <path>...              delete whole files (or every file under a folder)
 
@@ -91,6 +96,16 @@ Locks and work items (many agents on one codebase)
                                       what you are working on: locks and requests carry it
   hs work [status] | list [--all] | done [id] | abandon [id]
   hs lock <name>... | hs unlock <name>... [--force] | hs locks
+                                      lock prints each lock's key and how long it lasts. If someone
+                                      else holds it you are put in the queue for it and told how
+                                      long to wait and the delay to run (exit 5); with --need the
+                                      change is logged to the holder instead (exit 4). A lock that
+                                      another agent is waiting for is not renewed: commit before it
+                                      runs out, or lock it again from the back of the queue
+  hs delay --retest-in <seconds> [--lock <name> [--agent <agent>] [--project <dir>]]
+                                      wait for a lock: returns when the time is up - or, given the
+                                      lock waited for, as soon as it is yours or free - and says to
+                                      try again immediately
   hs request <name> --need "..." [--test-file f --test-code file|-]
                                       someone holds it: ask them to make your change before they
                                       commit it (your tests get linked to it), instead of waiting
@@ -151,7 +166,7 @@ const std::vector<std::string> kValueOpts = {"--as", "--prefix", "--out", "--at"
                                              "-m", "-n", "--after", "--depth", "--kind", "--source", "--port",
                                              "--title", "--priority", "--link", "--need", "--test-file",
                                              "--test-code", "--reason", "--resolves", "--wait", "--scope",
-                                             "--hours"};
+                                             "--hours", "--retest-in", "--for", "--lock", "--agent", "--project"};
 
 Args parse(int argc, char** argv) {
   Args a;
@@ -171,6 +186,70 @@ Args parse(int argc, char** argv) {
 bool g_json = false;
 
 void out_json(const json& j) { std::cout << j.dump(2) << "\n"; }
+
+// hs delay --retest-in <seconds> [--lock <name> --agent <agent> --project <dir>]:
+// what an agent runs when a lock it needs is held by someone else. It waits,
+// returns when the time is up, and tells the agent to try again. Told which
+// lock, it also looks every few seconds whether the lock has become the
+// agent's (handed over from the queue: its lease is running) or free, and
+// returns at once then. Looking renews nobody's locks; without a project to
+// look in, it only waits.
+int cmd_delay(const Args& a) {
+  std::string text = a.get("--retest-in", a.pos.size() > 1 ? a.pos[1] : "");
+  long long seconds = -1;
+  try {
+    size_t used = 0;
+    seconds = std::stoll(text, &used);
+    if (used != text.size()) seconds = -1;
+  } catch (...) {
+  }
+  if (seconds < 0 || seconds > 24 * 3600) {
+    std::cerr << "hs: usage: hs delay --retest-in <seconds> (0 to 86400), e.g. hs delay --retest-in 240\n";
+    return 2;
+  }
+  std::string what = a.get("--for"), lock = a.get("--lock");
+  // The lock waited for, if this is (or names) the project it is in.
+  std::unique_ptr<Repo> repo;
+  std::string target, name;
+  if (!lock.empty()) {
+    try {
+      repo = Repo::open(a.has("--project") ? from_utf8(a.get("--project")) : fs::current_path());
+      if (a.has("--agent")) repo->set_agent(a.get("--agent"));
+      if (starts_with(lock, "file:")) target = lock, name = lock.substr(5);
+      else {
+        IndexRow row = resolve_name(*repo, lock);
+        target = row.lineage, name = row.qname;
+      }
+    } catch (std::exception&) {
+      repo.reset();  // no project here, or nothing by that name: just wait
+    }
+    if (what.empty()) what = "lock " + lock;
+  }
+  if (!g_json) std::cout << "Waiting " << seconds << " seconds" << (what.empty() ? "" : " to " + what) << "..." << std::endl;
+  auto start = std::chrono::steady_clock::now();
+  auto until = start + std::chrono::seconds(seconds);
+  int every = repo && coordinated_by_hub(*repo) ? 5 : 2;  // seconds between looks
+  std::string early;
+  while (std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_until(repo ? std::min(until, std::chrono::steady_clock::now() + std::chrono::seconds(every)) : until);
+    if (!repo || std::chrono::steady_clock::now() >= until) continue;
+    try {
+      LockTurn turn = lock_turn(*repo, target, name);
+      if (turn == LockTurn::mine) early = "The lock is yours now, and its time is running";
+      else if (turn == LockTurn::free) early = "The lock is free now";
+    } catch (std::exception&) {
+      // could not look (hub unreachable, store busy): keep waiting
+    }
+    if (!early.empty()) break;
+  }
+  long long waited = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
+  std::string next = (early.empty() ? std::string("The time is up") : early) + ". Try again immediately" +
+                     (what.empty() ? std::string() : ": " + what) +
+                     ". If it is still locked you keep your place in the queue and are told how much longer to wait.";
+  if (g_json) return out_json({{"waited_seconds", waited}, {"early", !early.empty()}, {"next", next}}), 0;
+  std::cout << "Waited " << waited << " seconds. " << next << std::endl;
+  return 0;
+}
 
 void need(const Args& a, size_t n, const char* usage) {
   if (a.pos.size() < n) throw std::runtime_error(std::string("usage: hs ") + usage);
@@ -379,22 +458,33 @@ int cmd_context(Repo& repo, const Args& a) {
 
 int blocked_checkout(Repo& repo, const Args& a, const LockedError& e);
 
+json lock_json(const LockInfo& l) {
+  return {{"locked", l.name}, {"key", lock_key(l)}, {"expires_in_seconds", lock_seconds_left(l)},
+          {"until", format_time(l.expires)}, {"waiting", l.waiting}, {"renewable", l.waiting == 0}};
+}
+
 int cmd_edit(Repo& repo, const Args& a) {
   need(a, 2, "edit <name>...");
   std::vector<std::string> names(a.pos.begin() + 1, a.pos.end());
   std::vector<fs::path> files;
+  std::vector<LockInfo> locks;
   try {
-    files = open_for_edit(repo, names);
+    files = open_for_edit(repo, names, &locks);
   } catch (LockedError& e) {
     return blocked_checkout(repo, a, e);
   }
   if (g_json) {
-    json f = json::array();
+    json f = json::array(), l = json::array();
     for (auto& p : files) f.push_back(to_generic(p));
-    return out_json({{"scratch", f}}), 0;
+    for (auto& k : locks) l.push_back(lock_json(k));
+    return out_json({{"scratch", f}, {"locks", l}}), 0;
   }
   for (auto& p : files) std::cout << "Opened for editing in " << to_generic(p) << "\n";
-  std::cout << "Locked for " << repo.config().lock_minutes << " minutes (renewed as you work). When done: hs update\n";
+  long long left = 0;
+  for (auto& k : locks) left = left ? std::min(left, lock_seconds_left(k)) : lock_seconds_left(k);
+  std::cout << "Locked for " << left << " seconds (" << repo.config().lock_minutes << " minutes): make your edits and "
+            << "run hs update within that time. Each section is stored only under the lock it was opened with (its "
+            << "key is in the section header); hs update, or hs edit again, renews the locks.\n";
   return 0;
 }
 
@@ -508,6 +598,8 @@ int cmd_commit(Repo& repo, const Args& a) {
   for (size_t i = 0; i < lines.size() && i < 25; ++i) std::cout << lines[i];
   if (lines.size() > 25) std::cout << "  ... and " << lines.size() - 25 << " more (hs log --json for all)\n";
   if (r.locks_released) std::cout << "Released " << r.locks_released << " lock(s).\n";
+  if (r.locks_kept_for_push)
+    std::cout << "Kept " << r.locks_kept_for_push << " lock(s) until this commit is on the hub: hs push passes them on.\n";
   if (verification_status(repo, load_commit(repo.store(), r.commit).ns) != "passed")
     std::cout << "Not verified yet: run hs verify before pushing.\n";
   return 0;
@@ -684,10 +776,21 @@ Need need_of(const Args& a) {
 }
 
 // A checkout found the definition locked. With --need, log it to the holder
-// and say so (exit 4: not checked out, request logged); without, fail as before.
+// and say so (exit 4: not checked out, request logged). Without, join the
+// queue for the lock and say how long to wait and what to run (exit 5).
 int blocked_checkout(Repo& repo, const Args& a, const LockedError& e) {
   Need n = need_of(a);
-  if (n.empty()) throw e;
+  if (n.empty()) {
+    LockWait wait = queue_for_lock(repo, resolve_name(repo, e.name).lineage, e.name, e.held);
+    std::string retry = "run hs " + a.pos[0] + " " + e.name + " again";
+    if (g_json) {
+      json j = wait.to_json();
+      j["next"] = wait.instructions(retry);
+      return out_json(j), 5;
+    }
+    std::cout << "Not locked. " << wait.instructions(retry) << "\n";
+    return 5;
+  }
   Request r = request_from_blocked_checkout(repo, e, n);
   if (g_json) return out_json({{"checked_out", false}, {"locked_by", e.held.holder}, {"request", r.to_json()}}), 4;
   std::cout << e.name << " is checked out by " << e.held.holder << (e.held.work.empty() ? "" : " for " + e.held.work)
@@ -700,6 +803,8 @@ int blocked_checkout(Repo& repo, const Args& a, const LockedError& e) {
 int cmd_lock(Repo& repo, const Args& a, bool lock) {
   if (lock) need(a, 2, "lock <name>...");
   else need(a, 2, "unlock <name>... [--force]");
+  json taken = json::array();
+  std::string terms;
   for (size_t i = 1; i < a.pos.size(); ++i) {
     IndexRow r = resolve_name(repo, a.pos[i]);
     if (lock) {
@@ -709,26 +814,34 @@ int cmd_lock(Repo& repo, const Args& a, bool lock) {
       } catch (LockedError& e) {
         return blocked_checkout(repo, a, e);
       }
-      std::cout << "Locked " << r.qname << " until " << format_time(l.expires) << "\n";
+      taken.push_back(lock_json(l));
+      terms = lock_terms(repo, l);
+      if (!g_json)
+        std::cout << "Locked " << r.qname << " for " << lock_seconds_left(l) << " seconds (until "
+                  << format_time(l.expires) << "). Key: " << lock_key(l) << "\n";
     } else {
       bool ok = release_lock(repo, r.lineage, a.has("--force"));
       std::cout << (ok ? "Unlocked " : "Was not locked: ") << r.qname << "\n";
     }
   }
+  if (lock && g_json) return out_json({{"locks", taken}, {"next", terms}}), 0;
+  if (lock) std::cout << terms << "\n";
   return 0;
 }
 
 int cmd_locks(Repo& repo, const Args&) {
-  auto locks = list_locks(repo);
+  auto locks = current_locks(repo);  // as the hub has them, when there is one
   if (g_json) {
     json j = json::array();
     for (auto& l : locks)
-      j.push_back({{"name", l.name}, {"holder", l.holder}, {"work", l.work}, {"until", format_time(l.expires)}});
+      j.push_back({{"name", l.name}, {"holder", l.holder}, {"work", l.work}, {"until", format_time(l.expires)},
+                   {"expires_in_seconds", lock_seconds_left(l)}, {"waiting", l.waiting}});
     return out_json(j), 0;
   }
   for (auto& l : locks)
     std::cout << l.name << "  " << l.holder << (l.work.empty() ? "" : " for " + l.work) << "  until "
-              << format_time(l.expires) << "\n";
+              << format_time(l.expires) << " (" << lock_seconds_left(l) << " seconds left"
+              << (l.waiting ? ", " + std::to_string(l.waiting) + " waiting: not renewed" : "") << ")\n";
   if (locks.empty()) std::cout << "No locks.\n";
   return 0;
 }
@@ -1247,6 +1360,7 @@ int main(int argc, char** argv) {
   const std::string cmd = a.pos[0];
   std::unique_ptr<OperationLog> audit;
   try {
+    if (cmd == "delay") return cmd_delay(a);
     if (cmd == "version" || cmd == "--version") {
       std::cout << "hs " << HS_VERSION << "\n";
       return 0;

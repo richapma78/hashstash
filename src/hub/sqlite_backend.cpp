@@ -17,7 +17,7 @@ namespace {
 class SqliteProject : public ProjectStore {
  public:
   SqliteProject(std::string name, std::unique_ptr<Repo> repo)
-      : name_(std::move(name)), repo_(std::move(repo)), coord_(sql_coordination(repo_->store(), repo_->config().lock_minutes)) {}
+      : name_(std::move(name)), repo_(std::move(repo)), coord_(sql_coordination(repo_->store(), repo_->config().lock_minutes, repo_->config().lock_claim_seconds)) {}
   std::string name() const override { return name_; }
   Repo* native_repo() override { return repo_.get(); }
 

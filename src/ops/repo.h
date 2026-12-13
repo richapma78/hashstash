@@ -23,6 +23,8 @@ struct Config {
   int warn_lines = 60;
   int max_lines = 0;
   int lock_minutes = 15;
+  int lock_max_delay = 0;  // seconds: the longest one "hs delay" a waiting agent is told to run (0 = one lock period)
+  int lock_claim_seconds = 120;  // a lock handed to a queued agent passes on unless the agent takes it within this time
   std::vector<std::string> ignore;  // extra glob patterns for import
   std::string tests_require = "warn";      // off | warn | block
   std::string requests_on_commit = "block";  // [work] requests: open change requests on what you commit: block | warn

@@ -41,6 +41,7 @@ class HubTransport;
 struct LockRec {
   std::string target, name, holder, work;
   long long acquired = 0, expires = 0;
+  int waiting = 0;  // other agents queued for it (lock requests); filled in by locks()
   nlohmann::json to_json() const;
   static LockRec from_json(const nlohmann::json& j);
 };
@@ -101,7 +102,14 @@ class Coordination {
   virtual ~Coordination() = default;
 
   // Locks (unexpired only). acquire returns the blocking lock, or nullopt when
-  // taken. release hands the lock to the first queued request, if any.
+  // taken. Taking a lock its holder already has renews it - unless another
+  // agent is queued for it (a lock request on it, or on a region overlapping
+  // it): then it keeps the time it has left, and when that runs out it goes to
+  // the first in the queue. release hands the lock to the first queued
+  // request, if any. A lock handed over is not yet taken (acquired = 0): the
+  // agent it went to must acquire it within the claim time, which starts its
+  // lease; otherwise it passes to the next in the queue, so an agent that
+  // queued and went away does not hold everyone else up.
   virtual std::vector<LockRec> locks() = 0;
   virtual std::optional<LockRec> acquire(const LockRec& l) = 0;
   virtual bool release(const std::string& target, const std::string& holder, bool force) = 0;
@@ -146,8 +154,9 @@ class Coordination {
       return !a.empty() && !b.empty() && (a==b || contains(a,b) || contains(b,a));
     }
 
-// lease_minutes: how long a lock handed to a queued requester lasts.
-std::unique_ptr<Coordination> sql_coordination(Store& s, int lease_minutes = 15);
+// lease_minutes: how long a lock lasts once taken. claim_seconds: how long a
+// queued requester has to take a lock handed to it.
+std::unique_ptr<Coordination> sql_coordination(Store& s, int lease_minutes = 15, int claim_seconds = 120);
 // Every call goes to the hub. With owned null, t must outlive the result.
 std::unique_ptr<Coordination> hub_coordination(HubTransport& t, std::unique_ptr<HubTransport> owned = nullptr);
 // Serves a hub "coord" call ({method, ...}) on c.

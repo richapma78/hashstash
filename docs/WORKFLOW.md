@@ -6,12 +6,35 @@ Hashstash's local content-addressed store is the working source. Files emitted f
 
 1. Connect a local store to its hub. Open definitions with the local MCP tools or the VS Code extension.
 2. Acquire the function or fragment checkout through the hub. If another agent owns it, queue a request and wait for the grant. The hub records holders, lease expiry, waiting order and grant notifications. A whole definition overlaps its nested definitions and fragments: different agents cannot reserve both simultaneously, and queued requests wait until overlapping reservations clear. Priority comes from work items; equal-priority requests are ordered by request ID.
-3. Save through `hs_edit_def`, `hs_editor_save` or `hs_write_blob`. Pass the hash that was read as the base, so a stale edit is rejected. The changes update the local store, not the shared source on the hub.
-4. Commit locally with `hs_commit {message, keep_locks:true}` or `hs commit --keep-locks -m "..."`. Keep the checkout while building and verifying. Normal commits release checkouts by default.
+   Taking the checkout (`hs_lock`, `hs_editor_checkout acquire`, `hs lock`, `hs edit`) returns three things: the lock's **key**, how many seconds the lock lasts before it expires, and the **original text** as it is now. The change must be made and written within that time.
+3. Save through `hs_edit_def`, `hs_editor_save` or `hs_write_blob` with the key, the original text the change is based on, and the new text. The write is refused, and nothing is stored, unless the key is the key of the caller's current lock and the original is still the stored text. The changes update the local store, not the shared source on the hub.
+4. Commit locally with `hs_commit {message}` or `hs commit -m "..."`. With a hub, the checkouts that cover the committed work are kept until the push lands, and the push releases them; `keep_locks` keeps them past the push as well. Without a hub a commit releases them.
 5. Run `hs verify` locally. It renders the chosen namespace into `.hs/verify/tree`, runs linked and affected tests, and records results against that namespace. A per-store verification lock serializes use of the generated build tree.
-6. Push the verified commit with `hs push`. The hub checks ownership and verification before accepting it. Release finished checkouts with `hs_unlock {all:true}`; the next eligible waiter is then granted ownership and notified.
+6. Push the verified commit with `hs push`. The hub checks ownership and verification before accepting it, then releases the checkouts the push landed the work of; the next eligible waiter is granted ownership and notified. Checkouts kept with `keep_locks` are released with `hs_unlock {all:true}`.
 
 Local MCP activity renews the agent's leases in a batch. The VS Code MCP bridge also heartbeats while a long operation is running. Agents must not continue editing after losing ownership. Lease expiration lets abandoned work be recovered.
+
+### Waiting for a checkout
+
+A checkout that another agent is waiting for is **not renewed**, by activity or by taking it again. It runs out at the time its holder was last told, and then goes to the first agent in the queue. The holder is told when someone queues (`hs_inbox`, and in the answer of its next lock or write), and has until then to write, verify, commit and push.
+
+An agent that finds a checkout taken is put in the queue and told its position, the longest it can wait (what is left on the lock, plus one lock period and claim time for each request ahead), and a command to run:
+
+```
+hs delay --retest-in 240 --lock "calc/ops.py:add" --agent "<agent>" --project "<store>"
+```
+
+`hs delay` returns when the time is up, or sooner once the lock has been handed to the agent or is free, and says to try again immediately. Without `--lock` it only waits. A lock handed over from the queue must be taken (lock it again) within `[locks] claim_seconds` (default 120); otherwise it passes to the next in the queue, so an agent that queued and went away does not hold the others up. Passing `need` when locking logs the change to the holder instead and gives up the place in the queue.
+
+### When a write is refused
+
+| Refusal | What happened | What the agent does |
+| --- | --- | --- |
+| locked | Another agent holds the lock. | Run the `hs delay` command given (the time left on that lock), then lock again. |
+| not locked / earlier key | The lock ran out or was released; the key is from an earlier hold. | Lock again. If others are waiting this joins the back of the queue. |
+| original changed | The stored text is not the original that was sent: it was changed without the writer. | Lock again to fetch the text as it is now, find out what changed and why (`recent_changes` in the lock answer, `hs_log`, `hs_diff`, `hs_context`), merge, and write the merged version with the new key and the new original. |
+
+In each case the earlier change is not written over the newer text; the writer merges into the text as it is at its new checkout. With a hub, `hs_lock` also says when the hub has commits the store has not pulled (`hub_ahead`): pull first, then lock again.
 
 Import is for bringing external source into a store. Ordinary edits do not modify rendered files and import them back. C++ definitions, module glue, changed dependencies and affected callers are indexed incrementally. Rendering preserves timestamps for unchanged files, so normal build tools rebuild only what their dependency graph requires. A full reindex or render is an explicit repair operation.
 
