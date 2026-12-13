@@ -10,8 +10,8 @@ namespace hs {
 
 Hash empty_namespace(Store& s) { return put_namespace(s, Namespace{}); }
 
-Repo::Repo(fs::path root) : root_(std::move(root)) {
-  store_ = std::make_unique<Store>(to_generic(hs_dir() / "store.db"));
+Repo::Repo(fs::path root, bool read_only) : root_(std::move(root)) {
+  store_ = std::make_unique<Store>(to_generic(hs_dir() / "store.db"), read_only);
   load_config();
 }
 
@@ -98,6 +98,10 @@ std::unique_ptr<Repo> Repo::open(const fs::path& start) {
   return std::unique_ptr<Repo>(new Repo(*root));
 }
 
+std::unique_ptr<Repo> Repo::open_readonly(const fs::path& root) {
+  return std::unique_ptr<Repo>(new Repo(root, true));
+}
+
 // A small TOML subset: [sections], key = "string" | number | ["a", "b"], # comments.
 void Repo::load_config() {
   fs::path p = hs_dir() / "config.toml";
@@ -182,7 +186,7 @@ std::optional<Hash> Repo::head_commit() const {
 
 Hash Repo::head_ns_hash() {
   auto c = head_commit();
-  if (!c) return empty_namespace(*store_);
+  if (!c) return hash_namespace(Namespace{});
   return load_commit(*store_, *c).ns;
 }
 

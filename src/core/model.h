@@ -103,6 +103,7 @@ Hash put_def(Store& s, const Def& d);
 Hash put_frag(Store& s, const Frag& f);
 Hash put_file(Store& s, const FileTrail& f);
 Hash put_namespace(Store& s, const Namespace& n);
+  Hash hash_namespace(const Namespace& n);
 Hash put_commit(Store& s, const Commit& c);
 Hash put_attach(Store& s, const Attach& a);
 Attach load_attach(const Store& s, const Hash& h);

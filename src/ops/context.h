@@ -24,6 +24,6 @@ Attach attach_of(const Store& s, const Namespace& ns, const std::string& lineage
 
 // Code, signature, notes, context history, tests, callers/callees, change log
 // and locks of one definition, as one JSON document.
-nlohmann::json context_of(Repo& repo, const std::string& name, bool with_code = true);
+nlohmann::json context_of(Repo& repo, const std::string& name, bool with_code = true, bool with_history = true);
 
 }  // namespace hs

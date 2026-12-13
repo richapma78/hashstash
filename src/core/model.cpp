@@ -61,7 +61,7 @@ Hash put_file(Store& s, const FileTrail& f) {
   return s.put("file", j.dump());
 }
 
-Hash put_namespace(Store& s, const Namespace& n) {
+static std::string namespace_body(const Namespace& n) {
   json files = json::object();
   for (auto& [path, e] : n.files) files[path] = json::array({e.kind, e.hash});
   json j = {{"files", files}, {"lineage", n.lineage}};
@@ -71,8 +71,11 @@ Hash put_namespace(Store& s, const Namespace& n) {
   if (!tests.empty()) j["tests"] = tests;
   if (!n.attach.empty()) j["attach"] = n.attach;
   if (!n.git_ignore.empty()) j["git_ignore"] = n.git_ignore;  // absent when empty: older hashes stay valid
-  return s.put("namespace", j.dump());
+  return j.dump();
 }
+
+Hash put_namespace(Store& s, const Namespace& n) { return s.put("namespace", namespace_body(n)); }
+Hash hash_namespace(const Namespace& n) { return hash_bytes("namespace", namespace_body(n)); }
 
 Hash put_commit(Store& s, const Commit& c) {
   json j = {{"ns", c.ns},         {"parents", c.parents}, {"author", c.author},

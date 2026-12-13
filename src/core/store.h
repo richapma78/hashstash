@@ -49,7 +49,7 @@ constexpr int kStoreVersion = 4;
 class Store {
  public:
   // Opens (and creates/migrates if needed) the database file.
-  explicit Store(const std::string& db_path);
+  explicit Store(const std::string& db_path, bool read_only = false);
   ~Store();
   Store(const Store&) = delete;
   Store& operator=(const Store&) = delete;

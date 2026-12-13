@@ -1,4 +1,6 @@
 #include "web/ui.h"
+#include "core/read_budget.h"
+#include "web/source_browser.h"
 
 #include <httplib.h>
 
@@ -111,6 +113,12 @@ const char* kCss = R"CSS(
 a{color:var(--acc)}header{background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}
 header .in{max-width:1200px;margin:0 auto;padding:10px 16px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
 header b a{color:var(--fg);text-decoration:none}header nav a{margin-right:14px;color:var(--mut);text-decoration:none}
+.hub-bar{justify-content:space-between}.hub-brand{font-weight:700;color:var(--fg);text-decoration:none}.project-switch{font-size:13px;font-weight:600}
+.project-context{border-top:1px solid var(--line)}.project-label{color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.08em}.project-name{color:var(--fg);font-weight:700;font-size:18px;text-decoration:none;overflow-wrap:anywhere}
+header .project-tabs{display:flex;flex-wrap:wrap;gap:4px;margin-left:auto}header .project-tabs a{margin:0;padding:6px 10px;border-radius:6px;font-size:14px}header .project-tabs a[aria-current=page]{background:var(--goodbg);color:var(--good);font-weight:600}
+.project-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-top:22px}.project-card{display:block;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px;color:var(--fg);text-decoration:none;min-width:0}.project-card:hover{border-color:var(--acc);background:var(--soft)}.project-card:focus-visible{outline:2px solid var(--acc);outline-offset:3px}.project-card h2{margin:0 0 10px;color:var(--acc);font-size:19px;overflow-wrap:anywhere}.project-card p{margin:6px 0}.project-card .project-last{overflow-wrap:anywhere;font-size:13px;color:var(--mut)}
+.project-shortcuts{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin:24px 0}.project-shortcuts .project-card h2{font-size:17px}.project-stats{display:flex;flex-wrap:wrap;gap:12px;color:var(--mut);font-size:13px}
+@media(max-width:760px){header .project-tabs{margin-left:0;width:100%}.project-grid{grid-template-columns:1fr}}
 main{max-width:1200px;margin:0 auto;padding:16px 16px 60px}h1{font-size:22px;margin:8px 0}h2{font-size:18px;margin:28px 0 8px}
 .meta{color:var(--mut)}.badge{display:inline-block;font-size:12px;font-weight:600;padding:1px 8px;border-radius:99px;white-space:nowrap}
 .good{background:var(--goodbg);color:var(--good)}.bad{background:var(--badbg);color:var(--bad)}.warn{background:var(--warnbg);color:var(--warn)}
@@ -139,21 +147,30 @@ pre.code{font:13px/1.45 var(--mono);background:var(--card);border:1px solid var(
 
 bool g_access_nav = false;
 
-std::string page(const std::string& title, const std::string& project, const std::string& body) {
+std::string page(const std::string& title, const std::string& project, const std::string& body, const std::string& section = "") {
   std::string nav;
   if (!project.empty()) {
     std::string base = "/ui/p/" + url_enc(project);
-    nav = "<nav><a href=\"" + base + "\">Commits</a><a href=\"" + base + "/work\">Uncommitted</a><a href=\"" + base +
-          "/tests\">Tests</a>" + (g_access_nav ? "<a href=\"" + base + "/access\">Access</a>" : std::string()) + "</nav>";
+    nav = "<div class=\"in project-context\"><span class=\"project-label\">Project</span><a class=\"project-name\" href=\"" + base + "\">" + esc(project) + "</a><nav class=\"project-tabs\" aria-label=\"Project navigation\">";
+    auto tab = [&](const std::string& label, const std::string& suffix, const std::string& id) {
+      nav += "<a href=\"" + base + suffix + "\"" + (section == id ? " aria-current=\"page\"" : "") + ">" + label + "</a>";
+    };
+    tab("Overview", "", "overview"); tab("Source", "/source", "source");
+    tab("Commits", "/commits", "commits"); tab("Uncommitted", "/work", "work"); tab("Tests", "/tests", "tests");
+    if (g_access_nav) tab("Access", "/access", "access");
+    nav += "</nav></div>";
   }
   return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-         "<title>" + esc(title) + "</title><style>" + kCss + "</style></head><body><header><div class=\"in\"><b><a href=\"/ui\">hashstash</a>" +
-         (project.empty() ? "" : " / <a href=\"/ui/p/" + url_enc(project) + "\">" + esc(project) + "</a>") + "</b>" + nav +
-         "</div></header><main>" + body + "</main></body></html>";
+         "<title>" + esc(title) + (project.empty() ? "" : " · " + esc(project)) + " · Hashstash hub</title><style>" + kCss + "</style></head><body><header><div class=\"in hub-bar\"><a class=\"hub-brand\" href=\"/ui\">Hashstash hub</a>"
+         "<a class=\"project-switch\" href=\"/ui\">All projects</a></div>" + nav +
+         "</header><main>" + body + "</main></body></html>";
 }
 
 // Line diff as a table with old/new line numbers; long unchanged runs fold.
 std::string diff_table(const std::string& a, const std::string& b) {
+  if (a.size() + b.size() > 200000 ||
+      std::count(a.begin(), a.end(), '\n') + std::count(b.begin(), b.end(), '\n') > 2000)
+    return "<p class=\"meta\">Diff exceeds the browser preview limit. View the file in Source or compare it locally.</p>";
   auto ops = diff_lines(text_lines(a), text_lines(b));
   const size_t ctx = 3;
   std::vector<bool> keep(ops.size(), false);
@@ -187,10 +204,14 @@ std::string def_link(const std::string& project, const std::string& qname) {
 
 // Per-definition and module-code changes of a namespace diff.
 std::string changes_html(Repo& repo, const std::string& project, const NamespaceDiff& d, const json& tests, bool all,
-                         const std::string& more_link) {
+                         const std::string& more_link, const std::string& commit_hash = "") {
   Store& s = repo.store();
   std::string o;
   if (d.empty()) return "<p class=\"meta\">No changes.</p>";
+  o += "<p class=\"meta\">" + std::to_string(d.defs.size()) + " definition changes and " + std::to_string(d.module_changes.size()) +
+    " file-level previews. Green marks added lines; red marks removed lines. Each preview shows three lines of unchanged context. "
+    "Nested definitions are shown separately; their parent uses placeholders. Use the arrow to expand or collapse a preview.</p>";
+  if (!commit_hash.empty()) o += "<p class=\"meta\">Click a definition name to view its full code at this commit.</p>";
   for (auto& f : d.files_added) o += "<div>" + badge("good", "new file") + " <code>" + esc(f) + "</code></div>";
   for (auto& f : d.files_removed) o += "<div>" + badge("bad", "deleted file") + " <code>" + esc(f) + "</code></div>";
   if (d.tests_changed) o += "<div>" + badge("muted", "test links changed") + "</div>";
@@ -205,6 +226,11 @@ std::string changes_html(Repo& repo, const std::string& project, const Namespace
     std::string title = c.kind.find("renamed") != std::string::npos ? esc(c.old_name) + " &rarr; " + def_link(project, c.new_name)
                         : c.kind == "removed"                       ? "<code>" + esc(name) + "</code>"
                                                                     : def_link(project, name);
+    if (!commit_hash.empty()) {
+      title = "<a href=\"/ui/p/" + url_enc(project) + "/commit/" + commit_hash + "/definition?name=" + url_enc(name) +
+        (c.kind == "removed" ? "&amp;side=before" : "") + "\"><code>" + esc(name) + "</code></a>";
+      if (c.kind.find("renamed") != std::string::npos) title = esc(c.old_name) + " &rarr; " + title;
+    }
     std::string kcls = c.kind == "added" ? "good" : c.kind == "removed" ? "bad" : "muted";
     int lines = count_lines(a) + count_lines(b);
     o += std::string("<details class=\"change\"") + (lines < 400 ? " open" : "") + "><summary>" + badge(kcls, c.kind) + " " +
@@ -256,18 +282,44 @@ std::string cookie(const httplib::Request& req, const std::string& name) {
 // ---- pages ------------------------------------------------------------------
 
 std::string projects_page(const UiSite& site) {
-  std::string o = "<h1>Projects</h1><table><tr><th>Project</th><th>Head</th><th>Waiting for a person</th></tr>";
-  for (auto& p : site.projects()) {
+  auto projects = site.projects(); std::sort(projects.begin(), projects.end());
+  std::string o = "<h1>Projects</h1><p class=\"meta\">Choose a project to browse its source, commits and tests.</p><div class=\"project-grid\">";
+  size_t shown = 0;
+  for (auto& p : projects) {
     Repo* r = site.open(p);
     if (!r) continue;
-    auto commits = branch_commits(*r, r->branch(), 200);
-    int waiting = 0;
-    for (auto& h : commits)
-      if (!review_status(r->store(), h).human_reviewed) ++waiting;
-    o += "<tr><td><a href=\"/ui/p/" + url_enc(p) + "\">" + esc(p) + "</a></td><td class=\"h\">" +
-         (commits.empty() ? "no commits" : "#" + short_hash(commits[0])) + "</td><td>" + std::to_string(waiting) + "</td></tr>";
+    ++shown;
+    o += "<a class=\"project-card\" href=\"/ui/p/" + url_enc(p) + "\"><h2>" + esc(p) + "</h2><p class=\"project-stats\"><span>Branch: " +
+      esc(r->branch()) + "</span><span>" + std::to_string(r->work_ns().files.size()) + " files</span></p>";
+    if (auto head = r->head_commit()) {
+      auto latest = load_commit(r->store(), *head);
+      o += "<p class=\"project-last\">Latest commit: " + esc(first_line(latest.message)) + "</p>";
+    } else o += "<p class=\"project-last\">No commits yet</p>";
+    o += "</a>";
   }
-  return page("hashstash", "", o + "</table>");
+  o += "</div>";
+  if (!shown) o += "<p class=\"meta\">No projects are hosted here yet.</p>";
+  return page("Projects", "", o);
+}
+
+std::string project_home_page(Repo& repo, const std::string& project) {
+  std::string base = "/ui/p/" + url_enc(project);
+  std::string o = "<h1>" + esc(project) + "</h1><p class=\"meta\">Project overview</p><div class=\"project-stats\"><span>Branch: " +
+    esc(repo.branch()) + "</span><span>" + std::to_string(repo.work_ns().files.size()) + " stored files</span></div><div class=\"project-shortcuts\">";
+  auto shortcut = [&](const std::string& suffix, const std::string& label, const std::string& description) {
+    o += "<a class=\"project-card\" href=\"" + base + suffix + "\"><h2>" + label + "</h2><p>" + description + "</p></a>";
+  };
+  shortcut("/source", "Browse source", "Explore this project's folders, files and foldable fragments.");
+  shortcut("/commits", "View commits", "Browse this project's history, changes and reviews.");
+  shortcut("/work", "Uncommitted changes", "Inspect changes in this project's working state.");
+  shortcut("/tests", "Tests", "View test results for this project.");
+  o += "</div>";
+  if (auto head = repo.head_commit()) {
+    auto latest = load_commit(repo.store(), *head);
+    o += "<h2>Latest commit</h2><div class=\"card\"><a href=\"" + base + "/commit/" + *head + "\">" +
+      esc(first_line(latest.message)) + "</a><p class=\"meta\">" + esc(latest.author) + " · " + esc(format_time(latest.time)) + "</p></div>";
+  } else o += "<p class=\"meta\">This project has no commits yet.</p>";
+  return page("Overview", project, o, "overview");
 }
 
 std::string commit_rows(Repo& repo, const std::string& project, const std::vector<Hash>& commits) {
@@ -282,7 +334,7 @@ std::string commit_rows(Repo& repo, const std::string& project, const std::vecto
   return o + "</table>";
 }
 
-std::string overview_page(const UiSite& site, Repo& repo, const std::string& project) {
+std::string commits_page(const UiSite& site, Repo& repo, const std::string& project) {
   Store& s = repo.store();
   auto commits = branch_commits(repo, repo.branch(), 100);
   int waiting = 0, ai_only = 0;
@@ -295,30 +347,20 @@ std::string overview_page(const UiSite& site, Repo& repo, const std::string& pro
       if (st.ai_reviewed) ++ai_only;
     }
   }
-  auto d = diff_namespaces(s, load_namespace(s, repo.head_ns_hash()), repo.work_ns());
-  int tf = 0, tfail = 0;
-  for (auto& [q, t] : test_summaries(repo, repo.work_ns()))
-    if (t.failed) ++tfail;
-    else if (t.total == 0 && t.needs_tests) ++tf;
   std::string base = "/ui/p/" + url_enc(project);
-  std::string o = "<h1>" + esc(project) + " <span class=\"meta\">on " + esc(repo.branch()) + "</span></h1>";
-  o += "<div class=\"cards\">";
-  o += "<div class=\"card\"><div class=\"n\">" + std::to_string(waiting) + "</div>commits not reviewed by a person" +
-       (ai_only ? " (" + std::to_string(ai_only) + " AI reviewed)" : "") + "</div>";
-  o += "<div class=\"card\"><div class=\"n\">" + std::to_string(d.defs.size()) + "</div><a href=\"" + base +
-       "/work\">uncommitted changes</a></div>";
-  o += "<div class=\"card\"><div class=\"n\">" + std::to_string(tfail) + "</div><a href=\"" + base +
-       "/tests?problems=1\">functions with failing tests</a> &middot; " + std::to_string(tf) + " without tests</div>";
-  o += "<div class=\"card\"><div class=\"n\">" + std::to_string(list_locks(repo).size()) + "</div>active locks</div></div>";
+  std::string o = "<h1>Commits <span class=\"meta\">on " + esc(repo.branch()) + "</span></h1>";
+  o += "<p class=\"meta\">Showing up to 100 recent commits for this project. " + std::to_string(waiting) + " not reviewed by a person" +
+       (ai_only ? " (" + std::to_string(ai_only) + " AI reviewed)" : "") + ".</p>";
+  o += commits.empty() ? std::string("<p class=\"meta\">No commits yet.</p>") : "<div class=\"wrap\">" + commit_rows(repo, project, commits) + "</div>";
   if (approval_queue_enabled(repo, site.where) && !queue.empty()) {
-    o += "<h2>Waiting for a person</h2><p class=\"meta\">Approval is optional; it records that someone looked.</p>";
+    o += "<details class=\"change\"><summary>Review queue</summary><div class=\"wrap\"><p class=\"meta\">Approval is optional; it records that someone looked.</p>";
     if (queue.size() > 20) queue.resize(20);
-    o += commit_rows(repo, project, queue);
+    o += commit_rows(repo, project, queue) + "</div></details>";
   }
   if (site.where == "hub") {
     json pushes = push_log(s, 20);
     if (!pushes.empty()) {
-      o += "<h2>Pushes</h2><table><tr><th>When</th><th>Who</th><th>Branch</th><th>Commits</th><th>Reviewed by a person</th></tr>";
+      o += "<details class=\"change\"><summary>Push activity</summary><div class=\"wrap\"><table><tr><th>When</th><th>Who</th><th>Branch</th><th>Commits</th><th>Reviewed by a person</th></tr>";
       for (auto& p : pushes) {
         std::string oldh = p["old"], newh = p["new"];
         int n = 0, human = 0, ai = 0;
@@ -338,11 +380,10 @@ std::string overview_page(const UiSite& site, Repo& repo, const std::string& pro
              "</td><td><a href=\"" + base + "/commit/" + newh + "\">#" + short_hash(newh) + "</a> (" + std::to_string(n) + ")</td><td>" +
              flag + "</td></tr>";
       }
-      o += "</table>";
+      o += "</table></div></details>";
     }
   }
-  o += "<h2>Commits</h2>" + (commits.empty() ? std::string("<p class=\"meta\">No commits yet.</p>") : commit_rows(repo, project, commits));
-  return page(project, project, o);
+  return page("Commits", project, o, "commits");
 }
 
 std::string commit_page(const UiSite& site, Repo& repo, const std::string& project, const Hash& h, const httplib::Request& req,
@@ -351,7 +392,7 @@ std::string commit_page(const UiSite& site, Repo& repo, const std::string& proje
   json row = commit_row(repo, h);
   Commit c = load_commit(s, h);
   Namespace now = load_namespace(s, c.ns);
-  Namespace before = c.parents.empty() ? load_namespace(s, empty_namespace(s)) : load_namespace(s, load_commit(s, c.parents[0]).ns);
+  Namespace before = c.parents.empty() ? Namespace{} : load_namespace(s, load_commit(s, c.parents[0]).ns);
   auto d = diff_namespaces(s, before, now);
   std::set<std::string> names;
   for (auto& dc : d.defs)
@@ -370,7 +411,9 @@ std::string commit_page(const UiSite& site, Repo& repo, const std::string& proje
   for (auto& p : c.parents) o += " &middot; parent <a href=\"" + base + "/commit/" + p + "\">#" + short_hash(p) + "</a>";
   o += "</p><p>" + verify_badge(row["verification"]) + " " + review_badge(row["review"]) + " " +
        badge(tf ? "bad" : "muted", std::to_string(tp) + "/" + std::to_string(tt) + " tests passed on changed functions") + "</p>";
-  o += "<h2>Changes</h2>" + changes_html(repo, project, d, tests, req.has_param("all"), base + "/commit/" + h + "?all=1");
+  o += "<h2>Changes</h2><p class=\"meta\">" + std::to_string(c.changes.size()) +
+    " recorded change entries (definitions, files and metadata; not a count of added or removed lines).</p>" +
+    changes_html(repo, project, d, tests, req.has_param("all"), base + "/commit/" + h + "?all=1", h);
   o += "<h2>Reviews</h2>" + reviews_html(s, h);
   std::string who = cookie(req, "hs_reviewer");
   if (who.empty()) who = repo.config().author;
@@ -383,7 +426,7 @@ std::string commit_page(const UiSite& site, Repo& repo, const std::string& proje
        "<p>Name <input type=\"text\" name=\"reviewer\" required value=\"" + esc(who) + "\"> ";
   if (!site.review_token.empty()) o += "Review token <input type=\"password\" name=\"token\" required> ";
   o += "<button type=\"submit\">Submit review</button></p></form>";
-  return page(first_line(c.message), project, o);
+  return page(first_line(c.message), project, o, "commits");
 }
 
 std::string work_page(Repo& repo, const std::string& project, const httplib::Request& req) {
@@ -398,24 +441,37 @@ std::string work_page(Repo& repo, const std::string& project, const httplib::Req
   std::string v = verification_status(repo, repo.work_ns_hash());
   std::string o = "<h1>Uncommitted changes</h1><p>" + verify_badge(v.empty() ? "not verified" : v) + "</p>";
   o += changes_html(repo, project, d, tests, req.has_param("all"), "/ui/p/" + url_enc(project) + "/work?all=1");
-  return page("Uncommitted changes", project, o);
+  return page("Uncommitted changes", project, o, "work");
 }
 
 std::string tests_page(Repo& repo, const std::string& project, const httplib::Request& req) {
   bool problems = req.has_param("problems");
   std::string prefix = req.has_param("prefix") ? req.get_param_value("prefix") : "";
-  std::vector<std::pair<int, json>> rows;
+  std::vector<std::pair<int, std::string>> rows;
   int funcs = 0, total = 0, passed = 0, failed = 0, missing = 0;
-  for (auto& [q, t] : test_summaries(repo, repo.work_ns())) {
-    if (!prefix.empty() && !starts_with(q, prefix)) continue;
+  auto ns = repo.work_ns();
+  auto definitions = list_defs(repo, prefix);
+  std::set<std::string> linked;
+  for (const auto& row : definitions) {
+    auto it = ns.tests.find(row.lineage);
+    if (it != ns.tests.end() && !it->second.empty()) linked.insert(row.qname);
+  }
+  // Unlinked definitions need no object reads or suite/result queries. Keep
+  // only names and ranks for pagination; build HTML/JSON for the visible rows.
+  auto summaries = test_summaries(repo, ns, &linked);
+  for (const auto& row : definitions) {
+    ReadBudget::check();
+    const auto& q = row.qname;
+    if (is_test_def(row.file, q, &repo.config())) continue;
+    TestSummary t;
+    if (auto it = summaries.find(q); it != summaries.end()) t = it->second;
+    else t.needs_tests = needs_tests(repo.config(), row.file, q, row.kind);
     if (t.total == 0 && !t.needs_tests) continue;
     ++funcs, total += t.total, passed += t.passed, failed += t.failed;
     if (t.total == 0) ++missing;
     bool ok = t.total > 0 && t.passed == t.total;
     if (problems && ok) continue;
-    json j = t.to_json();
-    j["name"] = q;
-    rows.push_back({t.failed ? 0 : t.total == 0 ? 1 : t.not_run ? 2 : 3, j});
+    rows.push_back({t.failed ? 0 : t.total == 0 ? 1 : t.not_run ? 2 : 3, q});
   }
   std::stable_sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.first < b.first; });
   std::string base = "/ui/p/" + url_enc(project);
@@ -425,14 +481,36 @@ std::string tests_page(Repo& repo, const std::string& project, const httplib::Re
                   "</div>failing</div><div class=\"card\"><div class=\"n\">" + std::to_string(missing) + "</div>functions without tests</div></div>";
   o += "<p>" + std::string(problems ? "<a href=\"" + base + "/tests\">Show all</a>" : "<a href=\"" + base + "/tests?problems=1\">Only problems</a>") +
        " &middot; results count only when run on the current code and tests (hs verify)</p>";
-  o += "<table><tr><th>Function</th><th>Result</th><th></th></tr>";
-  for (auto& [rank, j] : rows)
+  o += "<form method=\"get\"><label>File or function prefix <input name=\"prefix\" value=\"" + esc(prefix) + "\"></label>";
+  if (problems) o += "<input type=\"hidden\" name=\"problems\" value=\"1\">";
+  o += " <button>Filter</button></form>";
+  const size_t page_size = 200;
+  size_t offset = 0;
+  if (req.has_param("offset")) {
+    auto value = req.get_param_value("offset");
+    if (value.empty() || value.size() > 9 || value.find_first_not_of("0123456789") != std::string::npos)
+      throw std::runtime_error("invalid page offset");
+    offset = std::min(rows.size(), static_cast<size_t>(std::stoull(value)));
+  }
+  const size_t end = std::min(rows.size(), offset + page_size);
+  const std::string filter = "?prefix=" + url_enc(prefix) + (problems ? "&amp;problems=1" : "");
+  o += "<p>Showing " + std::to_string(rows.empty() ? 0 : std::min(offset + 1, rows.size())) + "-" + std::to_string(end) + " of " + std::to_string(rows.size()) + " functions.";
+  if (offset) o += " <a href=\"" + base + "/tests" + filter + "&amp;offset=" + std::to_string(offset > page_size ? offset - page_size : 0) + "\">Previous</a>";
+  if (end < rows.size()) o += " <a href=\"" + base + "/tests" + filter + "&amp;offset=" + std::to_string(end) + "\">Next</a>";
+  o += "</p><table><tr><th>Function</th><th>Result</th><th></th></tr>";
+  for (size_t i = offset; i < end; ++i) {
+    const auto& name = rows[i].second;
+    TestSummary t;
+    if (auto it = summaries.find(name); it != summaries.end()) t = it->second;
+    else t.needs_tests = true;
+    auto j = t.to_json(); j["name"] = name;
     o += "<tr><td>" + def_link(project, j["name"]) + "</td><td>" + tests_badge(j) + "</td><td style=\"width:30%\">" + tests_bar(j) + "</td></tr>";
-  return page("Tests", project, o + "</table>");
+  }
+  return page("Tests", project, o + "</table>", "tests");
 }
 
 std::string def_page(Repo& repo, const std::string& project, const std::string& name) {
-  json c = context_of(repo, name, true);
+  json c = context_of(repo, name, true, false);
   std::string q = c.value("name", name);
   std::string o = "<h1><code>" + esc(q) + "</code></h1><p class=\"meta\">" + esc(c.value("kind", "")) + " &middot; #" +
                   esc(c.value("hash", "")) + "</p>";
@@ -503,13 +581,38 @@ std::string def_page(Repo& repo, const std::string& project, const std::string& 
     }
     o += "</table>";
   }
-  return page(q, project, o);
+  return page(q, project, o, "source");
+}
+
+std::string commit_definition_page(Repo& repo, const std::string& project, const Hash& h,
+                                   const std::string& name, bool before) {
+  auto& s = repo.store();
+  auto c = load_commit(s, h);
+  if (before && c.parents.empty()) throw std::runtime_error("this commit has no parent");
+  auto ns = load_namespace(s, before ? load_commit(s, c.parents[0]).ns : c.ns);
+  auto file = name.substr(0, name.find(':'));
+  for (const auto& def : flatten_file(s, ns, file)) {
+    if (def.qname != name) continue;
+    auto code = render_def(s, def.hash);
+    std::string body = "<p><a href=\"/ui/p/" + url_enc(project) + "/commit/" + h + "\">Back to commit</a></p><h1><code>" + esc(name) +
+      "</code></h1><p class=\"meta\">" + (before ? "Before" : "After") + " commit #" + short_hash(h) +
+      ". Full definition, including nested definitions. Line numbers are relative to this definition.</p>";
+    if (code.size() > 1024 * 1024) body += "<p>This definition exceeds the 1 MiB preview limit. Inspect it locally.</p>";
+    else {
+      body += "<pre class=\"code\">";
+      int line = 0;
+      for (const auto& text : text_lines(code)) body += "<span class=\"meta\">" + std::to_string(++line) + "  </span>" + esc(text) + "\n";
+      body += "</pre>";
+    }
+    return page(name, project, body, "commits");
+  }
+  throw std::runtime_error("no definition with that name in this commit");
 }
 
 }  // namespace
 
-std::string ui_page(const std::string& title, const std::string& project, const std::string& body) {
-  return page(title, project, body);
+std::string ui_page(const std::string& title, const std::string& project, const std::string& body, const std::string& section) {
+  return page(title, project, body, section);
 }
 std::string html_esc(const std::string& s) { return esc(s); }
 std::string url_encode(const std::string& s) { return url_enc(s); }
@@ -522,48 +625,75 @@ void mount_ui(httplib::Server& srv, const UiSite& site_in) {
     res.set_content(body, "text/html; charset=utf-8");
   };
   // Runs a page with the store lock held and errors shown as a page.
-  auto guarded = [site, html](httplib::Response& res, const std::function<std::string()>& fn) {
+  auto guarded = [site, html](httplib::Response& res, const std::function<std::string(const UiSite&)>& fn, bool read_only = true) {
     std::unique_lock<std::mutex> g;
-    if (site->mu) g = std::unique_lock<std::mutex>(*site->mu);
+    const bool snapshot_read = read_only && bool(site->read_open);
+    if (site->mu && !snapshot_read) {
+      g = std::unique_lock<std::mutex>(*site->mu, std::try_to_lock);
+      if (!g.owns_lock()) {
+        res.set_header("Retry-After", "2");
+        html(res, page("Hub busy", "", "<h1>Hub busy</h1><p>Another operation is using the store. Please retry shortly.</p>"), 503);
+        return;
+      }
+    }
     try {
-      std::string body = fn();
+      ReadBudget budget(std::chrono::milliseconds(read_only ? site->read_budget_ms : 0));
+      UiSite view = *site;
+      std::map<std::string, std::unique_ptr<Repo>> snapshots;
+      if (snapshot_read) view.open = [&](const std::string& name) -> Repo* {
+        auto it = snapshots.find(name);
+        if (it == snapshots.end()) it = snapshots.emplace(name, site->read_open(name)).first;
+        return it->second.get();
+      };
+      std::string body = fn(view);
+      ReadBudget::check();
       if (!body.empty()) html(res, body);  // empty: the page set a redirect
+    } catch (const ReadBudgetExceeded& e) {
+      html(res, page("View too large", "", "<h1>View too large</h1><p>" + esc(e.what()) + "</p><p><a href=\"/ui\">Back to projects</a></p>"), 503);
     } catch (std::exception& e) {
       html(res, page("Error", "", "<h1>Something went wrong</h1><p>" + esc(e.what()) + "</p>"), 400);
     }
   };
-  auto need_repo = [site](const std::string& p) -> Repo& {
-    Repo* r = site->open(p);
+  auto need_repo = [](const UiSite& view, const std::string& p) -> Repo& {
+    Repo* r = view.open(p);
     if (!r) throw std::runtime_error("no project " + p);
     return *r;
   };
   const std::string P = R"(/ui/p/([A-Za-z0-9._-]+))";
 
-  srv.Get("/ui", [=](const httplib::Request&, httplib::Response& res) {
-    guarded(res, [&] {
-      auto ps = site->projects();
-      if (ps.size() == 1) {
-        res.set_redirect("/ui/p/" + url_enc(ps[0]));
-        return std::string();
-      }
-      return projects_page(*site);
+  srv.Get("/ui/?", [=](const httplib::Request&, httplib::Response& res) {
+    guarded(res, [&](const UiSite& view) {
+      return projects_page(view);
     });
   });
-  srv.Get(P, [=](const httplib::Request& req, httplib::Response& res) {
-    guarded(res, [&] { return overview_page(*site, need_repo(req.matches[1]), req.matches[1]); });
+  srv.Get(P + "/?", [=](const httplib::Request& req, httplib::Response& res) {
+    guarded(res, [&](const UiSite& view) { return project_home_page(need_repo(view, req.matches[1]), req.matches[1]); });
+  });
+  srv.Get(P + "/commits", [=](const httplib::Request& req, httplib::Response& res) {
+    guarded(res, [&](const UiSite& view) { return commits_page(*site, need_repo(view, req.matches[1]), req.matches[1]); });
+  });
+  srv.Get(P + "/source", [=](const httplib::Request& req, httplib::Response& res) {
+    guarded(res, [&](const UiSite& view) { return source_browser_page(need_repo(view, req.matches[1]), req.matches[1], req.get_param_value("path")); });
   });
   srv.Get(P + R"(/commit/([0-9a-z#]+))", [=](const httplib::Request& req, httplib::Response& res) {
-    guarded(res, [&] {
-      Repo& r = need_repo(req.matches[1]);
+    guarded(res, [&](const UiSite& view) {
+      Repo& r = need_repo(view, req.matches[1]);
       std::string flash;
       if (req.has_param("saved"))
         flash = "<div class=\"flash good\">Review saved" + (req.get_param_value("saved") == "1" ? std::string(".") : ": " + esc(req.get_param_value("saved"))) + "</div>";
       return commit_page(*site, r, req.matches[1], resolve_commit(r, req.matches[2]), req, flash);
     });
   });
+  srv.Get(P + R"(/commit/([0-9a-z#]+)/definition)", [=](const httplib::Request& req, httplib::Response& res) {
+    guarded(res, [&](const UiSite& view) {
+      auto& repo = need_repo(view, req.matches[1]);
+      return commit_definition_page(repo, req.matches[1], resolve_commit(repo, req.matches[2]),
+        req.get_param_value("name"), req.get_param_value("side") == "before");
+    });
+  });
   srv.Post(P + R"(/commit/([0-9a-z]+)/review)", [=](const httplib::Request& req, httplib::Response& res) {
-    guarded(res, [&] {
-      Repo& r = need_repo(req.matches[1]);
+    guarded(res, [&](const UiSite& view) {
+      Repo& r = need_repo(view, req.matches[1]);
       if (!site->review_token.empty() && req.get_param_value("token") != site->review_token)
         throw std::runtime_error("wrong review token: ask the hub's owner for it");
       std::string reviewer = trim(req.get_param_value("reviewer"));
@@ -575,16 +705,16 @@ void mount_ui(httplib::Server& srv, const UiSite& site_in) {
       res.set_header("Set-Cookie", "hs_reviewer=" + url_enc(reviewer) + "; Path=/; Max-Age=31536000; SameSite=Lax");
       res.set_redirect("/ui/p/" + url_enc(req.matches[1]) + "/commit/" + rv.commit + "?saved=" + (note.empty() ? "1" : url_enc(note)), 303);
       return std::string();
-    });
+    }, false);
   });
   srv.Get(P + "/work", [=](const httplib::Request& req, httplib::Response& res) {
-    guarded(res, [&] { return work_page(need_repo(req.matches[1]), req.matches[1], req); });
+    guarded(res, [&](const UiSite& view) { return work_page(need_repo(view, req.matches[1]), req.matches[1], req); });
   });
   srv.Get(P + "/tests", [=](const httplib::Request& req, httplib::Response& res) {
-    guarded(res, [&] { return tests_page(need_repo(req.matches[1]), req.matches[1], req); });
+    guarded(res, [&](const UiSite& view) { return tests_page(need_repo(view, req.matches[1]), req.matches[1], req); });
   });
   srv.Get(P + "/def", [=](const httplib::Request& req, httplib::Response& res) {
-    guarded(res, [&] { return def_page(need_repo(req.matches[1]), req.matches[1], req.get_param_value("name")); });
+    guarded(res, [&](const UiSite& view) { return def_page(need_repo(view, req.matches[1]), req.matches[1], req.get_param_value("name")); });
   });
 }
 

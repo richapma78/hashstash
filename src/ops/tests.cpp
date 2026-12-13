@@ -4,6 +4,7 @@
 #include <set>
 
 #include "ops/query.h"
+#include "core/read_budget.h"
 
 #include "lang/lang.h"
 namespace hs {
@@ -202,9 +203,48 @@ void record_test_results(Store& s, const nlohmann::json& report) {
 }
 
 std::map<std::string, TestSummary> test_summaries(Repo& repo, const Namespace& ns, const std::set<std::string>* only) {
+  if (only && only->empty()) return {};
   Store& s = repo.store();
-  auto flat = flatten(s, ns);
-  std::map<std::string, const FlatDef*> by_lineage;
+  const Hash ns_hash = hash_namespace(ns);
+  std::vector<IndexRow> flat;
+  // The index follows the working namespace transactionally. Test summaries
+  // need only metadata, never the source bodies. Historical snapshots still
+  // use their own definitions, not today's index.
+  std::set<std::string> needed_names, test_ids;
+  if (only) {
+    needed_names = *only;
+    for (const auto& name : *only) {
+      auto id = ns.lineage.find(name);
+      if (id == ns.lineage.end()) continue;
+      auto tests = ns.tests.find(id->second);
+      if (tests != ns.tests.end()) test_ids.insert(tests->second.begin(), tests->second.end());
+    }
+    if (!test_ids.empty()) for (const auto& [name, id] : ns.lineage)
+      if (test_ids.count(id)) needed_names.insert(name);
+  }
+  if (ns_hash == repo.work_ns_hash()) {
+    if (!only) flat = list_defs(repo, "");
+    else for (const auto& name : needed_names)
+      if (auto row = row_by_qname(repo, name)) flat.push_back(*row);
+  } else {
+    std::vector<FlatDef> definitions;
+    if (!only) definitions = flatten(s, ns);
+    else {
+      std::set<std::string> files;
+      for (const auto& name : needed_names) files.insert(name.substr(0, name.find(':')));
+      for (const auto& file : files) {
+        auto defs = flatten_file(s, ns, file);
+        definitions.insert(definitions.end(), std::make_move_iterator(defs.begin()), std::make_move_iterator(defs.end()));
+      }
+    }
+    for (const auto& f : definitions) {
+      IndexRow row;
+      row.qname = f.qname; row.file = f.file; row.hash = f.hash;
+      row.lineage = f.lineage; row.kind = f.def.kind;
+      flat.push_back(std::move(row));
+    }
+  }
+  std::map<std::string, const IndexRow*> by_lineage;
   for (auto& f : flat) by_lineage[f.lineage] = &f;
   Stmt st(s.db(), "SELECT status FROM test_result WHERE suite = ? AND test = ?");
   // Results of verifying exactly this namespace come first: a test's outcome
@@ -215,7 +255,7 @@ std::map<std::string, TestSummary> test_summaries(Repo& repo, const Namespace& n
   std::map<std::string, std::string> verified;
   {
     Stmt v(s.db(), "SELECT report FROM verification WHERE ns = ?");
-    v.bind(1, put_namespace(s, ns));
+    v.bind(1, ns_hash);
     if (v.step()) try {
         auto rep = nlohmann::json::parse(v.text(0));
         for (auto& t : rep.value("tests_run", nlohmann::json::array()))
@@ -225,12 +265,13 @@ std::map<std::string, TestSummary> test_summaries(Repo& repo, const Namespace& n
   }
   std::map<std::string, TestSummary> out;
   for (auto& f : flat) {
+    ReadBudget::check();
     if (only && !only->count(f.qname)) continue;
     if (is_test_def(f.file, f.qname, &repo.config())) continue;
     TestSummary t;
     t.qname = f.qname;
-    t.needs_tests = needs_tests(repo.config(), f.file, f.qname, f.def.kind);
-    std::vector<const FlatDef*> tests;
+    t.needs_tests = needs_tests(repo.config(), f.file, f.qname, f.kind);
+    std::vector<const IndexRow*> tests;
     if (auto it = ns.tests.find(f.lineage); it != ns.tests.end())
       for (auto& tid : it->second)
         if (auto j = by_lineage.find(tid); j != by_lineage.end()) tests.push_back(j->second);
@@ -240,7 +281,7 @@ std::map<std::string, TestSummary> test_summaries(Repo& repo, const Namespace& n
     std::sort(hashes.begin(), hashes.end());
     std::string body = f.hash;
     for (auto& h : hashes) body += "\n" + h;
-    Hash suite = hash_bytes("suite", body);
+    Hash suite = tests.empty() ? Hash{} : hash_bytes("suite", body);
     for (auto* x : tests) {
       std::string status = "not run";
       if (auto vit = verified.find(x->qname); vit != verified.end()) {

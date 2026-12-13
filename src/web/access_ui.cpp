@@ -86,7 +86,7 @@ std::string access_page(Access& a, const std::string& project, const std::string
   }
   if (keys.empty()) o += "<tr><td colspan=\"10\" class=\"meta\">No keys yet.</td></tr>";
   o += "</table><p class=\"meta\">Revoking an orchestrator key also stops every worker key it issued.</p>";
-  return ui_page("Access - " + project, project, o);
+  return ui_page("Access", project, o, "access");
 }
 
 }  // namespace

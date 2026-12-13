@@ -76,7 +76,7 @@ expect '[[ "$out" == *"AI reviewed"* ]]' "flag: AI reviewed"
 HS_REVIEWER=human "$HS" --as a-person review head approve
 out=$("$HS" reviews); echo "$out"
 expect '[[ "$out" == *"human approved"* ]]' "flag: human approved"
-page=$(curl -s "$URL/ui/p/$PROJECT")
+page=$(curl -s "$URL/ui/p/$PROJECT"; curl -s "$URL/ui/p/$PROJECT/commits")
 expect '[[ "$page" == *"human approved"* ]]' "the hub's review pages show the approval"
 
 echo; echo "=== bob pulls"

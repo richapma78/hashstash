@@ -13,6 +13,7 @@
 #include "hub/backend.h"
 #include "hub/service.h"
 #include "hub/workspace.h"
+#include "hub/lan.h"
 #include <set>
 
 #include "mcp/server.h"
@@ -27,8 +28,12 @@ using json = nlohmann::json;
 
 static const char* kUsage = R"(hshub - hashstash hub server
 
-  hshub serve   [--root dir] [--host 127.0.0.1] [--port 7420] [--verify-on-push] [--token secret]
+  hshub serve   [--root dir] [--host 0.0.0.0] [--port 7420] [--verify-on-push] [--token secret]
                 [--review-token secret] [--cache dir] [--force-cache]
+                [--name hostname] [--discovery-port 7420] [--no-discovery]
+                [--no-firewall] [--no-elevate] [--allow-remote]
+  hshub firewall [--port 7420] [--discovery-port 7420] [--no-discovery]
+                                                         configure Windows LAN rules (Administrator)
   hshub create  <project> [--root dir]
   hshub list    [--root dir]
   hshub publish <project> [--branch main] [--root dir]
@@ -40,6 +45,16 @@ Clients use http://<host>:<port>/<project> as their remote:
   hs remote add origin http://localhost:7420/myproject
 Agents can use the hub's MCP endpoint directly: http://<host>:<port>/mcp/<project>
 Review pages for people: http://<host>:<port>/ui
+By default the hub advertises this computer's hostname on the local IPv4 network.
+HTTP, MCP and discovery accept only loopback or directly connected subnet clients.
+--host overrides the listen address; --name overrides the advertised hostname.
+HS_HUB_HOST / HS_HUB_NAME / HS_HUB_PORT / HS_HUB_DISCOVERY_PORT are defaults for these options.
+Windows firewall rules permit only LocalSubnet on Private/Domain LAN/Wi-Fi networks.
+The first LAN start requests Windows administrator consent to install those rules.
+--no-elevate fails instead of prompting; --no-firewall leaves rules to the administrator.
+--host 127.0.0.1 disables LAN discovery and firewall setup (local-only operation).
+--allow-remote explicitly disables the HTTP subnet restriction; firewall rules remain LAN-only.
+No router forwarding or UPnP is configured. Clients find local hubs with hs discover.
 With --token (or HS_HUB_TOKEN), clients must send the same token (HS_TOKEN), and the
 review pages ask for it once per browser.
 With --review-token (or HS_HUB_REVIEW_TOKEN), recording a person's review on the pages
@@ -64,7 +79,8 @@ std::map<std::string, std::string> opts(int argc, char** argv, std::vector<std::
   std::map<std::string, std::string> o;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
-    if (a == "--verify-on-push" || a == "--force-cache") o[a] = "1";
+    if (a == "--verify-on-push" || a == "--force-cache" || a == "--no-discovery" ||
+        a == "--no-firewall" || a == "--no-elevate" || a == "--allow-remote") o[a] = "1";
     else if (starts_with(a, "--") && i + 1 < argc) o[a] = argv[++i];
     else pos.push_back(a);
   }
@@ -117,8 +133,31 @@ std::string mcp_refusal(Access& access, const std::string& project, const Princi
 
 int serve(const std::map<std::string, std::string>& o) {
   std::string root = get(o, "--root", "hub-data");
-  std::string host = get(o, "--host", "127.0.0.1");
-  int port = std::stoi(get(o, "--port", "7420"));
+  auto env = [](const char* name, const std::string& fallback) {
+    const char* value = std::getenv(name); return value && *value ? std::string(value) : fallback;
+  };
+  std::string host = get(o, "--host", env("HS_HUB_HOST", "0.0.0.0"));
+  std::string hostname = get(o, "--name", env("HS_HUB_NAME", ""));
+  if (hostname.empty()) hostname = machine_hostname();
+  if (!valid_lan_hostname(hostname)) throw std::runtime_error("invalid hostname (--name)");
+  auto port_option = [&](const std::string& option, const char* variable) {
+    auto text = get(o, option, env(variable, "7420")); size_t used = 0;
+    int value = std::stoi(text, &used);
+    if (used != text.size() || value < 1 || value > 65535) throw std::runtime_error("invalid " + option);
+    return value;
+  };
+  int port = port_option("--port", "HS_HUB_PORT");
+  int discovery_port = port_option("--discovery-port", "HS_HUB_DISCOVERY_PORT");
+  bool local_only = host == "127.0.0.1" || host == "localhost" || host.rfind("127.", 0) == 0;
+  bool advertise = !local_only && !o.count("--no-discovery");
+  if (!local_only && !o.count("--no-firewall")) {
+    try { ensure_lan_firewall(port, advertise ? discovery_port : 0); }
+    catch (const std::exception& e) {
+      if (o.count("--no-elevate")) throw;
+      std::cerr << e.what() << "\nRequesting Windows permission to configure LAN-only firewall rules...\n";
+      elevate_lan_firewall(port, advertise ? discovery_port : 0);
+    }
+  }
   std::string token = get(o, "--token", std::getenv("HS_HUB_TOKEN") ? std::getenv("HS_HUB_TOKEN") : "");
   auto backend = make_sqlite_backend(root);
   HubOptions hopt;
@@ -126,11 +165,18 @@ int serve(const std::map<std::string, std::string>& o) {
   hopt.cache_dir = get(o, "--cache", "");
   hopt.force_cache = o.count("--force-cache") > 0;
   HubService service(*backend, hopt);
+  // Cached backends prepare their read models before accepting page requests;
+  // pushes/MCP writes keep these workspaces current afterward.
+  const auto browse_root = hopt.force_cache
+    ? (hopt.cache_dir.empty() ? fs::temp_directory_path() / "hshub-cache" : from_utf8(hopt.cache_dir))
+    : from_utf8(root);
+  if (hopt.force_cache) for (const auto& project : backend->projects()) service.workspace(project);
   // Serialises requests in this process (SQLite: one writer at a time). All
   // state is in the backend, so more hub servers can run side by side.
   std::mutex mu;
 
   httplib::Server srv;
+  srv.set_address_family(AF_INET);
   srv.set_payload_max_length(512ull * 1024 * 1024);
   auto authorized = [&](const httplib::Request& req, httplib::Response& res) {
     if (token.empty()) return true;
@@ -149,9 +195,16 @@ int serve(const std::map<std::string, std::string>& o) {
   // with a hub token, a browser enters it once (kept in a cookie).
   Access& access = service.access();
   srv.set_pre_routing_handler([&](const httplib::Request& req, httplib::Response& res) {
+    // Applies to every route, including UI, APIs and MCP; ignore forwarded headers.
+    if (!o.count("--allow-remote") && !lan_peer(req.remote_addr)) {
+      res.status = 403;
+      res.set_content(R"({"error":"hub accepts local-subnet clients only"})", "application/json");
+      return httplib::Server::HandlerResponse::Handled;
+    }
     if (!starts_with(req.path, "/ui") || req.path == "/ui/login" || req.path == "/ui/logout")
       return httplib::Server::HandlerResponse::Unhandled;
-    std::lock_guard<std::mutex> g(mu);
+    // Access uses its backend's short, internally synchronized queries.
+    // Page authentication does not acquire the project write mutex.
     if (access.has_users()) {
       if (!signed_in_user(access, req).empty()) return httplib::Server::HandlerResponse::Unhandled;
       res.set_content(sign_in_page(""), "text/html; charset=utf-8");
@@ -194,6 +247,16 @@ int serve(const std::map<std::string, std::string>& o) {
   site.open = [&](const std::string& name) -> Repo* {
     Workspace* ws = service.workspace(name);
     return ws ? &ws->repo() : nullptr;
+  };
+  site.read_open = [root, browse_root](const std::string& name) -> std::unique_ptr<Repo> {
+    if (name.empty() || name[0] == '.' || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != std::string::npos)
+      throw std::runtime_error("invalid project name");
+    auto native = from_utf8(root) / from_utf8(name);
+    if (!fs::exists(native / ".hs" / "store.db")) return nullptr;
+    auto path = browse_root / from_utf8(name);
+    // A newly created, still-empty project may not have a workspace yet.
+    if (!fs::exists(path / ".hs" / "store.db")) path = native;
+    return Repo::open_readonly(path);
   };
   site.changed = [&](const std::string& name) {
     if (Workspace* ws = service.workspace(name)) ws->save("review pages");
@@ -306,6 +369,11 @@ int serve(const std::map<std::string, std::string>& o) {
     }
   });
 
+  // Do not advertise an HTTP listener until its bind has succeeded.
+  if (!srv.bind_to_port(host, port)) throw std::runtime_error("cannot listen on " + host + ":" + std::to_string(port));
+  std::unique_ptr<LanAdvertisement> advertisement;
+  if (advertise) advertisement = std::make_unique<LanAdvertisement>(hostname, port, discovery_port, host, !token.empty());
+
   // Background jobs (publishing) run off the request path.
   std::atomic<bool> running{true};
   std::thread worker([&] {
@@ -321,9 +389,12 @@ int serve(const std::map<std::string, std::string>& o) {
   });
 
   std::cout << "hshub serving " << to_generic(fs::absolute(from_utf8(root))) << " on http://" << host << ":" << port
-            << (token.empty() ? "" : " (token required)") << "\n  review pages: http://" << host << ":" << port
-            << "/ui" << std::endl;
-  bool ok = srv.listen(host, port);
+            << (token.empty() ? "" : " (token required)") << "\n  review pages: http://" << (local_only ? host : hostname) << ":" << port
+            << "/ui\n  MCP: http://" << (local_only ? host : hostname) << ":" << port << "/mcp/<project>"
+            << (advertise ? "\n  LAN discovery: UDP " + std::to_string(discovery_port) : "\n  LAN discovery: disabled")
+            << (o.count("--allow-remote") ? "\n  HTTP remote clients: explicitly enabled" : "\n  HTTP access: local subnets only") << std::endl;
+  bool ok = srv.listen_after_bind();
+  advertisement.reset();
   running = false;
   worker.join();
   if (!ok) {
@@ -345,6 +416,12 @@ int main(int argc, char** argv) {
   try {
     std::string root = get(o, "--root", "hub-data");
     if (pos[0] == "serve") return serve(o);
+    if (pos[0] == "firewall") {
+      ensure_lan_firewall(std::stoi(get(o, "--port", "7420")),
+                          o.count("--no-discovery") ? 0 : std::stoi(get(o, "--discovery-port", "7420")));
+      std::cout << "Hashstash LAN firewall rules are ready.\n";
+      return 0;
+    }
     auto backend = make_sqlite_backend(root);
     if (pos[0] == "list") {
       for (auto& p : backend->projects()) std::cout << p << "\n";

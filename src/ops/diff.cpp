@@ -1,4 +1,5 @@
 #include "ops/diff.h"
+#include "core/read_budget.h"
 
 #include <map>
 #include <set>
@@ -18,6 +19,7 @@ std::vector<LineOp> diff_lines(const std::vector<std::string>& a, const std::vec
   int off = max + 1;
   bool done = false;
   for (int d = 0; d <= max && !done; ++d) {
+    ReadBudget::check();
     trace.push_back(v);
     for (int k = -d; k <= d; k += 2) {
       int x = (k == -d || (k != d && v[off + k - 1] < v[off + k + 1])) ? v[off + k + 1] : v[off + k - 1] + 1;
@@ -198,7 +200,30 @@ NamespaceDiff diff_namespaces(const Store& s, const Namespace& a, const Namespac
     }
   }
 
-  auto fa = flatten(s, a), fb = flatten(s, b);
+  // Equal file hashes share the entire immutable definition tree. Only walk
+  // changed files (including lineage-only changes); keep both sides together
+  // so moves and renames across files still pair by lineage.
+  std::set<std::string> changed_files;
+  for (const auto& [path, entry] : a.files) {
+    auto it = b.files.find(path);
+    if (it == b.files.end() || it->second.hash != entry.hash || it->second.kind != entry.kind)
+      changed_files.insert(path);
+  }
+  for (const auto& [path, entry] : b.files)
+    if (!a.files.count(path)) changed_files.insert(path);
+  auto lineage_changes = [&](const Namespace& from, const Namespace& to) {
+    for (const auto& [name, id] : from.lineage) {
+      auto it = to.lineage.find(name);
+      if (it == to.lineage.end() || it->second != id) changed_files.insert(name.substr(0, name.find(':')));
+    }
+  };
+  lineage_changes(a, b); lineage_changes(b, a);
+  std::vector<FlatDef> fa, fb;
+  for (const auto& path : changed_files) {
+    auto old = flatten_file(s, a, path), now = flatten_file(s, b, path);
+    fa.insert(fa.end(), std::make_move_iterator(old.begin()), std::make_move_iterator(old.end()));
+    fb.insert(fb.end(), std::make_move_iterator(now.begin()), std::make_move_iterator(now.end()));
+  }
   std::map<std::string, const FlatDef*> by_lineage_a, by_lineage_b;
   for (auto& f : fa) by_lineage_a[f.lineage] = &f;
   for (auto& f : fb) by_lineage_b[f.lineage] = &f;
@@ -217,7 +242,7 @@ NamespaceDiff diff_namespaces(const Store& s, const Namespace& a, const Namespac
     }
     const FlatDef& o = *it->second;
     bool renamed = o.qname != f.qname;
-    bool text_changed = own(o) != own(f);
+    bool text_changed = o.hash != f.hash && own(o) != own(f);
     if (!renamed && !text_changed) continue;
     std::string kind = renamed ? "renamed" : (o.def.norm == f.def.norm ? "formatting" : "changed");
     if (renamed && text_changed && o.def.norm != f.def.norm) kind = "renamed+changed";

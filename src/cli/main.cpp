@@ -24,6 +24,7 @@
 
 #include "mcp/server.h"
 #include "web/ui.h"
+#include "hub/lan.h"
 
 #include <httplib.h>
 
@@ -133,6 +134,8 @@ Call graph
   hs graph unused | cycles | entry
 
 Hub (hshub)
+  hs discover [--wait-ms 1500] [--discovery-port 7420] [--json]
+                                      find advertised hubs on the local network (no credentials sent)
   hs remote add <name> <url>          e.g. hs remote add origin http://localhost:7420/myproject
   hs clone <url> [dir]                copy a hub project
   hs push [remote] [branch]           send verified commits (and your locks) to the hub
@@ -166,7 +169,8 @@ const std::vector<std::string> kValueOpts = {"--as", "--prefix", "--out", "--at"
                                              "-m", "-n", "--after", "--depth", "--kind", "--source", "--port",
                                              "--title", "--priority", "--link", "--need", "--test-file",
                                              "--test-code", "--reason", "--resolves", "--wait", "--scope",
-                                             "--hours", "--retest-in", "--for", "--lock", "--agent", "--project"};
+                                             "--hours", "--retest-in", "--for", "--lock", "--agent", "--project",
+                                             "--wait-ms", "--discovery-port"};
 
 Args parse(int argc, char** argv) {
   Args a;
@@ -248,6 +252,23 @@ int cmd_delay(const Args& a) {
                      ". If it is still locked you keep your place in the queue and are told how much longer to wait.";
   if (g_json) return out_json({{"waited_seconds", waited}, {"early", !early.empty()}, {"next", next}}), 0;
   std::cout << "Waited " << waited << " seconds. " << next << std::endl;
+  return 0;
+}
+
+int cmd_discover(const Args& a) {
+  auto hubs = discover_hubs(std::stoi(a.get("--wait-ms", "1500")), std::stoi(a.get("--discovery-port", "7420")));
+  if (g_json) { out_json({{"hubs", hubs}}); return 0; }
+  std::cout << "Available local Hashstash hubs:\n";
+  if (hubs.empty()) std::cout << "  None found. Check that the hub is running, the network is Private, and Wi-Fi client isolation is off.\n";
+  for (const auto& hub : hubs) {
+    std::cout << "  " << hub["hostname"].get<std::string>() << "  " << hub["url"].get<std::string>()
+      << (hub["token_required"].get<bool>() ? "  (token required)" : "")
+      << "\n    Hostname: " << hub["hostname_url"].get<std::string>()
+      << "\n    Projects: " << hub["projects_url"].get<std::string>()
+      << "\n    Clone: hs clone " << hub["url"].get<std::string>() << "/<project>"
+      << "\n    MCP: " << hub["mcp_url_template"].get<std::string>() << "\n";
+  }
+  std::cout << "Choose a hub by URL. Remote hubs also work with an explicit URL; discovery never changes your origin.\n";
   return 0;
 }
 
@@ -1353,14 +1374,15 @@ int main(int argc, char** argv) {
 #endif
   Args a = parse(argc, argv);
   g_json = a.has("--json");
-  if (a.pos.empty() || a.pos[0] == "help" || a.has("--help") || a.has("-h")) {
+  if ((!a.pos.empty() && a.pos[0] == "help") || a.has("--help") || a.has("-h")) {
     std::cout << kUsage;
     return 0;
   }
-  const std::string cmd = a.pos[0];
+  const std::string cmd = a.pos.empty() ? "discover" : a.pos[0];
   std::unique_ptr<OperationLog> audit;
   try {
     if (cmd == "delay") return cmd_delay(a);
+    if (cmd == "discover") return cmd_discover(a);
     if (cmd == "version" || cmd == "--version") {
       std::cout << "hs " << HS_VERSION << "\n";
       return 0;

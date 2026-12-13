@@ -60,6 +60,7 @@ class Repo {
   static std::optional<fs::path> find_root(fs::path start);
   static std::unique_ptr<Repo> init(const fs::path& root, const std::string& name);
   static std::unique_ptr<Repo> open(const fs::path& start);
+  static std::unique_ptr<Repo> open_readonly(const fs::path& root);
 
   const fs::path& root() const { return root_; }
   fs::path hs_dir() const { return root_ / ".hs"; }
@@ -90,7 +91,7 @@ class Repo {
   void set_coordination_override(Coordination* c) { coord_override_ = c; }
 
  private:
-  Repo(fs::path root);
+  Repo(fs::path root, bool read_only = false);
   void load_config();
   fs::path root_;
   std::unique_ptr<Store> store_;

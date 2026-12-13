@@ -1,4 +1,5 @@
 #include "core/store.h"
+#include "core/read_budget.h"
 
 #include <sqlite3.h>
 
@@ -32,6 +33,7 @@ Stmt& Stmt::bind_null(int i) {
   return *this;
 }
 bool Stmt::step() {
+  ReadBudget::check();
   int rc = sqlite3_step(st_);
   if (rc == SQLITE_ROW) return true;
   if (rc == SQLITE_DONE) return false;
@@ -265,11 +267,23 @@ CREATE TABLE IF NOT EXISTS subscription (
 );
 )SQL";
 
-Store::Store(const std::string& db_path) {
-  if (sqlite3_open(db_path.c_str(), &db_) != SQLITE_OK) {
+Store::Store(const std::string& db_path, bool read_only) {
+  if (sqlite3_open_v2(db_path.c_str(), &db_, read_only ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
     std::string msg = db_ ? sqlite3_errmsg(db_) : "out of memory";
     sqlite3_close(db_);
     throw std::runtime_error("cannot open store " + db_path + ": " + msg);
+  }
+  if (read_only) {
+    try {
+      sqlite3_busy_timeout(db_, 100);
+      exec("PRAGMA query_only=ON; BEGIN");
+      Stmt version(db_, "SELECT value FROM meta WHERE key='schema_version'");
+      if (!version.step() || version.text(0) != std::to_string(kStoreVersion))
+        throw std::runtime_error("browser snapshot requires the current store format");
+      // Reading the version pins this connection's WAL snapshot. Writers and
+      // other readers continue on their own connections without the hub lock.
+    } catch (...) { sqlite3_close(db_); db_ = nullptr; throw; }
+    return;
   }
   sqlite3_busy_timeout(db_, 10000);
   exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
@@ -355,9 +369,14 @@ Hash Store::put(const std::string& kind, const std::string& body) {
 }
 
 std::optional<Object> Store::get(const Hash& h) const {
-  Stmt st(db_, "SELECT kind, body FROM object WHERE hash = ?");
+  // Avoid materializing an enormous body before a browser deadline can be
+  // checked. SQLite can inspect a BLOB's length without reading its contents.
+  Stmt st(db_, ReadBudget::active()
+    ? "SELECT kind, CASE WHEN length(body) <= 67108864 THEN body ELSE NULL END FROM object WHERE hash = ?"
+    : "SELECT kind, body FROM object WHERE hash = ?");
   st.bind(1, h);
   if (!st.step()) return std::nullopt;
+  if (st.is_null(1)) throw std::runtime_error("Object exceeds the 64 MiB browser read limit. Inspect this content locally.");
   return Object{st.text(0), st.blob(1)};
 }
 

@@ -2,6 +2,79 @@
 
 Hashstash's local content-addressed store is the working source. Files emitted for CMake, Ninja, a compiler or GitHub are generated output.
 
+## Finding and connecting to hubs
+
+Run `hs` with no command, or `hs discover`, to list advertised Hashstash hubs on
+directly connected IPv4 networks. `hs discover --json` returns their hostname,
+observed IP address, HTTP URL, project-list URL and per-project MCP URL template.
+Discovery does not send credentials, select a server, clone anything or change
+an existing store's `origin`.
+
+Choose a discovered URL and project explicitly:
+
+```powershell
+hs discover
+hs clone http://MY-PC:7420/myproject myproject
+cd myproject
+hs pull
+hs mcp
+```
+
+The hostname is the server computer's name by default. Discovery also provides
+an IP URL for networks where computer-name resolution is unavailable. The URL
+must include the project for cloning. Other hubs, including hubs outside the
+LAN, remain accessible using an explicit URL; no remote scan is performed.
+
+`hshub serve --root <data-directory>` enables LAN discovery by default. It listens
+on IPv4 interfaces (including loopback), advertises the computer's hostname and
+rejects HTTP/MCP requests from outside its directly connected subnets. It checks
+the actual socket peer, not forwarded headers. Discovery uses Hashstash-specific
+UDP queries to subnet broadcast addresses on port 7420 and unicast replies; it
+does not require Bonjour and is not an mDNS advertisement. Only Hashstash-aware
+clients discover it. TCP 7420 carries the existing UI, sync API and MCP routes.
+
+On Windows, startup automatically installs or validates firewall rules for the
+exact executable and ports. Rules allow inbound traffic from `LocalSubnet` on
+Private and Domain LAN/Wi-Fi networks, exclude the Public profile, and disable
+edge traversal. Creating or repairing rules needs Windows administrator consent;
+startup requests it through UAC once, then ordinary starts reuse the rules.
+If permission is denied or setup fails, LAN startup fails. The hub neither changes
+the network's trust category nor configures UPnP, NAT or router port forwarding.
+On other operating systems, administrators manage their firewall separately.
+
+Options (command-line values override environment defaults):
+
+| Setting | Option | Environment default |
+|---|---|---|
+| Listen address or resolvable hostname | `--host` | `HS_HUB_HOST`, otherwise `0.0.0.0` |
+| Advertised hostname | `--name` | `HS_HUB_NAME`, otherwise this computer's name |
+| HTTP/MCP port | `--port` | `HS_HUB_PORT`, otherwise `7420` |
+| UDP discovery port | `--discovery-port` | `HS_HUB_DISCOVERY_PORT`, otherwise `7420` |
+
+`--host 127.0.0.1` keeps the hub on this computer and disables discovery/firewall
+setup. `--no-discovery` disables advertisements. `--no-elevate` fails instead of
+showing UAC, for unattended services; provision rules beforehand with an elevated
+`hshub firewall`. `--no-firewall` leaves firewall setup to an administrator and
+retains the application subnet restriction. `--allow-remote` explicitly removes
+the HTTP subnet restriction for a separately configured remote deployment; it
+does not broaden the automatic Windows firewall rules or discovery scope.
+
+One hub process per machine uses the default UDP discovery port. For an additional
+process on the same machine, choose another HTTP and discovery port and scan it
+with `hs discover --discovery-port <port>`. Normal multi-project hosting needs only
+one process. Discovery waits 1500 ms by default (`--wait-ms`, range 100–10000).
+Guest Wi-Fi, client isolation, VLAN separation or blocked broadcasts can prevent
+discovery; an explicit URL remains usable wherever the network permits access.
+
+The project MCP address is `http://<host>:<port>/mcp/<project>`. Connecting there
+acts directly on the hub's project. For local edits/builds, clone the project and
+use `hs mcp` in the clone. Existing hub tokens and project keys still apply;
+advertisements convey no permission to read or change a project.
+
+Local-subnet checks cannot distinguish a LAN proxy from clients it forwards.
+Keep router forwarding, tunnels and reverse proxies to this hub disabled when
+the intended boundary is your home LAN.
+
 ## Editing and coordination
 
 1. Connect a local store to its hub. Open definitions with the local MCP tools or the VS Code extension.
@@ -37,6 +110,47 @@ hs delay --retest-in 240 --lock "calc/ops.py:add" --agent "<agent>" --project "<
 In each case the earlier change is not written over the newer text; the writer merges into the text as it is at its new checkout. With a hub, `hs_lock` also says when the hub has commits the store has not pulled (`hub_ahead`): pull first, then lock again.
 
 Import is for bringing external source into a store. Ordinary edits do not modify rendered files and import them back. C++ definitions, module glue, changed dependencies and affected callers are indexed incrementally. Rendering preserves timestamps for unchanged files, so normal build tools rebuild only what their dependency graph requires. A full reindex or render is an explicit repair operation.
+
+## Hub source browser
+
+Start at `/ui` to see the **Projects** list, then select a project to open its
+overview. The project tabs (**Source**, **Commits**, **Uncommitted**, **Tests**)
+show only that selected project. Its name stays visible above the page, the
+current tab is highlighted, and **All projects** returns to the project list.
+The list remains the entry point even when the hub hosts only one project.
+Commit history has its own `/ui/p/<project>/commits` address.
+
+Hub browsing uses a separate read-only SQLite WAL snapshot for each request,
+without the shared project write mutex. A slow page does not hold up other
+page reads or project writes; each page sees a consistent committed state.
+Page reads have a cooperative ten-second work budget. A timeout releases
+only that request's snapshot. Actions that save data still serialize writes.
+
+Commit counts are recorded change entries (definitions, files and metadata),
+not line counts. Red and green previews show removed and added lines with
+three unchanged context lines. Nested definitions have their own previews;
+parents display placeholders for them. The first 150 definition previews are
+listed initially; **Show all** reveals the rest. Previews with at least 400
+combined old/new lines start collapsed. Use the disclosure arrow to expand;
+the definition name opens full code at that commit (the parent for deletions).
+Very large individual diffs show an explicit preview-limit message. The Tests
+page shows 200 functions per page and supports a file/function prefix filter.
+
+Choose **Source** within a project. The folder tree and
+directory listing browse the project's stored files; they do not expose the
+server computer's filesystem. Direct links use
+`/ui/p/<project>/source?path=src/example.cpp`.
+
+Text files show line numbers and nested sections for stored definitions and
+fragments. Click the `[+]` / `[-]` control or the section header to expand or
+collapse it. Headers show the first nonblank source line, the region kind and
+its line range. **Collapse all** gives an outline; **Expand all** restores the
+full view. Native disclosure controls also work with keyboard navigation.
+
+Browsing is read-only and uses the same sign-in/access rules as the other hub
+pages. Binary and empty files have explicit placeholders. Text previews are
+limited to 1 MiB; larger files can be viewed in a local clone. Source and path
+text is escaped for display, including HTML and script content.
 
 ## VS Code
 

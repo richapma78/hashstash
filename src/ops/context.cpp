@@ -95,7 +95,7 @@ void remap_notes(Store& s, Namespace& ns, const std::string& lineage, const std:
   save_attach(s, ns, lineage, a);
 }
 
-nlohmann::json context_of(Repo& repo, const std::string& name, bool with_code) {
+nlohmann::json context_of(Repo& repo, const std::string& name, bool with_code, bool with_history) {
   IndexRow r = resolve_name(repo, name);
   Store& s = repo.store();
   Namespace ns = repo.work_ns();
@@ -123,7 +123,7 @@ nlohmann::json context_of(Repo& repo, const std::string& name, bool with_code) {
   j["callers"] = callers(repo, r.qname);
   j["callees"] = callees(repo, r.qname);
   try {
-    j["history"] = log(repo, 20, r.qname);
+    j["history"] = with_history ? log(repo, 20, r.qname) : nlohmann::json::array();
   } catch (...) {
     j["history"] = nlohmann::json::array();
   }

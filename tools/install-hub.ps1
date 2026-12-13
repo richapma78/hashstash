@@ -6,7 +6,7 @@
 #
 # The hub runs from copies of hshub.exe / hs.exe in <HubDir>\bin, so rebuilding
 # hashstash never needs it stopped. Its data lives in <HubDir>\data and is kept
-# when updating. Pages: http://localhost:7420/ui (this machine only by default).
+# when updating. LAN discovery and LocalSubnet firewall rules are enabled on start.
 param(
   [string]$HubDir = "C:\Projects\hashstash-hub",
   [switch]$NoStart
