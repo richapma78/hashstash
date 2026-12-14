@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "ops/cleanup.h"
 #include "ops/locks.h"
 #include "ops/review.h"
 #include "ops/tests.h"
@@ -82,7 +83,9 @@ class HttpTransport : public HubTransport {
 
 HubTransport* g_lock_override = nullptr;
 
-std::vector<Hash> local_reachable(const Store& s, const Hash& root, const std::unordered_set<Hash>& stop) {
+// absent: objects on the way that this store doesn't have (deleted on purpose, or lost).
+std::vector<Hash> local_reachable(const Store& s, const Hash& root, const std::unordered_set<Hash>& stop,
+                                  std::vector<Hash>* absent = nullptr) {
   std::vector<Hash> out;
   std::unordered_set<Hash> seen;
   std::deque<Hash> q{root};
@@ -91,7 +94,10 @@ std::vector<Hash> local_reachable(const Store& s, const Hash& root, const std::u
     q.pop_front();
     if (!seen.insert(h).second || stop.count(h)) continue;
     auto o = s.get(h);
-    if (!o) continue;
+    if (!o) {
+      if (absent) absent->push_back(h);
+      continue;
+    }
     out.push_back(h);
     for (auto& r : object_refs(*o)) q.push_back(r);
   }
@@ -281,7 +287,26 @@ json push(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
   // Objects the hub lacks: everything reachable from our head, minus the
   // history it already has, filtered by asking.
   auto known = local_ancestors(s, theirs);
-  auto candidates = local_reachable(s, *head, known);
+  std::vector<Hash> absent;
+  auto candidates = local_reachable(s, *head, known, &absent);
+  if (!absent.empty()) {
+    // Objects of this history deleted here: fine if the hub has them, or deleted them too.
+    json res = hub.call("missing", {{"hashes", json(std::vector<Hash>(absent.begin(), absent.begin() + std::min<size_t>(absent.size(), 2000)))}});
+    std::unordered_set<Hash> gone_there;
+    for (auto& h : res.value("purged", json::array())) gone_there.insert(h.get<std::string>());
+    std::vector<Hash> lacking;
+    for (auto& h : res["missing"])
+      if (!gone_there.count(h.get<std::string>())) lacking.push_back(h);
+    if (!lacking.empty()) {
+      Hash h = lacking[0];
+      auto t = s.tombstone(h);
+      throw std::runtime_error("push: " + std::to_string(lacking.size()) + " object(s) of this history are not "
+                               "here, and the hub doesn't have them either, e.g. #" + short_hash(h) +
+                               (t ? ", which was " + t->describe() + ". Run the same cleanup on the hub first (hs_cleanup "
+                                                                      "there), then push"
+                                  : " (missing from this store)"));
+    }
+  }
   std::vector<Hash> missing;
   for (size_t i = 0; i < candidates.size(); i += 2000) {
     json batch(std::vector<Hash>(candidates.begin() + i, candidates.begin() + std::min(candidates.size(), i + 2000)));
@@ -371,7 +396,23 @@ json pull(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
         for (auto& c : local_ancestors(s, head)) complete.insert(c);
   json have = json::array();
   for (auto& c : complete) have.push_back(c);
-  json reach = hub.call("reachable", {{"from", theirs}, {"have", have}})["hashes"];
+  // While objects arrive before the refs that lead to them, they look
+  // unreferenced: this marker keeps hs cleanup from taking them meanwhile.
+  std::string marker = "inflight/" + new_uuid().substr(0, 12);
+  s.set_ref(marker, std::to_string(now_seconds()));
+  struct Unmark {
+    Store& s;
+    std::string name;
+    ~Unmark() {
+      try {
+        s.delete_ref(name);
+      } catch (...) {
+      }
+    }
+  } unmark{s, marker};
+  json reached = hub.call("reachable", {{"from", theirs}, {"have", have}});
+  json reach = reached["hashes"];
+  if (reached.contains("purged")) out["purged_on_hub"] = record_hub_tombstones(repo, remote, reached["purged"]);
   std::vector<Hash> want;
   for (auto& h : reach)
     if (!s.has(h)) want.push_back(h);

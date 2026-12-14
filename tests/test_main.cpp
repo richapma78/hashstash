@@ -32,6 +32,7 @@
 #include "ops/review.h"
 #include "ops/scope.h"
 #include "ops/diff.h"
+#include "ops/cleanup.h"
 
 using namespace hs;
 
@@ -3059,6 +3060,344 @@ TEST(hub_locks_per_project) {
     CHECK(starts_with(pl["result"].get<std::string>(), "fast-forward"));
     CHECK(b->work_ns_hash() == a->work_ns_hash());
     CHECK(render_def(b->store(), resolve_name(*b, "cube").hash) == "def cube(a):\n    return a * a * a\n");
+    set_lock_transport_override(nullptr);
+  }
+  fs::remove_all(dir);
+}
+
+// [import] ignore: a multi-line list with an exception; folder imports skip,
+// and every way of writing a file into the store refuses, what it names.
+TEST(import_ignore_is_enforced_everywhere) {
+  fs::path dir = temp_dir("import_ignore");
+  {
+    Repo::init(dir / "p", "ig");
+    std::string cfg = read_file(dir / "p/.hs/config.toml");
+    cfg.replace(cfg.find("[import]"), 8,
+                "[import]\nignore = [\n  \"*.npz\",        # arrays\n  \"out/**\",\n  \"!out/**/*.md\",\n]\n");
+    write_file(dir / "p/.hs/config.toml", cfg);
+    auto r = Repo::open(dir / "p");
+    r->set_agent("importer");
+    CHECK(r->config().ignore.size() == 3);
+    CHECK(import_ignored(r->config(), "a/b/x.npz") == "*.npz");
+    CHECK(import_ignored(r->config(), "x.npz") == "*.npz");
+    CHECK(import_ignored(r->config(), "out/run1/data.bin") == "out/**");
+    CHECK(import_ignored(r->config(), "out/run1/notes.md").empty());
+    CHECK(import_ignored(r->config(), "src/x.py").empty());
+    CHECK(import_ignored(r->config(), "layout/out.txt").empty());
+
+    fs::path src = dir / "src";
+    write_file(src / "calc.py", "def f():\n    return 1\n");
+    write_file(src / "w.npz", "x");
+    write_file(src / "out/r/data.bin", "y");
+    write_file(src / "out/r/notes.md", "# notes\n");
+    import_path(*r, src);
+    Namespace ns = r->work_ns();
+    CHECK(ns.files.count("calc.py") && ns.files.count("out/r/notes.md"));
+    CHECK(!ns.files.count("w.npz") && !ns.files.count("out/r/data.bin"));
+    // With a prefix the patterns match the stored path.
+    write_file(dir / "lone/a.txt", "a");
+    import_path(*r, dir / "lone", "out");
+    CHECK(!r->work_ns().files.count("out/a.txt"));
+    // A single file that a pattern names is refused.
+    CHECK(throws([&] { import_path(*r, src / "w.npz"); }));
+
+    McpServer mcp(*r);
+    Hash before = r->work_ns_hash();
+    auto one = tool_call(mcp, "hs_import_file", {{"file", "data/x.npz"}, {"base", ""}, {"encoding", "base64"},
+                                                 {"content", base64_encode("abc")}, {"reason", "t"}});
+    CHECK(one.error && one.says("[import] ignore") && one.says("*.npz"));
+    auto batch = tool_call(mcp, "hs_import_files",
+                           {{"files", json::array({{{"file", "ok.py"}, {"base", ""}, {"encoding", "utf8"}, {"content", "x = 1\n"}},
+                                                   {{"file", "y.npz"}, {"base", ""}, {"encoding", "base64"}, {"content", base64_encode("b")}}})},
+                            {"reason", "t"}});
+    CHECK(batch.error && batch.says("y.npz") && batch.says("nothing imported"));
+    CHECK(r->work_ns_hash() == before && !r->work_ns().files.count("ok.py"));
+    auto blob = tool_call(mcp, "hs_write_blob", {{"file", "out/r/log.txt"}, {"original", ""}, {"code", "x"}, {"reason", "t"}});
+    CHECK(blob.error && blob.says("out/**"));
+    auto md = tool_call(mcp, "hs_write_blob", {{"file", "out/r/more.md"}, {"original", ""}, {"code", "x"}, {"reason", "t"}});
+    CHECK(!md.error && r->work_ns().files.count("out/r/more.md"));
+    auto code = tool_call(mcp, "hs_add_def", {{"file", "out/gen.py"}, {"code", "def g():\n    pass\n"}, {"reason", "t"}});
+    CHECK(code.says("[import] ignore") && !r->work_ns().files.count("out/gen.py"));
+  }
+  fs::remove_all(dir);
+}
+
+static Hash file_hash(Repo& r, const std::string& path) { return r.work_ns().files.at(path).hash; }
+
+// Purge: old versions of matching files go, with a record of who, when and
+// why; the current version, and the same bytes under another path, stay.
+TEST(cleanup_purges_old_versions_and_keeps_current) {
+  fs::path dir = temp_dir("cleanup_purge");
+  {
+    auto r = Repo::init(dir / "p", "c");
+    r->set_agent("cleaner");
+    Store& s = r->store();
+    fs::path src = dir / "src";
+    write_file(src / "calc.py", "def add(a, b):\n    return a + b\n");
+    write_file(src / "keep.bin", std::string("same\0", 5));
+    write_file(src / "run/copy.bin", std::string("same\0", 5));  // the same bytes under a matching path
+    write_file(src / "run/out.bin", std::string("v1\0", 3));
+    import_path(*r, src);
+    commit(*r, "first");
+    Hash v1 = file_hash(*r, "run/out.bin"), same = file_hash(*r, "keep.bin");
+    write_file(src / "run/out.bin", std::string("v2\0", 3));
+    import_path(*r, src);
+    commit(*r, "second");
+    Hash v2 = file_hash(*r, "run/out.bin");
+    write_file(src / "run/out.bin", std::string("v3\0", 3));
+    import_path(*r, src);
+    commit(*r, "third");
+    Hash v3 = file_hash(*r, "run/out.bin");
+
+    CleanupRequest q;
+    q.paths = {"run/**"};
+    q.unreachable = false;
+    json plan = cleanup_plan(*r, q);
+    CHECK(plan["purge"]["objects"] == 2);
+    CHECK(plan["purge"]["still_present"]["count"] == 2);
+    CHECK(plan["purge"]["history_steps"].get<int>() >= 2);
+    CHECK(throws([&] { cleanup_apply(*r, q, plan["confirm"]); }));  // no reason
+    q.reason = "drop old run outputs";
+    CHECK(throws([&] { cleanup_apply(*r, q, "000000000000"); }));  // not the plan's token
+    CleanupRequest other = q;
+    other.unreachable = true;
+    CHECK(throws([&] { cleanup_apply(*r, other, plan["confirm"]); }));  // other options: another plan
+    json done = cleanup_apply(*r, q, plan["confirm"]);
+    CHECK(done["deleted"] == 2 && done["action"] == "purge");
+    CHECK(!s.has(v1) && !s.has(v2) && s.has(v3) && s.has(same));
+    auto t = s.tombstone(v1);
+    CHECK(t && t->kind == "blob" && t->reason == "drop old run outputs" && t->action == "purge");
+    std::string msg;
+    try {
+      s.must_get(v1);
+    } catch (const PurgedObject& e) {
+      msg = e.what();
+    }
+    CHECK(msg.find("deleted by cleaner") != std::string::npos && msg.find("drop old run outputs") != std::string::npos);
+    CHECK(throws([&] { cleanup_apply(*r, q, plan["confirm"]); }));  // done: the plan is different now
+
+    json recs = deletion_records(s);
+    CHECK(recs.size() == 1 && recs[0]["status"] == "done" && recs[0]["objects"] == 2);
+    CHECK(recs[0]["actor"]["name"] == "cleaner" && recs[0]["actor"]["method"] == "declared" &&
+          recs[0]["actor"]["verified"] == false);
+    CHECK(recs[0]["reason"] == "drop old run outputs" && recs[0]["scope"]["paths"][0] == "run/**");
+    bool logged = false;
+    for (auto& e : history(*r, 5))
+      if (e.step == "cleanup" && e.message.find("cleaner") != std::string::npos) logged = true;
+    CHECK(logged);
+
+    // The first commit still renders, without the deleted content; the current state renders whole.
+    Commit c3 = load_commit(s, *r->head_commit());
+    Hash c1 = load_commit(s, c3.parents[0]).parents[0];
+    RenderResult old = render_to(*r, dir / "old", load_commit(s, c1).ns);
+    CHECK(old.purged == 1 && old.purged_paths.size() == 1 && old.purged_paths[0] == "run/out.bin");
+    CHECK(fs::exists(dir / "old/calc.py") && read_file(dir / "old/run/copy.bin") == std::string("same\0", 5));
+    CHECK(!fs::exists(dir / "old/run/out.bin"));
+    RenderResult now = render_to(*r, dir / "now");
+    CHECK(now.purged == 0 && read_file(dir / "now/run/out.bin") == std::string("v3\0", 3));
+    CHECK(!flatten(s, load_commit(s, c1).ns.empty() ? Namespace{} : load_namespace(s, load_commit(s, c1).ns)).empty());
+  }
+  fs::remove_all(dir);
+}
+
+// Unreachable objects go; the authority decides who may; a pull in progress
+// holds a cleanup off.
+TEST(cleanup_unreachable_and_who_may) {
+  fs::path dir = temp_dir("cleanup_gc");
+  {
+    Repo::init(dir / "p", "g");
+    std::string cfg = read_file(dir / "p/.hs/config.toml");
+    cfg.replace(cfg.find("keep = 500"), 10, "keep = 2  ");
+    write_file(dir / "p/.hs/config.toml", cfg);
+    auto r = Repo::open(dir / "p");
+    r->set_agent("gc-agent");
+    Store& s = r->store();
+    write_file(dir / "src/calc.py", "def add(a, b):\n    return a + b\n");
+    import_path(*r, dir / "src");
+    commit(*r, "code");
+    write_file(dir / "big/huge.bin", std::string(5000, '\0'));
+    import_path(*r, dir / "big", "scratch");
+    Hash huge = file_hash(*r, "scratch/huge.bin");
+    remove_files(*r, {"scratch"});
+    for (int i = 0; i < 3; ++i) {
+      write_file(dir / "more/n.txt", "step " + std::to_string(i));
+      import_path(*r, dir / "more");
+    }
+    // The step that held huge.bin is no longer in the history: nothing retains it.
+    CleanupRequest q;
+    json plan = cleanup_plan(*r, q);
+    CHECK(plan["unreachable"]["objects"].get<long long>() >= 1 && plan["unreachable"]["by_kind"]["blob"].get<long long>() >= 1);
+    CHECK(plan["purge"]["objects"] == 0);
+    q.reason = "drop leftovers";
+
+    // Who may: a local store lets anyone (the record says the name was only declared) ...
+    CHECK(local_authority().refusal(*r, r->actor(), "cleanup").empty());
+    // ... a hub wants an orchestrator, checked.
+    CHECK(!hub_authority().refusal(*r, Actor::declared("anyone"), "cleanup").empty());
+    Actor worker, orch;
+    worker.name = "FEAT-1", worker.method = "access_key", worker.verified = true, worker.role = "worker", worker.key_id = "k1";
+    orch.name = "ork", orch.method = "access_key", orch.verified = true, orch.role = "orchestrator", orch.key_id = "k2";
+    CHECK(!hub_authority().refusal(*r, worker, "cleanup").empty());
+    CHECK(hub_authority().refusal(*r, orch, "cleanup").empty());
+    r->set_authority(&hub_authority());
+    CHECK(throws([&] { cleanup_apply(*r, q, plan["confirm"]); }));
+    CHECK(deletion_records(s).empty());
+    r->set_authority(nullptr);
+
+    // A pull storing objects holds it off.
+    s.set_ref("inflight/test", std::to_string(now_seconds()));
+    CHECK(throws([&] { cleanup_apply(*r, q, plan["confirm"]); }));
+    s.delete_ref("inflight/test");
+
+    r->set_actor(orch);
+    json done = cleanup_apply(*r, q, plan["confirm"]);
+    CHECK(done["action"] == "gc" && done["deleted"].get<long long>() >= 1 && !s.has(huge));
+    CHECK(s.tombstone(huge).has_value());
+    json recs = deletion_records(s);
+    CHECK(recs[0]["actor"]["verified"] == true && recs[0]["actor"]["role"] == "orchestrator" && recs[0]["actor"]["key"] == "k2");
+    // Everything retained is still whole.
+    RenderResult now = render_to(*r, dir / "now");
+    CHECK(now.purged == 0 && fs::exists(dir / "now/calc.py") && fs::exists(dir / "now/n.txt"));
+    for (auto& e : history(*r, 10)) CHECK(e.ns.empty() || s.has(e.ns));
+    // Recording the cleanup is itself a step: with keep = 2 it pushes the oldest
+    // step out, whose state is unreachable from then on. A second run takes that,
+    // and then nothing is left over.
+    json plan2 = cleanup_plan(*r, CleanupRequest{});
+    CleanupRequest q2;
+    q2.reason = "again";
+    cleanup_apply(*r, q2, plan2["confirm"]);
+    CHECK(cleanup_plan(*r, CleanupRequest{})["unreachable"]["objects"] == 0);
+    CHECK(deletion_records(s).size() == 2);
+
+    // A setting that isn't one refuses rather than guessing.
+    std::string c2 = read_file(dir / "p/.hs/config.toml");
+    write_file(dir / "p/.hs/config.toml", c2 + "\n[cleanup]\nwho = \"everyone\"\n");
+    auto r2 = Repo::open(dir / "p");
+    CHECK(r2->config().cleanup_who == "everyone");
+    CHECK(!local_authority().refusal(*r2, orch, "cleanup").empty());
+  }
+  fs::remove_all(dir);
+}
+
+// On a hub: the hub's authority, its deletion records over the API, clients
+// learning of the deletions on a pull, and pushes around deleted history.
+TEST(hub_cleanup_reaches_clients) {
+  fs::path dir = temp_dir("hub_cleanup");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    HubService svc(*backend);
+    svc.handle("demo", "create", {});
+    InProcessHub hub(svc, "demo");
+    set_lock_transport_override(&hub);
+
+    auto a = Repo::init(dir / "a", "demo");
+    a->set_agent("agent-a");
+    set_remote(*a, "origin", "http://unused/demo");
+    fs::path src = dir / "src";
+    write_file(src / "calc.py", "def add(a, b):\n    return a + b\n");
+    write_file(src / "data/r.bin", std::string("r1\0", 3));
+    import_path(*a, src);
+    commit(*a, "one");
+    Hash v1 = file_hash(*a, "data/r.bin");
+    mark_verified(*a);
+    push(*a, hub);
+    write_file(src / "data/r.bin", std::string("r2\0", 3));
+    import_path(*a, src);
+    commit(*a, "two");
+    Hash v2 = file_hash(*a, "data/r.bin");
+    mark_verified(*a);
+    push(*a, hub);
+    remove_files(*a, {"data"});
+    commit(*a, "three: no data");
+    mark_verified(*a);
+    push(*a, hub);
+
+    Workspace* ws = svc.workspace("demo");
+    auto own = ws->connect("hub-console");
+    CHECK(own.has_value());
+    Repo& h = *own->repo;
+    h.set_authority(&hub_authority());
+    CleanupRequest q;
+    q.paths = {"data/**"};
+    q.unreachable = false;
+    q.reason = "binaries do not belong in the store";
+    json plan = cleanup_plan(h, q);
+    CHECK(plan["purge"]["objects"] == 2);
+    h.set_actor(Actor::declared("someone"));
+    CHECK(throws([&] { cleanup_apply(h, q, plan["confirm"]); }));
+    Actor orch;
+    orch.name = "ork", orch.method = "access_key", orch.verified = true, orch.role = "orchestrator", orch.key_id = "k9";
+    orch.issued_by = "user:admin";
+    h.set_actor(orch);
+    CHECK(cleanup_apply(h, q, plan["confirm"])["deleted"] == 2);
+    json d = svc.handle("demo", "deletions", {});
+    CHECK(d["deletions"].size() == 1 && d["deletions"][0]["actor"]["name"] == "ork" &&
+          d["deletions"][0]["actor"]["issued_by"] == "user:admin");
+
+    // A fresh clone learns what the hub deleted, and by whom.
+    auto b = Repo::init(dir / "b", "demo");
+    b->set_agent("agent-b");
+    set_remote(*b, "origin", "http://unused/demo");
+    json pr = pull(*b, hub);
+    CHECK(pr["purged_on_hub"] == 2);
+    auto t = b->store().tombstone(v1);
+    CHECK(t && t->action == "hub" && t->describe().find("ork") != std::string::npos);
+    CHECK(b->store().tombstone(v2).has_value() && b->store().refs_with_prefix("inflight/").empty());
+    json brecs = deletion_records(b->store());
+    CHECK(brecs.size() == 1 && brecs[0]["action"] == "hub" && brecs[0]["actor"]["name"] == "ork" && brecs[0]["objects"] == 2);
+    Commit head = load_commit(b->store(), *b->head_commit());
+    Hash first = load_commit(b->store(), head.parents[0]).parents[0];
+    CHECK(render_to(*b, dir / "b-old", load_commit(b->store(), first).ns).purged == 1);
+    CHECK(fs::exists(dir / "b-old/calc.py"));
+
+    // Both clients still push: their new commits never need what the hub deleted.
+    write_file(src / "calc.py", "def add(a, b):\n    return b + a\n");
+    import_path(*a, src);
+    commit(*a, "four");
+    mark_verified(*a);
+    CHECK(!throws([&] { push(*a, hub); }));
+    CHECK(!throws([&] { pull(*b, hub); }));
+
+    // A new state with bytes the hub deleted: the client still has them and
+    // uploads them again, so the hub's state is whole.
+    write_file(src / "data/r.bin", std::string("r1\0", 3));
+    import_path(*a, src);
+    CHECK(file_hash(*a, "data/r.bin") == v1);
+    commit(*a, "five: r1 again");
+    mark_verified(*a);
+    CHECK(!throws([&] { push(*a, hub); }));
+    auto e = Repo::init(dir / "e", "demo");
+    e->set_agent("agent-e");
+    set_remote(*e, "origin", "http://unused/demo");
+    pull(*e, hub);
+    CHECK(e->store().has(v1) && render_to(*e, dir / "d-now").purged == 0);
+    CHECK(read_file(dir / "d-now/data/r.bin") == std::string("r1\0", 3));
+
+    // History deleted here and never pushed can't be pushed: the hub lacks it.
+    svc.handle("demo2", "create", {});
+    InProcessHub hub2(svc, "demo2");
+    auto c = Repo::init(dir / "c", "demo2");
+    c->set_agent("agent-c");
+    set_remote(*c, "origin", "http://unused/demo2");
+    write_file(dir / "csrc/data/x.bin", std::string("x\0", 2));
+    write_file(dir / "csrc/calc.py", "def add(a, b):\n    return a + b\n");
+    import_path(*c, dir / "csrc");
+    commit(*c, "with data");
+    remove_files(*c, {"data"});
+    commit(*c, "without");
+    CleanupRequest cq;
+    cq.paths = {"data/**"};
+    cq.unreachable = false;
+    cq.reason = "local only";
+    cleanup_apply(*c, cq, cleanup_plan(*c, cq)["confirm"]);
+    mark_verified(*c);
+    std::string why;
+    try {
+      push(*c, hub2);
+    } catch (std::exception& e) {
+      why = e.what();
+    }
+    CHECK(why.find("deleted by agent-c") != std::string::npos && why.find("on the hub first") != std::string::npos);
     set_lock_transport_override(nullptr);
   }
   fs::remove_all(dir);

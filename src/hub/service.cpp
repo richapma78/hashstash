@@ -29,7 +29,8 @@ Object must(ObjectSource& p, const Hash& h) {
 }
 
 // Every object reachable from root that the hub lacks. Stops descending at
-// commits in stop (history the hub already holds completely).
+// commits in stop (history the hub already holds completely). An object the
+// hub deleted on purpose (ops/cleanup.h) is not missing: it is gone, on record.
 std::vector<Hash> missing_closure(ObjectSource& p, const Hash& root, const std::unordered_set<Hash>& stop) {
   std::vector<Hash> missing;
   std::unordered_set<Hash> seen;
@@ -40,7 +41,7 @@ std::vector<Hash> missing_closure(ObjectSource& p, const Hash& root, const std::
     if (!seen.insert(h).second || stop.count(h)) continue;
     auto o = p.get(h);
     if (!o) {
-      missing.push_back(h);
+      if (p.tombstone(h).is_null()) missing.push_back(h);
       continue;
     }
     for (auto& r : object_refs(*o)) q.push_back(r);
@@ -179,14 +180,22 @@ std::string commit_ns(ObjectSource& p, const Hash& c) {
 // Operations that only read objects and the records keyed by them: what a
 // clone or pull asks for, batch after batch. They run on a read-only view of
 // the project, without its lock (see HubService::handle_op).
-const std::set<std::string> kObjectReads = {"missing", "get_objects", "reachable", "verification", "reviews"};
+const std::set<std::string> kObjectReads = {"missing", "get_objects", "reachable", "verification", "reviews",
+                                            "deletions"};
 
 json object_read(ObjectSource& p, const std::string& op, const json& req) {
   if (op == "missing") {
-    json out = json::array();
+    // A client that still has an object deleted here uploads it again (the
+    // states it pushes must be whole); purged says which were deleted on purpose.
+    json out = json::array(), purged = json::array();
     for (auto& h : req.at("hashes"))
-      if (!p.has(h)) out.push_back(h);
-    return {{"missing", out}};
+      if (!p.has(h)) {
+        out.push_back(h);
+        if (!p.tombstone(h).is_null()) purged.push_back(h);
+      }
+    json res = {{"missing", out}};
+    if (!purged.empty()) res["purged"] = purged;
+    return res;
   }
   if (op == "get_objects") {
     json out = json::array();
@@ -200,6 +209,7 @@ json object_read(ObjectSource& p, const std::string& op, const json& req) {
     std::unordered_set<Hash> have;
     for (auto& h : req.value("have", json::array())) have.insert(h);
     std::vector<Hash> out;
+    json purged = json::array();  // deleted here on purpose: the client records who deleted them, and why
     std::unordered_set<Hash> seen;
     std::deque<Hash> q{req.at("from").get<std::string>()};
     while (!q.empty()) {
@@ -207,11 +217,21 @@ json object_read(ObjectSource& p, const std::string& op, const json& req) {
       q.pop_front();
       if (!seen.insert(h).second || have.count(h)) continue;
       auto o = p.get(h);
-      if (!o) continue;
+      if (!o) {
+        json t = p.tombstone(h);
+        if (!t.is_null()) purged.push_back(t);
+        continue;
+      }
       out.push_back(h);
       for (auto& r : object_refs(*o)) q.push_back(r);
     }
-    return {{"hashes", out}};
+    json res = {{"hashes", out}};
+    if (!purged.empty()) res["purged"] = purged;
+    return res;
+  }
+  if (op == "deletions") {
+    json q = req.is_object() ? req : json::object();
+    return {{"deletions", p.deletions(q.value("after", 0LL), q.value("limit", 50))}};
   }
   if (op == "reviews") return p.reviews_after(req.value("after", 0LL));
   if (op == "verification") {

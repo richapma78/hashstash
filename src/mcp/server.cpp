@@ -6,6 +6,7 @@
 #include <string>
 #include <thread>
 
+#include "ops/cleanup.h"
 #include "ops/context.h"
 #include "ops/diff.h"
 #include "ops/edit.h"
@@ -73,6 +74,21 @@ json tool(const char* name, const char* desc, json props = json::object(),
 }
 
 json str_array(const char* desc) { return {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", desc}}; }
+
+// hs_cleanup_plan and hs_cleanup take the same selection; hs_cleanup adds the rest.
+json cleanup_props(bool apply) {
+  json p = {{"paths", str_array("Purge: patterns of stored paths whose old versions to delete, e.g. \"*.npz\", "
+                                 "\"artifacts/**\", \"!artifacts/**/*.md\" (.gitignore rules)")},
+            {"import_ignore", prop("boolean", "Purge: also everything the [import] ignore patterns name")},
+            {"unreachable", prop("boolean", "Include objects nothing retained refers to (default true)")}};
+  if (!apply) p["sizes"] = prop("boolean", "Measure the bytes (reads every object it would delete; slow on a large store)");
+  if (apply) {
+    p["confirm"] = prop("string", "The confirm token of the plan made with the same options");
+    p["reason"] = prop("string", "Why: kept with the deletion record");
+    p["compact"] = prop("boolean", "Shrink the store file afterwards (VACUUM; holds the store while it runs)");
+  }
+  return p;
+}
 
 json size_and_test_warnings(const EditOutcome& o) {
   json w = json::array();
@@ -443,11 +459,45 @@ json McpServer::tool_list() {
             {"reason", prop("string", "Why it stays out of git (add)")}}),
       tool("hs_publish", "Render the branch into the configured git working copy, commit and push it to git.",
            {{"branch", prop("string", "Branch (default: current)")}}),
+      tool("hs_cleanup_plan",
+           "What a cleanup would delete from stored history, without deleting anything: old versions of files "
+           "matching path patterns (purge; .gitignore rules, a later \"!pattern\" exempts) and objects nothing "
+           "retained refers to any more (unreachable). Files in a current state (branch head, working state) keep "
+           "their current version. Returns a confirm token for hs_cleanup.",
+           cleanup_props(false)),
+      tool("hs_cleanup",
+           "Delete what hs_cleanup_plan reported, on the record. Needs that plan's confirm token (refused if "
+           "anything changed since, or the options differ) and a reason. Who ran it, how that identity was "
+           "established (declared name or checked access key), when and why are recorded, with a tombstone for "
+           "every deleted object (hs_deletions). On a hub it needs an orchestrator key unless the hub project's "
+           "[cleanup] who says otherwise.",
+           cleanup_props(true), {"confirm", "reason"}),
+      tool("hs_deletions",
+           "Deletion records: what was deleted from stored history, by whom (and whether that identity was "
+           "verified), when and why.",
+           {{"after", prop("integer", "Only records with a higher id")},
+            {"limit", prop("integer", "How many, newest first (default 50, at most 1000)")}}),
   });
 }
 
 json McpServer::call_tool(const std::string& t, const json& a) {
   Repo& r = repo_;
+  if (t == "hs_cleanup_plan" || t == "hs_cleanup") {
+    CleanupRequest q;
+    if (a.contains("paths")) {
+      if (a["paths"].is_string()) q.paths.push_back(a["paths"]);
+      else
+        for (auto& p : a["paths"]) q.paths.push_back(p.get<std::string>());
+    }
+    q.import_ignore = a.value("import_ignore", false);
+    q.unreachable = a.value("unreachable", true);
+    q.sizes = a.value("sizes", false);
+    q.compact = a.value("compact", false);
+    q.reason = a.value("reason", "");
+    if (t == "hs_cleanup_plan") return cleanup_plan(r, q);
+    return cleanup_apply(r, q, need_str(a, "confirm"));
+  }
+  if (t == "hs_deletions") return {{"deletions", deletion_records(r.store(), a.value("after", 0LL), a.value("limit", 50))}};
   auto qn = [&](const char* key = "name") { return resolve_name(r, need_str(a, key)).qname; };
   if (t == "hs_diagnostics") return {{"directory",to_generic(r.hs_dir()/"logs")},{"events",recent_logs(r.hs_dir()/"logs",a.value("limit",50))}};
   if (t == "hs_state") return {{"namespace",r.work_ns_hash()},{"head",r.head_commit().value_or("")},{"branch",r.branch()},{"agent",r.agent()}};

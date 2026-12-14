@@ -289,6 +289,102 @@ are kept per branch.
 Commits require a description of what changed (`-m`), and each commit also stores a
 generated per-definition change list.
 
+## 5g. What is stored, and deleting it on the record
+
+The store is for source. Paths that are not source are kept out by `[import] ignore`
+in `.hs/config.toml`: patterns that work like `.gitignore` (no slash: any depth; a
+folder: everything in it; `**` across folders; a later `!pattern` brings matching paths
+back), and the list may span lines:
+
+```toml
+[import]
+ignore = [
+  "*.npz", "*.bin",
+  "artifacts/**",
+  "!artifacts/**/*.md",
+]
+```
+
+Every way a file gets into the store checks it: folder imports skip matching paths,
+and a single-file import, the MCP tools `hs_import_file`, `hs_import_files` (the whole
+batch is refused and the matching files are named), `hs_write_blob` and `hs_add_def` (a
+new file) refuse with the pattern that matched. Patterns match the stored path, so a
+`--prefix` counts.
+
+Ignoring a path stops new content. Content stored before stays in history until it is
+deleted, and deleting stored history is never silent:
+
+* `hs cleanup` (MCP `hs_cleanup_plan`) reports what would go, and deletes nothing:
+  * **purge**: old versions of files matching `--path` patterns, or the `[import] ignore`
+    patterns with `--import-ignore`;
+  * **unreachable**: objects that no ref, commit, retained history step or other
+    retained object refers to any more, such as states pushed out of `[history] keep`.
+
+  Files in a current state (a branch head, a working state, a remote head) keep their
+  current version. They are listed as still present: remove them the ordinary way
+  (`hs rm --file`), commit and push, then plan again.
+* The plan ends with a confirm token, a hash of exactly what it would delete.
+  `hs cleanup apply --confirm <token> -m "why"` (MCP `hs_cleanup` with `confirm` and
+  `reason`) plans again and refuses if anything differs: other options, or a store that
+  changed since. It also refuses while a pull is storing objects (an `inflight/` ref
+  younger than an hour), because those objects are unreferenced until the pull sets
+  its refs.
+* **The record.** `deletion_log` gets a row before anything is deleted, with:
+  * the time and the action (`purge`, `gc` or both);
+  * who ran it, and how that identity was established (see Actors below);
+  * the reason and the options;
+  * when it finishes: the status, the object count, the bytes freed and a sample of the
+    paths.
+
+  A lifecycle step `cleanup` names it in `hs history`. Each deleted object leaves a
+  tombstone (`purged`: hash, kind, deletion id).
+* **Deleting.** Objects go in batches of 64, one transaction per batch, and the plan is
+  made again whenever refs or history change meanwhile, so anything a concurrent
+  writer starts using is kept. The space is reused inside the store file; `--compact`
+  also runs `VACUUM`, which holds the store while it runs.
+* **After.**
+  * Reading a deleted object says who deleted it, when and why, instead of reporting a
+    corrupt store.
+  * Rendering an old state skips the deleted file's content and leaves any copy on disk
+    alone (`purged_paths`).
+  * `hs deletions` (MCP `hs_deletions`, the hub read `deletions`) lists the records.
+* **On a hub.**
+  * The hub's `missing` and `reachable` reads count a tombstoned object as gone on
+    purpose, not missing.
+  * A pull records the hub's tombstones locally, as deletions with action `hub` that
+    carry the hub's actor and reason.
+  * A push whose history needs objects deleted locally and absent from the hub is
+    refused, with that deletion named: clean up the hub first.
+  * A pull does not reach into a client's own store: a client keeps what it already
+    has until it runs its own cleanup.
+
+### Actors and authority (where certificate authentication goes)
+
+Whoever does something that is recorded is an `Actor` (`ops/identity.h`): a name, and
+how that name was established (`method`), whether that was verified, and the role, key
+id and issuer if any. The methods are:
+
+* `declared`: `HS_AGENT` or the MCP session name. It is recorded, but nothing checked
+  it.
+* `access_key`: the hub checked an `X-HS-Key`. Locally, `hs` learns it from the hub's
+  `whoami`; on the hub, `actor_for_request` builds it from the `Principal`.
+* `hub_console`: run on the hub machine (`hshub cleanup ... --by <name>`). That machine
+  is the root of trust.
+
+Whether an actor may do something is an `Authority`'s decision. Locally the default
+is `[cleanup] who = "anyone"`. Every store's own `.hs` folder can be written by whoever
+runs on the machine, so a check there would be pretence; the record still says the name
+was only declared. A hub uses `orchestrator`: a verified orchestrator or person key, or
+the hub console. `key` accepts any verified key. A value that is none of these refuses.
+
+Certificate authentication (client certificates checked against a trust store, mutual
+TLS on the MCP and sync endpoints) is planned and not built. When it is, it fills the
+same `Actor`: method `certificate`, the subject and fingerprint in `detail`, `verified`
+once the trust store accepts the chain. It is read where `actor_for_request` reads keys
+today (`src/server/main.cpp`), and the client side goes beside `apply_access_key`. The
+authorities, the deletion records and the tools need no change. A stricter rule
+("certificate") is one more case in `decide`.
+
 ## 5d. Comment regions and context
 
 Comments about what code does are stored **beside** the code, not in its text:
@@ -722,6 +818,11 @@ hs pull [remote]                 fast-forward pull; brings hub locks down
 hs publish [branch]              render and commit to the [publish] git repository
 hs gitignore [list] / add <pattern> --reason ... / remove <pattern>
                                  paths kept in hashstash but never published to git
+hs cleanup [plan] [--path globs] [--import-ignore] [--no-unreachable] [--sizes]
+                                 what a cleanup would delete from stored history
+hs cleanup apply --confirm <token> -m <why> [same options] [--compact]
+                                 delete exactly that, on the record (5g)
+hs deletions [-n N]              who deleted what, when, why and how they were identified
 
 Later milestones:
 hs branch / switch / merge
@@ -738,6 +839,9 @@ hshub list --root <dir>
 hshub publish <project> --root <dir> [--branch b]
 hshub user add <name> --root <dir> [--password p]   someone who can sign in to the pages
 hshub key orchestrator <project> --root <dir> [--days 30] [--label l]
+hshub cleanup <project> [plan|apply] --root <dir> [--path globs] [--import-ignore]
+                                  [--no-unreachable] [--sizes] [--confirm T --reason why --by name] [--compact]
+hshub deletions <project> --root <dir> [--limit 20]
 ```
 
 `tools\install-hub.ps1 [-HubDir dir]` sets up an always-on hub on Windows from a
@@ -762,7 +866,7 @@ The same tool set is served by `hs mcp` (stdio, local project) and by `hshub`
 `hs_link_tests`, `hs_unlink_tests`, `hs_missing_tests`, `hs_note`, `hs_why`, `hs_diff`,
 `hs_verify`, `hs_commit`, `hs_show`, `hs_review`, `hs_reviews`, `hs_test_summary`,
 `hs_log`, `hs_history`, `hs_rollback`, `hs_render`, `hs_remotes`, `hs_pull`,
-`hs_push`, `hs_publish`, `hs_git_ignore`.
+`hs_push`, `hs_publish`, `hs_git_ignore`, `hs_cleanup_plan`, `hs_cleanup`, `hs_deletions`.
 Coming with later milestones: `hs_fragment`, `hs_merge`.
 
 An agent with only the local MCP server can therefore do the whole cycle: edit,
@@ -770,7 +874,11 @@ verify, commit, push and pull. The hub's MCP endpoint (`POST /mcp/<project>`,
 session in the `Mcp-Session-Id` header) serves the same tools against the hosted
 copy, for agents that work without a local store. On a project with access keys, only
 the reading tools work without an `X-HS-Key` header, and a worker key's scope is
-checked against the `name`, `names` and `file` arguments.
+checked against the `name`, `names` and `file` arguments. `hs_cleanup` on a hub needs
+a verified orchestrator key whether or not the project requires keys, because a
+deletion record must say who deleted. `hs_cleanup_plan` and `hs_deletions` only read.
+`hs_cleanup_plan` and `hs_cleanup` run on a connection of their own, as `hs_verify`
+does, and `hs_cleanup` also holds the project's publish lock.
 
 Edits through MCP require a `reason`, which becomes the definition's change context.
 Responses carry warnings for definitions over the review size limit and for

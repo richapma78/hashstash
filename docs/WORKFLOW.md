@@ -221,6 +221,26 @@ Two independent GitHub repositories cannot be updated atomically together. An ou
 
 For this project, the primary repository is `richapma78/hashstash` and the generated mirror is private `richapma78/hashstash-export`. Both `main` and `nightly` are publication targets. The local store remains the source for making changes.
 
+## Keeping non-source out, and cleaning up
+
+List what is not source in `.hs/config.toml` under `[import] ignore` (gitignore-like
+patterns, `!` exceptions, may span lines). Imports skip it, and MCP imports and writes
+refuse it. Content stored before the pattern was added is removed like this:
+
+1. Remove the files from the current state: `hs rm --file <path>`. Then commit and push.
+2. `hs cleanup --import-ignore` (or `--path "artifacts/**"`) shows what would be deleted,
+   with a confirm token. Add `--sizes` to measure it; that is slow on a large store.
+3. `hs cleanup apply --import-ignore --confirm <token> -m "why"`. Add `--compact` to
+   shrink the file. The deletion is recorded with your identity: on a hub that is the
+   access key (`HS_ORCH_KEY`); locally it is the declared `HS_AGENT`.
+4. On the hub: MCP `hs_cleanup_plan`, then `hs_cleanup` with an orchestrator key, or
+   `hshub cleanup <project> ...` on the hub machine with `--by <name>`.
+5. `hs deletions` lists every deletion: who, how they were identified, when, why, and
+   what.
+
+Clean the hub before cleaning a client whose history the hub does not have yet.
+Otherwise that client cannot push, and the error names the deletion.
+
 ## Diagnostics
 
 Logging is enabled automatically for CLI commands, MCP tool calls, store updates, transaction rollbacks, verification, subprocesses, hub transport and server requests, and publication/parity checks.

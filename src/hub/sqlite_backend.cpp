@@ -7,6 +7,7 @@
 
 #include "hub/backend.h"
 #include "hub/service.h"
+#include "ops/cleanup.h"
 #include "ops/repo.h"
 #include "ops/review.h"
 
@@ -43,6 +44,11 @@ class SqliteReader : public ObjectSource {
     return verification_column(store_, "SELECT report FROM verification WHERE ns = ?", ns);
   }
   nlohmann::json reviews_after(long long seq) override { return hs::reviews_after(store_, seq); }
+  nlohmann::json tombstone(const Hash& h) override {
+    auto t = store_.tombstone(h);
+    return t ? tombstone_json(*t) : nlohmann::json(nullptr);
+  }
+  nlohmann::json deletions(long long after, int limit) override { return deletion_records(store_, after, limit); }
 
  private:
   Store store_;
@@ -61,6 +67,11 @@ class SqliteProject : public ProjectStore {
 
   bool has(const Hash& h) override { return store().has(h); }
   std::optional<Object> get(const Hash& h) override { return store().get(h); }
+  nlohmann::json tombstone(const Hash& h) override {
+    auto t = store().tombstone(h);
+    return t ? tombstone_json(*t) : nlohmann::json(nullptr);
+  }
+  nlohmann::json deletions(long long after, int limit) override { return deletion_records(store(), after, limit); }
   void put(const Hash& h, const Object& o) override {
     Stmt st(store().db(), "INSERT OR IGNORE INTO object(hash, kind, body) VALUES (?, ?, ?)");
     st.bind(1, h).bind(2, o.kind).bind_blob(3, o.body).run();

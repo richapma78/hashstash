@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "ops/build.h"
+#include "ops/import_render.h"
 #include "ops/index.h"
 #include "ops/locks.h"
 #include "ops/context.h"
@@ -366,6 +367,7 @@ EditOutcome add_def(Repo& repo, Namespace& ns_io, const std::string& file,
 
     if (!ns.files.count(file)) {
       if (!container.empty()) throw std::runtime_error("no file " + file);
+      check_import_allowed(repo, file);
       const Language* lang = language_for_path(file);
       if (!lang) throw std::runtime_error("no language adapter for " + file);
       FileEntry e = store_file(s, file, clean);

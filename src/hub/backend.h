@@ -53,6 +53,12 @@ class ObjectSource {
   virtual std::string verification(const Hash& ns) = 0;
   virtual std::string verification_report(const Hash& ns) = 0;  // JSON, or "" if none
   virtual nlohmann::json reviews_after(long long seq) = 0;       // {reviews, last}
+  // An object deleted on purpose (ops/cleanup.h): what it was and the deletion
+  // that removed it, as ops/cleanup.h tombstone_json writes it; null if it was
+  // never deleted. A backend without cleanup has none.
+  virtual nlohmann::json tombstone(const Hash& h) { (void)h; return nullptr; }
+  // The project's deletion records, newest first (ops/cleanup.h deletion_records).
+  virtual nlohmann::json deletions(long long after, int limit) { (void)after; (void)limit; return nlohmann::json::array(); }
 };
 
 class ProjectStore : public ObjectSource {

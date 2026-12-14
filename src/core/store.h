@@ -4,6 +4,7 @@
 // locks, and the derived index tables.
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,25 @@ namespace hs {
 struct Object {
   std::string kind;
   std::string body;
+};
+
+// An object that was deliberately deleted (hs cleanup) and the deletion that
+// removed it. A missing object with a tombstone was removed on purpose, by
+// someone on record; one without is lost.
+struct Tombstone {
+  Hash hash;
+  std::string kind;
+  long long deletion = 0;  // deletion_log id
+  long long time = 0;
+  std::string action, reason;
+  std::string actor;       // JSON (ops/identity.h Actor)
+  std::string describe() const;  // "deleted by X on <time> (deletion #n: reason)"
+};
+
+// Reading an object that was deleted on purpose.
+struct PurgedObject : std::runtime_error {
+  Tombstone tomb;
+  explicit PurgedObject(const Tombstone& t);
 };
 
 // Small RAII wrapper around a prepared statement.
@@ -56,8 +76,22 @@ class Store {
 
   Hash put(const std::string& kind, const std::string& body);
   std::optional<Object> get(const Hash& h) const;
+  // Throws PurgedObject for an object deleted on purpose, else "missing object".
   Object must_get(const Hash& h) const;
   bool has(const Hash& h) const;
+  // The object's kind without reading its body ("" if absent): cheap even for
+  // a large file.
+  std::string kind_of(const Hash& h) const;
+  // Every stored object: hash -> kind. Reads no bodies.
+  std::vector<std::pair<Hash, std::string>> object_kinds() const;
+  // Removes an object. Only cleanup (ops/cleanup.h) calls this, after recording
+  // the deletion and the tombstone.
+  void erase(const Hash& h);
+  // Deleted on purpose? (nullopt: never deleted, or present again since)
+  std::optional<Tombstone> tombstone(const Hash& h) const;
+  // The database file: its size and the part of it that is free pages.
+  long long file_bytes() const;
+  long long free_bytes() const;
   // Expands a unique prefix of at least 4 characters to a full hash.
   std::optional<Hash> expand(const std::string& prefix) const;
 

@@ -9,6 +9,7 @@
 #include "ops/edit.h"
 #include "ops/index.h"
 #include "ops/history.h"
+#include "ops/import_render.h"
 #include "ops/locks.h"
 #include "ops/work.h"
 
@@ -236,6 +237,7 @@ json editor_save(Repo& repo, const std::string& file, const std::string& target,
 json put_blob_text(Repo& repo, const std::string& file, const std::string& key,
                    const std::string& original, const std::string& code, const std::string& reason) {
   check_editor_path(file);
+  check_import_allowed(repo, file);
   if (trim(reason).empty()) throw std::runtime_error("a change reason is required");
   if (!is_utf8(code) || code.find('\0') != std::string::npos) throw std::runtime_error("expected UTF-8 text");
   if (language_for_path(file)) throw std::runtime_error("edit parsed source through its stored definitions");
@@ -273,6 +275,7 @@ json put_blob_text(Repo& repo, const std::string& file, const std::string& key,
                              const std::string& content, const std::string& encoding,
                              const std::string& reason) {
       check_editor_path(file);
+      check_import_allowed(repo, file);
       if (trim(reason).empty()) throw std::runtime_error("a change reason is required");
       constexpr size_t limit = 256ull * 1024 * 1024;
       if (content.size() > ((limit + 2) / 3) * 4)
@@ -361,6 +364,22 @@ json put_blob_text(Repo& repo, const std::string& file, const std::string& key,
     json import_files_payload(Repo& repo, const json& files, const std::string& reason) {
       if (trim(reason).empty() || reason.size() > 4096) throw std::runtime_error("a bounded change reason is required");
       auto decoded = decode_import_batch(files);
+      {
+        // [import] ignore: the batch is refused whole, naming what to leave out.
+        std::vector<std::string> ignored;
+        for (const auto& [file, value] : decoded) {
+          std::string p = import_ignored(repo.config(), file);
+          if (!p.empty()) ignored.push_back(file + " (\"" + p + "\")");
+        }
+        if (!ignored.empty()) {
+          std::string list;
+          for (size_t i = 0; i < ignored.size() && i < 20; ++i) list += (i ? ", " : "") + ignored[i];
+          if (ignored.size() > 20) list += ", and " + std::to_string(ignored.size() - 20) + " more";
+          throw std::runtime_error("nothing imported: " + std::to_string(ignored.size()) +
+                                   " file(s) match [import] ignore patterns in .hs/config.toml and are not stored: " +
+                                   list + ". Leave them out of the batch.");
+        }
+      }
       check_import_batch_bases(repo.work_ns(), decoded);
       std::vector<std::string> acquired;
       json receipts = json::array();

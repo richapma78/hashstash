@@ -19,6 +19,8 @@
 #include <set>
 
 #include "mcp/server.h"
+#include "ops/cleanup.h"
+#include "ops/identity.h"
 #include "ops/query.h"
 #include "web/access_ui.h"
 #include "ops/publish.h"
@@ -42,6 +44,11 @@ static const char* kUsage = R"(hshub - hashstash hub server
   hshub user add <name> [--password p] [--root dir]      someone who can sign in to the pages
   hshub key orchestrator <project> [--days 30] [--label l] [--root dir]
                                                          make an orchestrator key here instead
+  hshub cleanup <project> [plan] [--path "*.npz,artifacts/**"] [--import-ignore] [--no-unreachable]
+                [--sizes] [--root dir]                   what a cleanup would delete (reads only)
+  hshub cleanup <project> apply --confirm <token> --by <name> --reason "why" [same options] [--compact]
+                                                         delete it, recorded as run on the hub machine by <name>
+  hshub deletions <project> [--limit 20] [--root dir]    who deleted what from stored history, when and why
 
 Clients use http://<host>:<port>/<project> as their remote:
   hs remote add origin http://localhost:7420/myproject
@@ -82,7 +89,8 @@ std::map<std::string, std::string> opts(int argc, char** argv, std::vector<std::
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--verify-on-push" || a == "--force-cache" || a == "--no-discovery" ||
-        a == "--no-firewall" || a == "--no-elevate" || a == "--allow-remote") o[a] = "1";
+        a == "--no-firewall" || a == "--no-elevate" || a == "--allow-remote" || a == "--import-ignore" ||
+        a == "--no-unreachable" || a == "--sizes" || a == "--compact") o[a] = "1";
     else if (starts_with(a, "--") && i + 1 < argc) o[a] = argv[++i];
     else pos.push_back(a);
   }
@@ -98,7 +106,28 @@ std::string get(const std::map<std::string, std::string>& o, const std::string& 
 const std::set<std::string> kReadTools = {"hs_status", "hs_state", "hs_files", "hs_read_file", "hs_queue", "hs_find", "hs_list", "hs_view", "hs_context", "hs_graph",
                                           "hs_locks", "hs_tests", "hs_missing_tests", "hs_diff", "hs_show",
                                           "hs_reviews", "hs_test_summary", "hs_log", "hs_history", "hs_requests",
-                                          "hs_remotes", "hs_inbox"};
+                                          "hs_remotes", "hs_inbox", "hs_cleanup_plan", "hs_deletions"};
+
+// Who a request acts as (ops/identity.h), from what the hub checked: today the
+// access key in X-HS-Key; without one, only the name the session declared.
+// A client certificate checked against a trust store (mutual TLS) is planned and
+// not built; when it is, it is read here: method "certificate", the subject
+// and fingerprint in detail, verified once the trust store accepts it. What
+// uses the Actor (the authority deciding who may clean up, the deletion
+// records) needs no change.
+Actor actor_for_request(HubBackend& backend, const Principal& who, const std::string& agent) {
+  if (who.role.empty()) return Actor::declared(agent);
+  Actor a;
+  a.name = who.is_worker() ? who.work : (who.label.empty() ? who.role + " key " + who.key_id : who.label);
+  a.method = "access_key";
+  a.verified = true;
+  a.role = who.role;
+  a.key_id = who.key_id;
+  json key = backend.key(who.key_id);
+  if (key.is_object()) a.issued_by = key.value("issued_by", "");
+  if (!who.scope.empty()) a.detail = "scope " + who.scope;
+  return a;
+}
 
 // Why an MCP tool call over HTTP is refused ("" = allowed).
 std::string mcp_refusal(Access& access, const std::string& project, const Principal& who, Repo& repo,
@@ -321,7 +350,11 @@ int serve(const std::map<std::string, std::string>& o) {
   // hs_verify needs no hub lock at all (verify serializes use of its build
   // tree itself); hs_render and hs_publish write files, one at a time per
   // project, under its publish lock.
-  const std::set<std::string> kLongTools = {"hs_verify", "hs_render", "hs_publish"};
+  // hs_cleanup_plan and hs_cleanup walk the whole stored history, so they run
+  // the same way; hs_cleanup also takes the publish lock, so a publish never
+  // renders while objects are being deleted.
+  const std::set<std::string> kLongTools = {"hs_verify", "hs_render", "hs_publish", "hs_cleanup_plan", "hs_cleanup"};
+  const std::set<std::string> kNoPublishLock = {"hs_verify", "hs_cleanup_plan"};
   srv.Post(R"(/mcp/([A-Za-z0-9._-]+))", [&](const httplib::Request& req, httplib::Response& res) {
     OperationLog audit(from_utf8(root)/"logs","hub.mcp",{{"project",req.matches[1].str()}},req.get_header_value("X-HS-Trace"));
     res.set_header("X-HS-Trace",current_trace_id());
@@ -342,6 +375,7 @@ int serve(const std::map<std::string, std::string>& o) {
       Principal who = service.access().authenticate(project, req.get_header_value("X-HS-Key"));
       std::string agent = who.is_worker() ? who.work : session.value("agent", "");
       if (agent.empty()) agent = "hub";
+      Actor actor = actor_for_request(*backend, who, agent);
       std::string tool;
       json args = json::object();
       if (msg.value("method", "") == "tools/call") {
@@ -355,6 +389,9 @@ int serve(const std::map<std::string, std::string>& o) {
           std::string refused = mcp_refusal(service.access(), project, who, repo, tool, args);
           if (!refused.empty()) return refused;
         }
+        // Who acts, and the hub's rules for what they may do (cleanup).
+        repo.set_actor(actor);
+        repo.set_authority(&hub_authority());
         out = McpServer(repo).handle(msg);
         agent = repo.agent();
         return "";
@@ -363,7 +400,7 @@ int serve(const std::map<std::string, std::string>& o) {
       std::optional<WorkspaceConnection> own;
       std::unique_lock<std::timed_mutex> publishing;
       if (kLongTools.count(tool)) {
-        if (tool != "hs_verify") publishing = service.lock_publish(project);
+        if (!kNoPublishLock.count(tool)) publishing = service.lock_publish(project);
         auto held = service.lock_state(project);  // just to bring the workspace up to date
         Workspace* ws = service.workspace(project);
         if (!ws) throw std::runtime_error("no project '" + project + "'");
@@ -382,9 +419,13 @@ int serve(const std::map<std::string, std::string>& o) {
           if (refused.empty()) ws->save(repo.agent());
         } catch (...) {
           repo.set_agent("hub");
+          repo.set_actor(std::nullopt);
+          repo.set_authority(nullptr);
           throw;
         }
         repo.set_agent("hub");
+        repo.set_actor(std::nullopt);
+        repo.set_authority(nullptr);
       }
       res.set_header("Mcp-Session-Id", sid);
       if (!refused.empty()) {
@@ -506,6 +547,51 @@ int main(int argc, char** argv) {
       std::cout << issued.text << "\n";
       std::cerr << "Orchestrator key for " << pos[2] << ", valid until " << format_time(issued.key.expires)
                 << " (shown once). Give it to the orchestrator as HS_ORCH_KEY.\n";
+      return 0;
+    }
+    if (pos[0] == "cleanup" || pos[0] == "deletions") {
+      HubOptions hopt;
+      hopt.cache_dir = get(o, "--cache", "");
+      HubService service(*backend, hopt);
+      Workspace* ws = service.workspace(pos[1]);
+      if (!ws) throw std::runtime_error("no project " + pos[1]);
+      auto own = ws->connect("hub-console");
+      if (!own) throw std::runtime_error("cleanup works on a hub whose projects are hashstash stores (SQLite); this one has none");
+      Repo& r = *own->repo;
+      if (pos[0] == "deletions") {
+        std::cout << deletion_records(r.store(), 0, std::stoi(get(o, "--limit", "20"))).dump(2) << "\n";
+        return 0;
+      }
+      CleanupRequest q;
+      std::string list = get(o, "--path", "");
+      for (size_t i = 0; i <= list.size();) {
+        size_t c = list.find(',', i);
+        if (c == std::string::npos) c = list.size();
+        if (!trim(list.substr(i, c - i)).empty()) q.paths.push_back(trim(list.substr(i, c - i)));
+        i = c + 1;
+      }
+      q.import_ignore = o.count("--import-ignore") > 0;
+      q.unreachable = !o.count("--no-unreachable");
+      q.sizes = o.count("--sizes") > 0;
+      q.compact = o.count("--compact") > 0;
+      q.reason = get(o, "--reason", "");
+      std::string sub = pos.size() > 2 ? pos[2] : "plan";
+      if (sub == "plan") {
+        std::cout << cleanup_plan(r, q).dump(2) << "\n";
+        return 0;
+      }
+      if (sub != "apply") throw std::runtime_error("usage: hshub cleanup <project> [plan | apply --confirm <token> --by <name> --reason \"why\"]");
+      std::string by = trim(get(o, "--by", ""));
+      if (by.empty()) throw std::runtime_error("hshub cleanup apply needs --by <name>: it is recorded as who ran it");
+      Actor a;  // the hub machine's operator is the hub's root of trust (hub/access.h)
+      a.name = by;
+      a.method = "hub_console";
+      a.verified = true;
+      a.role = "person";
+      a.detail = "run on the hub machine; the name was given with --by";
+      r.set_actor(a);
+      r.set_authority(&hub_authority());
+      std::cout << cleanup_apply(r, q, get(o, "--confirm", "")).dump(2) << "\n";
       return 0;
     }
     if (pos[0] == "publish") {

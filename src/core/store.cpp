@@ -2,11 +2,27 @@
 #include "core/read_budget.h"
 
 #include <sqlite3.h>
+#include <nlohmann/json.hpp>
 
 #include <stdexcept>
 
 #include "core/diagnostics.h"
+#include "core/util.h"
 namespace hs {
+
+std::string Tombstone::describe() const {
+  std::string who = "someone";
+  try {
+    auto j = nlohmann::json::parse(actor);
+    if (j.is_object() && !j.value("name", "").empty()) who = j.value("name", "");
+  } catch (...) {
+  }
+  return "deleted by " + who + " on " + format_time(time) + " (deletion #" + std::to_string(deletion) +
+         (reason.empty() ? "" : ": " + reason) + ")";
+}
+
+PurgedObject::PurgedObject(const Tombstone& t)
+    : std::runtime_error("object #" + short_hash(t.hash) + " (" + t.kind + ") was " + t.describe()), tomb(t) {}
 
 // ---------------------------------------------------------------- Stmt
 
@@ -265,6 +281,28 @@ CREATE TABLE IF NOT EXISTS subscription (
   created INTEGER NOT NULL,
   UNIQUE(agent, url)
 );
+-- Deletions of stored history (hs cleanup, see ops/cleanup.h): what was removed,
+-- by whom and how that identity was established, when and why. Append-only:
+-- nothing deletes these rows. Side tables like this one need no new store
+-- format: an older hashstash ignores them and sees a deleted object as missing.
+CREATE TABLE IF NOT EXISTS deletion_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  time INTEGER NOT NULL,
+  action TEXT NOT NULL,      -- purge | gc | purge+gc | hub (deleted on the hub, recorded on a pull)
+  actor TEXT NOT NULL,       -- JSON: name, method, verified, role, key (ops/identity.h)
+  reason TEXT NOT NULL,
+  scope TEXT NOT NULL,       -- JSON: the patterns and options it ran with
+  objects INTEGER NOT NULL,  -- objects removed
+  bytes INTEGER NOT NULL,    -- space freed in the store file, -1 if not measured
+  status TEXT NOT NULL,      -- running | done | failed
+  details TEXT NOT NULL      -- JSON: counts per kind, sample paths, where it came from
+);
+-- One row per deleted object, so reading one says who deleted it and why.
+CREATE TABLE IF NOT EXISTS purged (
+  hash TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  deletion INTEGER NOT NULL  -- deletion_log id
+) WITHOUT ROWID;
 )SQL";
 
 Store::Store(const std::string& db_path, bool read_only) {
@@ -382,8 +420,45 @@ std::optional<Object> Store::get(const Hash& h) const {
 
 Object Store::must_get(const Hash& h) const {
   auto o = get(h);
-  if (!o) throw std::runtime_error("missing object #" + short_hash(h));
+  if (!o) {
+    if (auto t = tombstone(h)) throw PurgedObject(*t);
+    throw std::runtime_error("missing object #" + short_hash(h));
+  }
   return *o;
+}
+std::string Store::kind_of(const Hash& h) const {
+  Stmt st(db_, "SELECT kind FROM object WHERE hash = ?");
+  st.bind(1, h);
+  return st.step() ? st.text(0) : std::string();
+}
+std::vector<std::pair<Hash, std::string>> Store::object_kinds() const {
+  std::vector<std::pair<Hash, std::string>> out;
+  Stmt st(db_, "SELECT hash, kind FROM object");
+  while (st.step()) out.emplace_back(st.text(0), st.text(1));
+  return out;
+}
+void Store::erase(const Hash& h) {
+  Stmt st(db_, "DELETE FROM object WHERE hash = ?");
+  st.bind(1, h).run();
+}
+std::optional<Tombstone> Store::tombstone(const Hash& h) const {
+  try {
+    Stmt st(db_, "SELECT p.kind, p.deletion, d.time, d.action, d.reason, d.actor FROM purged p "
+                 "LEFT JOIN deletion_log d ON d.id = p.deletion WHERE p.hash = ?");
+    st.bind(1, h);
+    if (!st.step()) return std::nullopt;
+    return Tombstone{h, st.text(0), st.integer(1), st.integer(2), st.text(3), st.text(4), st.text(5)};
+  } catch (...) {
+    return std::nullopt;  // a read-only view of a store from before these tables: nothing was deleted
+  }
+}
+long long Store::file_bytes() const {
+  Stmt c(db_, "PRAGMA page_count"), z(db_, "PRAGMA page_size");
+  return c.step() && z.step() ? c.integer(0) * z.integer(0) : 0;
+}
+long long Store::free_bytes() const {
+  Stmt c(db_, "PRAGMA freelist_count"), z(db_, "PRAGMA page_size");
+  return c.step() && z.step() ? c.integer(0) * z.integer(0) : 0;
 }
 
 bool Store::has(const Hash& h) const {

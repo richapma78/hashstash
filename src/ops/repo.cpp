@@ -64,7 +64,16 @@ keep = 500        # lifecycle steps kept per branch for rollback (0 = keep all)
 approval = "both" # local | hub | both | off
 
 [import]
-# ignore = ["*.min.js", "data/**"]
+# Paths never stored: imports skip them and MCP imports and writes refuse them.
+# Patterns work like .gitignore (no slash: any depth; a folder: everything in it);
+# a later "!pattern" brings matching paths back. A list may span lines.
+# ignore = ["*.min.js", "data/**", "!data/README.md"]
+
+[cleanup]
+# Who may delete stored history (hs cleanup): anyone | key | orchestrator.
+# A local store has no referee, so the default here is anyone and the deletion
+# record says the name was only declared; a hub defaults to orchestrator.
+# who = "anyone"
 
 [publish]
 # Render each published branch into a git working copy, commit, and push.
@@ -110,8 +119,7 @@ Config Repo::read_config(const fs::path& hs_dir) {
   fs::path p = hs_dir / "config.toml";
   if (!fs::exists(p)) return config_;
   std::string section;
-  for (auto& raw : split_lines(read_file(p))) {
-    std::string line = raw;
+  auto strip = [](std::string line) {  // drops a # comment outside quotes
     bool in_str = false;
     for (size_t i = 0; i < line.size(); ++i) {
       if (line[i] == '"') in_str = !in_str;
@@ -120,7 +128,11 @@ Config Repo::read_config(const fs::path& hs_dir) {
         break;
       }
     }
-    line = trim(line);
+    return trim(line);
+  };
+  auto lines = split_lines(read_file(p));
+  for (size_t li = 0; li < lines.size(); ++li) {
+    std::string line = strip(lines[li]);
     if (line.empty()) continue;
     if (line.front() == '[') {
       section = trim(line.substr(1, line.find(']') - 1));
@@ -130,6 +142,9 @@ Config Repo::read_config(const fs::path& hs_dir) {
     if (eq == std::string::npos) continue;
     std::string key = section + "." + trim(line.substr(0, eq));
     std::string val = trim(line.substr(eq + 1));
+    // A list may run over several lines, one item per line: key = [\n "a",\n "b",\n]
+    if (!val.empty() && val.front() == '[')
+      while (val.find(']') == std::string::npos && li + 1 < lines.size()) val += " " + strip(lines[++li]);
     auto unquote = [](std::string v) {
       v = trim(v);
       if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -158,6 +173,7 @@ Config Repo::read_config(const fs::path& hs_dir) {
     else if (key == "tests.impact_depth") num(config_.tests_impact_depth);
     else if (key == "history.keep") num(config_.history_keep);
     else if (key == "review.approval") config_.review_approval = unquote(val);
+    else if (key == "cleanup.who") config_.cleanup_who = unquote(val);
     else if (key == "publish.git_dir") config_.publish_git_dir = unquote(val);
     else if (key == "publish.remote") config_.publish_remote = unquote(val);
     else if (key == "publish.mirror_remote") config_.publish_mirror_remote = unquote(val);
@@ -230,6 +246,11 @@ void Repo::record(const std::string& step, const Hash& ns, const std::string& co
                "(SELECT id FROM history WHERE branch = ? ORDER BY id DESC LIMIT 1 OFFSET ?)");
     prune.bind(1, branch()).bind(2, branch()).bind(3, (long long)config_.history_keep).run();
   }
+}
+
+Actor Repo::actor() const {
+  if (actor_) return *actor_;
+  return Actor::declared(agent());
 }
 
 std::string Repo::agent() const {

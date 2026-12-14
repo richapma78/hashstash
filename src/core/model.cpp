@@ -231,7 +231,13 @@ std::vector<FlatDef> flatten_file(const Store& s, const Namespace& n, const std:
   auto it = n.files.find(file);
   if (it == n.files.end() || it->second.kind != "file") return out;
   int seq = 0;
-  walk(s, n, file, load_file(s, it->second.hash).parts, "", "", seq, out);
+  FileTrail trail;
+  try {
+    trail = load_file(s, it->second.hash);
+  } catch (const PurgedObject&) {
+    return out;  // deleted on purpose (hs cleanup): an old state lists the file, its definitions are gone
+  }
+  walk(s, n, file, trail.parts, "", "", seq, out);
   return out;
 }
 

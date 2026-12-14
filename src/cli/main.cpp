@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 
+#include "ops/cleanup.h"
 #include "ops/context.h"
 #include "ops/diff.h"
 #include "ops/edit.h"
@@ -81,6 +82,15 @@ Review and history
                                       record your review (a person's, or an AI's under an agent)
   hs reviews [-n N]                   review flags of recent commits
   hs ui [--port 7421] [--no-open]     review pages in the browser for this project
+
+Cleanup (deleting stored history, on the record)
+  hs cleanup [plan] [--path "*.npz,artifacts/**"] [--import-ignore] [--no-unreachable] [--sizes]
+                                      what would be deleted: old versions of matching files
+                                      and objects nothing retained refers to (reads only)
+  hs cleanup apply --confirm <token> -m "why" [same options] [--compact]
+                                      delete exactly what that plan listed; recorded with who
+                                      ran it, how that was established, when and why
+  hs deletions [-n N]                 who deleted what, when and why
 
 Tests (many per definition)
   hs tests <name>                     linked tests and suite hash
@@ -175,7 +185,7 @@ const std::vector<std::string> kValueOpts = {"--as", "--prefix", "--out", "--at"
                                              "--title", "--priority", "--link", "--need", "--test-file",
                                              "--test-code", "--reason", "--resolves", "--wait", "--scope",
                                              "--hours", "--retest-in", "--for", "--lock", "--agent", "--project",
-                                             "--wait-ms", "--discovery-port"};
+                                             "--wait-ms", "--discovery-port", "--path", "--confirm"};
 
 Args parse(int argc, char** argv) {
   Args a;
@@ -1215,6 +1225,95 @@ int cmd_gitignore(Repo& repo, const Args& a) {
   return 0;
 }
 
+CleanupRequest cleanup_request(const Args& a) {
+  CleanupRequest q;
+  std::string list = a.get("--path");
+  for (size_t i = 0; i <= list.size();) {
+    size_t c = list.find(',', i);
+    if (c == std::string::npos) c = list.size();
+    if (!trim(list.substr(i, c - i)).empty()) q.paths.push_back(trim(list.substr(i, c - i)));
+    i = c + 1;
+  }
+  q.import_ignore = a.has("--import-ignore");
+  q.unreachable = !a.has("--no-unreachable");
+  q.sizes = a.has("--sizes");
+  q.compact = a.has("--compact");
+  q.reason = a.get("-m", a.get("--reason"));
+  return q;
+}
+
+std::string bytes_text(long long b) {
+  char buf[32];
+  if (b >= 1000000000LL) std::snprintf(buf, sizeof buf, "%.1f GB", b / 1e9);
+  else if (b >= 1000000LL) std::snprintf(buf, sizeof buf, "%.1f MB", b / 1e6);
+  else std::snprintf(buf, sizeof buf, "%lld KB", b / 1000);
+  return buf;
+}
+
+std::string kinds_text(const json& by_kind) {
+  std::string s;
+  for (auto& [k, n] : by_kind.items()) s += (s.empty() ? "" : ", ") + std::to_string(n.get<long long>()) + " " + k;
+  return s.empty() ? "none" : s;
+}
+
+int cmd_cleanup(Repo& repo, const Args& a) {
+  std::string sub = a.pos.size() > 1 ? a.pos[1] : "plan";
+  CleanupRequest q = cleanup_request(a);
+  if (sub == "plan") {
+    json p = cleanup_plan(repo, q);
+    if (g_json) return out_json(p), 0;
+    std::cout << "Store: " << p["store"]["objects"].get<long long>() << " objects, "
+              << bytes_text(p["store"]["file_bytes"]) << " file (" << bytes_text(p["store"]["free_bytes"]) << " free inside)\n";
+    const json& pu = p["purge"];
+    if (!pu["patterns"].empty()) {
+      std::cout << "Purge (" << pu["patterns"].dump() << "): " << pu["objects"].get<long long>() << " old version(s) of "
+                << pu["paths"].get<long long>() << " path(s): " << kinds_text(pu["by_kind"]) << "\n";
+      for (auto& x : pu["sample_paths"]) std::cout << "    " << x.get<std::string>() << "\n";
+      if (pu.contains("history_note")) std::cout << "  " << pu["history_note"].get<std::string>() << "\n";
+      if (pu.contains("still_present")) {
+        std::cout << "  " << pu["still_present"]["count"].get<long long>() << " matching file(s) are in a current state and keep their current version:\n";
+        for (auto& x : pu["still_present"]["paths"]) std::cout << "    " << x.get<std::string>() << "\n";
+        std::cout << "  " << pu["still_present_note"].get<std::string>() << "\n";
+      }
+    }
+    std::cout << "Unreachable: " << p["unreachable"]["objects"].get<long long>() << " object(s): "
+              << kinds_text(p["unreachable"]["by_kind"]) << "\n";
+    if (p.contains("bytes"))
+      std::cout << "Bytes: purge " << bytes_text(p["bytes"]["purge"]) << ", unreachable " << bytes_text(p["bytes"]["unreachable"]) << "\n";
+    std::cout << "Confirm token: " << p["confirm"].get<std::string>() << "\n"
+              << "To delete exactly this: hs cleanup apply --confirm " << p["confirm"].get<std::string>()
+              << " -m \"why\" (with the same options)\n";
+    return 0;
+  }
+  if (sub != "apply") throw std::runtime_error("usage: hs cleanup [plan] [options] | hs cleanup apply --confirm <token> -m \"why\" [options]");
+  json r = cleanup_apply(repo, q, a.get("--confirm"));
+  if (g_json) return out_json(r), 0;
+  if (!r.contains("deletion")) {
+    std::cout << r.value("note", "nothing to delete") << "\n";
+    return 0;
+  }
+  std::cout << "Deleted " << r["deleted"].get<long long>() << " object(s) (" << kinds_text(r["by_kind"]) << ") as deletion #"
+            << r["deletion"].get<long long>() << " by " << Actor::from_json(r["actor"]).describe() << ".\n"
+            << "Freed " << bytes_text(r["freed_bytes"]) << "; the store file is " << bytes_text(r["file_bytes"]) << ".\n";
+  if (r.value("kept_back", 0LL)) std::cout << r["kept_back"].get<long long>() << " object(s) were kept: something retained them again meanwhile.\n";
+  if (r.contains("compact_error")) std::cout << "Compacting failed: " << r["compact_error"].get<std::string>() << "\n";
+  if (r.contains("note")) std::cout << r["note"].get<std::string>() << "\n";
+  return 0;
+}
+
+int cmd_deletions(Repo& repo, const Args& a) {
+  json d = deletion_records(repo.store(), 0, std::stoi(a.get("-n", "20")));
+  if (g_json) return out_json(d), 0;
+  if (d.empty()) std::cout << "Nothing has been deleted from this store's history.\n";
+  for (auto& x : d) {
+    std::cout << "#" << x["id"].get<long long>() << "  " << x["time"].get<std::string>() << "  " << x["action"].get<std::string>()
+              << " (" << x["status"].get<std::string>() << ")  " << x["objects"].get<long long>() << " object(s)"
+              << (x["bytes"].get<long long>() >= 0 ? ", " + bytes_text(x["bytes"]) : std::string()) << "\n    by "
+              << Actor::from_json(x["actor"]).describe() << "\n    why: " << x["reason"].get<std::string>() << "\n";
+  }
+  return 0;
+}
+
 int cmd_graph(Repo& repo, const Args& a) {
   need(a, 2, "graph callers|callees|reach|impact|path|unused|cycles|entry ...");
   const std::string& q = a.pos[1];
@@ -1475,6 +1574,8 @@ int main(int argc, char** argv) {
     if (cmd == "pull") return cmd_pull(*repo, a);
     if (cmd == "publish") return cmd_publish(*repo, a);
     if (cmd == "gitignore") return cmd_gitignore(*repo, a);
+    if (cmd == "cleanup") return cmd_cleanup(*repo, a);
+    if (cmd == "deletions") return cmd_deletions(*repo, a);
     if (cmd == "mcp") {
 #ifdef _WIN32
       _setmode(_fileno(stdout), _O_BINARY);

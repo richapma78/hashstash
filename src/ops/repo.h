@@ -12,6 +12,7 @@
 #include "core/model.h"
 #include "core/store.h"
 #include "core/util.h"
+#include "ops/identity.h"
 
 namespace hs {
 
@@ -28,7 +29,9 @@ struct Config {
   int lock_minutes = 5;
   int lock_max_delay = 240;  // seconds: the longest one "hs delay" a waiting agent is told to run (0 = one lock period)
   int lock_claim_seconds = 120;  // a lock handed to a queued agent passes on unless the agent takes it within this time
-  std::vector<std::string> ignore;  // extra glob patterns for import
+  // [import] ignore: paths never stored (see import_ignored in ops/import_render.h)
+  std::vector<std::string> ignore;
+  std::string cleanup_who;  // [cleanup] who: anyone | key | orchestrator ("" = the authority's default)
   std::string tests_require = "warn";      // off | warn | block
   std::string requests_on_commit = "block";  // [work] requests: open change requests on what you commit: block | warn
   std::vector<std::string> tests_exempt;   // short-name globs that need no tests
@@ -91,6 +94,15 @@ class Repo {
   std::string agent() const;
   void set_agent(const std::string& a) { agent_ = a; }
 
+  // Who is acting and how that was established (ops/identity.h): the agent
+  // name, declared, unless whoever runs this store says more (the hub, from the
+  // request's access key; a client, after the hub checked its key).
+  Actor actor() const;
+  void set_actor(const std::optional<Actor>& a) { actor_ = a; }
+  // Who may run sensitive steps here (cleanup). A hub sets hub_authority().
+  const Authority& authority() const { return authority_ ? *authority_ : local_authority(); }
+  void set_authority(const Authority* a) { authority_ = a; }
+
   // Where locks, work items and requests live when not the usual place (this
   // project's hub, or its own store): the hub's workspace sets its backend.
   Coordination* coordination_override() const { return coord_override_; }
@@ -103,6 +115,8 @@ class Repo {
   std::unique_ptr<Store> store_;
   Config config_;
   std::string agent_;
+  std::optional<Actor> actor_;
+  const Authority* authority_ = nullptr;
   Coordination* coord_override_ = nullptr;
 };
 

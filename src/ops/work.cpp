@@ -50,6 +50,17 @@ nlohmann::json apply_access_key(Repo& repo) {
     repo.set_agent(work);
     repo.store().set_ref("workitem/" + work, work);
   }
+  if (!who.value("role", "").empty()) {
+    // The hub checked the key: records made here (deletions) say so.
+    Actor a;
+    a.name = repo.agent();
+    a.method = "access_key";
+    a.verified = true;
+    a.role = who.value("role", "");
+    a.key_id = who.value("key", "");
+    a.detail = "checked by the hub at " + remote_url(repo, "origin").value_or("");
+    repo.set_actor(a);
+  }
   return who;
 }
 
