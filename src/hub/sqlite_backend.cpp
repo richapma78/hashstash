@@ -54,6 +54,26 @@ class SqliteReader : public ObjectSource {
   Store store_;
 };
 
+// Uploaded objects stored on a connection of their own. SQLite lets one
+// connection write at a time, for the milliseconds a batch takes; nothing in
+// the hub waits for it.
+class SqliteSink : public ObjectSink {
+ public:
+  explicit SqliteSink(const fs::path& db) : store_(to_generic(db)) {}
+  void put_all(const std::vector<std::pair<Hash, Object>>& objects) override {
+    store_.transaction([&] {
+      Stmt st(store_.db(), "INSERT OR IGNORE INTO object(hash, kind, body) VALUES (?, ?, ?)");
+      for (auto& [h, o] : objects) {
+        st.bind(1, h).bind(2, o.kind).bind_blob(3, o.body).run();
+        st.reset();
+      }
+    });
+  }
+
+ private:
+  Store store_;
+};
+
 class SqliteProject : public ProjectStore {
  public:
   SqliteProject(std::string name, std::unique_ptr<Repo> repo)
@@ -63,6 +83,9 @@ class SqliteProject : public ProjectStore {
   Repo* native_repo() override { return repo_.get(); }
   std::unique_ptr<ObjectSource> reader() override {
     return std::make_unique<SqliteReader>(repo_->hs_dir() / "store.db");
+  }
+  std::unique_ptr<ObjectSink> sink() override {
+    return std::make_unique<SqliteSink>(repo_->hs_dir() / "store.db");
   }
 
   bool has(const Hash& h) override { return store().has(h); }

@@ -63,13 +63,29 @@ class Stmt {
   sqlite3_stmt* st_ = nullptr;
 };
 
-// The store format this build reads and writes (see Store::Store).
-constexpr int kStoreVersion = 4;
+// The store format this build reads and writes (see Store::Store). Format 7
+// keeps the working state as rows (docs/WORKING-STATE.md); a store in an older
+// format is converted by hs migrate, never by being opened. 5 and 6 are not
+// used: an unpublished build once marked stores with them.
+constexpr int kStoreVersion = 7;
+// The last format whose working state was one namespace per branch.
+constexpr int kNamespaceStoreVersion = 4;
+
+// A store in an older format, opened by a build that does not convert it.
+struct OldStoreFormat : std::runtime_error {
+  int version;
+  OldStoreFormat(const std::string& path, int v);
+};
 
 class Store {
  public:
-  // Opens (and creates/migrates if needed) the database file.
-  explicit Store(const std::string& db_path, bool read_only = false);
+  // Opens the database file, creating it if needed. A store in an older
+  // format throws OldStoreFormat unless migrating is set: then it is opened as
+  // it is, with the tables of this format added, for ops/migrate.h to convert.
+  explicit Store(const std::string& db_path, bool read_only = false, bool migrating = false);
+  // The format recorded in the store (0: none yet).
+  int format() const;
+  void set_format(int version);
   ~Store();
   Store(const Store&) = delete;
   Store& operator=(const Store&) = delete;
@@ -106,10 +122,28 @@ class Store {
 
   // Runs fn inside a transaction; rolls back if fn throws.
   void transaction(const std::function<void()>& fn);
+  // Runs fn on one consistent view of the store (a read transaction), so
+  // several reads see the same state while other processes write. Inside a
+  // transaction it just runs fn.
+  void snapshot(const std::function<void()>& fn);
+  bool in_transaction() const { return tx_depth_ > 0; }
+  // How many transactions of this connection were rolled back: what was read
+  // inside one of them is not in the store.
+  long long rollbacks() const { return rollbacks_; }
+
+  // An object kept in memory for this process only: get, must_get and kind_of
+  // find it, has does not (has means stored). The working namespace is staged
+  // this way, so code that loads a namespace by hash works on it without a
+  // copy of the whole project being written for every read. persist writes a
+  // staged object to the store (a commit does, for the namespace it records).
+  void stage(const std::string& kind, const std::string& body, const Hash& h);
+  void persist(const Hash& h);
 
  private:
   sqlite3* db_ = nullptr;
   int tx_depth_ = 0;
+  long long rollbacks_ = 0;
+  std::vector<std::pair<Hash, Object>> staged_;  // newest last, a few at most
 };
 
 }  // namespace hs

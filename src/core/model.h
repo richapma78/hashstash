@@ -10,6 +10,7 @@
 //   namespace  the project tree: files, plus each definition's lineage id
 //   commit     namespace + parents + author/time/message
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -61,6 +62,13 @@ struct Namespace {
   // Paths kept in hashstash (and on the hub) but never published to git:
   // glob pattern -> why. See ops/publish.h.
   std::map<std::string, std::string> git_ignore;
+
+  // Not part of the object. A namespace read from a store's working rows
+  // (Repo::work_ns) remembers the state it was read as: saving it writes only
+  // what differs from that (ops/workrows.h). One built any other way has no
+  // base, and saving it replaces the working state.
+  std::shared_ptr<const Namespace> base;
+  long long gen = -1;  // the working state's change count when it was read
 };
 
 // A comment about a region of a definition, kept beside the code, not in it.
@@ -100,9 +108,14 @@ struct Commit {
 };
 
 Hash put_def(Store& s, const Def& d);
+Hash hash_def(const Def& d);        // the hash put_def gives, without storing
+Hash hash_file(const FileTrail& f); // likewise for put_file
 Hash put_frag(Store& s, const Frag& f);
 Hash put_file(Store& s, const FileTrail& f);
 Hash put_namespace(Store& s, const Namespace& n);
+// Its hash, with the object kept in memory for this process (Store::stage): for
+// a working namespace, which is rows in the store and no object of its own.
+Hash stage_namespace(Store& s, const Namespace& n);
   Hash hash_namespace(const Namespace& n);
 Hash put_commit(Store& s, const Commit& c);
 Hash put_attach(Store& s, const Attach& a);

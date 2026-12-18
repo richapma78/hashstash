@@ -81,7 +81,12 @@ void Workspace::follow_heads() {
   Hash head = it->second;
   if (s.ref("hub/seen/" + b).value_or("") == head) return;
   Commit c = load_commit(s, head);
-  repo_->set_work_ns_hash(c.ns, "push", c.author + " pushed #" + short_hash(head) + ": " + c.message);
+  // What the head moved by goes into the working rows; uncommitted work made
+  // through the hub's tools on anything else stays.
+  std::string seen = s.ref("hub/seen/" + b).value_or("");
+  std::string step = c.author + " pushed #" + short_hash(head) + ": " + c.message;
+  if (seen.empty() || s.kind_of(seen) != "commit") repo_->set_work_ns_hash(c.ns, "push", step);
+  else repo_->follow_work_ns(load_commit(s, seen).ns, c.ns, "push", step);
   std::string report = p_->verification_report(c.ns);
   if (!report.empty()) {
     if (!native_) {

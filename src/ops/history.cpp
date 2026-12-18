@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "ops/locks.h"
+#include "ops/workrows.h"
 
 namespace hs {
 
@@ -34,11 +35,20 @@ CommitResult commit(Repo& repo, const std::string& message, bool keep_locks, con
   if (res.diff.git_ignore_changed) c.changes.push_back("git-ignore rules changed");
 
   s.transaction([&] {
+    s.persist(c.ns);  // the working namespace is rows: the commit that records it stores the object
     res.commit = put_commit(s, c);
     s.set_ref("branch/" + repo.branch(), res.commit);
     repo.record("commit", work, res.commit, c.message);
-    if (!keep_locks) res.locks_released += release_after_commit(repo, &res.locks_kept_for_push);
   });
+  // After the transaction: with a hub, releasing is a call to it, and no
+  // other agent's write to this store waits for that.
+  if (!keep_locks) {
+    try {
+      res.locks_released += release_after_commit(repo, &res.locks_kept_for_push);
+    } catch (std::exception&) {
+      // The commit is made. Locks that could not be released run out on their own.
+    }
+  }
   return res;
 }
 
@@ -91,12 +101,12 @@ nlohmann::json log(Repo& repo, int limit, const std::string& name) {
 }
 
 static HistoryEntry read_entry(Stmt& st) {
-  return HistoryEntry{st.integer(0), st.integer(1), st.text(2), st.text(3), st.text(4), st.text(5), st.text(6)};
+  return HistoryEntry{st.integer(0), st.integer(1), st.text(2), st.text(4), st.text(5), st.text(6), st.integer(3)};
 }
 
 std::vector<HistoryEntry> history(Repo& repo, int limit) {
   Stmt st(repo.store().db(),
-          "SELECT id, time, step, ns, commit_hash, agent, message FROM history WHERE branch = ? "
+          "SELECT id, time, step, gen, commit_hash, agent, message FROM wstep WHERE branch = ? "
           "ORDER BY id DESC LIMIT ?");
   st.bind(1, repo.branch()).bind(2, (long long)(limit > 0 ? limit : 1000000));
   std::vector<HistoryEntry> out;
@@ -106,7 +116,7 @@ std::vector<HistoryEntry> history(Repo& repo, int limit) {
 
 std::optional<HistoryEntry> history_entry(Repo& repo, long long id) {
   Stmt st(repo.store().db(),
-          "SELECT id, time, step, ns, commit_hash, agent, message FROM history WHERE id = ?");
+          "SELECT id, time, step, gen, commit_hash, agent, message FROM wstep WHERE id = ?");
   st.bind(1, id);
   if (!st.step()) return std::nullopt;
   return read_entry(st);
@@ -115,8 +125,10 @@ std::optional<HistoryEntry> history_entry(Repo& repo, long long id) {
 HistoryEntry rollback(Repo& repo, long long id) {
   auto e = history_entry(repo, id);
   if (!e) throw std::runtime_error("no history entry @" + std::to_string(id));
-  if (!repo.store().has(e->ns)) throw std::runtime_error("history entry @" + std::to_string(id) + " was pruned");
-  repo.set_work_ns_hash(e->ns, "rollback", "back to @" + std::to_string(id) + " (" + e->step + ")");
+  // The state after that step, rebuilt by undoing the steps since. It replaces
+  // the working state, as a new step.
+  Namespace then = work_rows_at(repo, id);
+  repo.set_work_ns(then, "rollback", "back to @" + std::to_string(id) + " (" + e->step + ")");
   // Locks kept until a push for work that is now undone have nothing left to wait for.
   try {
     release_landed_locks(repo);
@@ -133,7 +145,7 @@ Hash resolve_ns(Repo& repo, const std::string& ref) {
   if (ref[0] == '@') {
     auto e = history_entry(repo, std::stoll(ref.substr(1)));
     if (!e) throw std::runtime_error("no history entry " + ref);
-    return e->ns;
+    return stage_namespace(s, work_rows_at(repo, e->id));
   }
   if (starts_with(ref, "head~")) {
     int n = std::stoi(ref.substr(5));

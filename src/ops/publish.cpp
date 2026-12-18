@@ -105,6 +105,38 @@ nlohmann::json publish(Repo& repo, const std::string& branch_in) {
   for(auto& b:c.publish_alias_branches)
     if(std::find(branches.begin(),branches.end(),b)==branches.end())branches.push_back(b);
   for(auto& b:branches)must(git(dir,"check-ref-format "+shell_quote("refs/heads/"+b)),"validate publish branch");
+  // Nothing to publish: this head is the one last published, the working copy
+  // is at its commit, and every destination has that commit on every branch.
+  // Asking the destinations is a few small requests; nothing is fetched,
+  // rendered, read or hashed. Anything else (a destination that lacks it or
+  // cannot be asked, a working copy somewhere else) takes the full route below.
+  if(s.ref("publish/"+branch).value_or("")==*head) {
+    auto tip=git(dir,"log -1 --format=%s"),at=git(dir,"rev-parse HEAD");
+    std::string commit_id=trim(at.output);
+    bool same=tip.code==0&&at.code==0&&!commit_id.empty()&&
+              trim(tip.output).rfind("hashstash publish #"+short_hash(*head)+" ",0)==0;
+    std::vector<std::pair<std::string,std::string>> ask;
+    if(!remote.empty())ask.emplace_back("primary",remote);
+    if(!c.publish_mirror_remote.empty())ask.emplace_back("mirror",c.publish_mirror_remote);
+    nlohmann::json have=nlohmann::json::array();
+    for(auto& [label,destination]:ask) {
+      for(auto& b:branches) {
+        if(!same)break;
+        auto r=git(dir,"ls-remote --heads "+shell_quote(destination)+" "+shell_quote("refs/heads/"+b));
+        std::istringstream in(r.output);std::string h;in>>h;
+        same=r.code==0&&h==commit_id;
+      }
+      if(same)have.push_back({{"destination",label},{"branches",branches},{"git_commit",commit_id},{"verified",true}});
+    }
+    if(same) {
+      audit.annotate({{"skipped","already published"},{"destinations",have.size()}});
+      nlohmann::json out={{"commit",short_hash(*head)},{"dir",to_generic(dir)},{"written",0},{"deleted",0},
+        {"changed",false},{"skipped","already published: the head and every destination are as the last publish left them"},
+        {"destinations",have},{"parity_verified",!ask.empty()}};
+      if(!remote.empty())out["pushed"]=remote+"/"+c.publish_branch;
+      return out;
+    }
+  }
   if(!remote.empty())must(git(dir,"fetch -q "+shell_quote(remote)),"git fetch");
   std::string tracking=remote+"/"+c.publish_branch;
   if(!remote.empty()&&git(dir,"rev-parse --verify -q "+shell_quote(tracking)).code==0)

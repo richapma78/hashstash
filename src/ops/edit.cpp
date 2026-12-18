@@ -280,7 +280,6 @@ EditOutcome replace_def(Repo& repo, Namespace& ns_io, const std::string& qname,
                         const std::string& text, const std::string& base, const std::string& reason) {
   return guarded([&](EditOutcome& o) {
     Store& s = repo.store();
-    o.base_namespace = put_namespace(s, ns_io);
     Namespace ns = ns_io;
     QName q = parse_qname(qname);
     const Language& lang = lang_of_file(ns, s, q.file);
@@ -358,7 +357,6 @@ EditOutcome add_def(Repo& repo, Namespace& ns_io, const std::string& file,
                     const std::string& text, const std::string& reason) {
   return guarded([&](EditOutcome& o) {
     Store& s = repo.store();
-    o.base_namespace = put_namespace(s, ns_io);
     Namespace ns = ns_io;
     std::string clean = clean_text(text);
     if (clean.empty()) throw std::runtime_error("no code given");
@@ -435,7 +433,6 @@ EditOutcome add_def(Repo& repo, Namespace& ns_io, const std::string& file,
 EditOutcome delete_def(Repo& repo, Namespace& ns_io, const std::string& qname) {
   return guarded([&](EditOutcome& o) {
     Store& s = repo.store();
-    o.base_namespace = put_namespace(s, ns_io);
     Namespace ns = ns_io;
     QName q = parse_qname(qname);
     const Language& lang = lang_of_file(ns, s, q.file);
@@ -496,15 +493,10 @@ void commit_edits(Repo& repo, const Namespace& ns, std::vector<EditOutcome*> out
     for (auto& q : o->removed) summary += (summary.empty() ? "" : "; ") + std::string("removed ") + q;
   }
   if (summary.size() > 500) summary = summary.substr(0, 497) + "...";
-  repo.store().transaction([&] {
-    for (auto* outcome : outcomes) {
-      if (!outcome->ok) continue;
-      if (!outcome->base_namespace.empty() && outcome->base_namespace != repo.work_ns_hash())
-        throw std::runtime_error("working store changed during this edit; reload the stored definitions and retry");
-      break;
-    }
-    repo.set_work_ns(ns, "update", summary);
-  });
+  // Saved as its difference from the state the edit started on: the rows of
+  // the definitions it changed, each checked to be the one it read. Another
+  // agent's save in between does not refuse it, unless it changed the same row.
+  repo.set_work_ns(ns, "update", summary);
   for (auto* o : outcomes) {
     if (!o->ok) continue;
     o->test_warnings = missing_tests(repo, ns, &o->changed);

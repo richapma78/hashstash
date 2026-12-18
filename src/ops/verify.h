@@ -17,9 +17,10 @@ namespace hs {
 
 // all = check every definition, not just those changed since HEAD.
 // only = the changes a commit will name. whole_state = the working state as
-// it is, whoever wrote it (the hub checking a push it received).
+// it is, whoever wrote it. state = a stored namespace to check instead of the
+// working state, which is left alone (the hub checking a push it received).
 nlohmann::json verify(Repo& repo, bool all = false, const std::vector<std::string>& only = {},
-                      bool whole_state = false);
+                      bool whole_state = false, const Hash& state = {});
 // "passed", "failed", or "" if never verified.
 std::string verification_status(Repo& repo, const Hash& ns);
 

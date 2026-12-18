@@ -23,12 +23,16 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <vector>
 
 #include "hub/access.h"
 #include "hub/backend.h"
+#include "hub/workspace.h"
 
 namespace hs {
 
@@ -42,6 +46,11 @@ struct HubOptions {
   // checking that a hub works the way a scaled one would).
   std::string cache_dir;
   bool force_cache = false;
+  // Runs a publish job somewhere other than this process and returns its
+  // report (hshub serve starts a low-priority process for it, so a large
+  // publish costs the hub no memory and the machine little attention).
+  // Unset: publish jobs run in this process.
+  std::function<std::string(const std::string& project, const std::string& branch)> publish_runner;
 };
 
 class HubService {
@@ -55,6 +64,13 @@ class HubService {
                         const std::string& key = "");
   // Runs queued background jobs (publish) until none are left. Returns how many ran.
   int run_jobs();
+  // Scheduled publishing: queues a publish for every project whose [publish]
+  // nightly time has come since its last scheduled run. now and started (when
+  // this hub came up) are seconds since the epoch. A run that is late (the
+  // hub was off at its time) waits until the hub has been up for ten minutes,
+  // so it does not land on the machine while it is starting. Returns how many
+  // were queued.
+  int schedule_publishes(long long now, long long started);
   // Posts new events to webhook subscribers. Returns how many posts were made.
   int deliver_webhooks();
   HubBackend& backend() { return backend_; }
@@ -79,10 +95,30 @@ class HubService {
   // The project's workspace, brought up to date (nullptr if no such project).
   // Hold the project's state lock while using it.
   Workspace* workspace(const std::string& project);
+  // A connection of its own to the project for one tool call, acting as
+  // agent: calls for one project then run side by side instead of one after
+  // the other under its state lock (as several hs mcp processes do on one
+  // local store). Connections are kept for the next call, so what one has
+  // read of the working state serves again while the state is unchanged.
+  // nullopt for a cached workspace. Give it back with release when the call
+  // is done; drop it instead if the call threw.
+  std::optional<WorkspaceConnection> connect(const std::string& project, Workspace& ws, const std::string& agent);
+  void release(const std::string& project, WorkspaceConnection&& c);
+  // Lets go of what projects nobody has used for a while hold in memory: idle
+  // connections and the working state read for them. Returns how many projects
+  // were trimmed. The hub's memory follows what is in use, not what ever was.
+  int trim_idle(long long now, long long idle_seconds = 120);
 
  private:
   struct ProjectLocks {
     std::timed_mutex state, publish;
+    std::mutex pool;                         // guards idle
+    std::vector<WorkspaceConnection> idle;   // connections waiting for the next call
+    std::string idle_config;                 // the settings they were opened with
+    // The working state as a connection last read it: one copy for the
+    // project, handed to whichever connection serves the next call.
+    std::shared_ptr<const Namespace> snapshot;
+    long long last_use = 0;
   };
   ProjectLocks& locks(const std::string& project);
   std::string run_job(const HubJob& job);

@@ -4,6 +4,7 @@
 #include <sqlite3.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <stdexcept>
 
 #include "core/diagnostics.h"
@@ -150,19 +151,98 @@ CREATE INDEX IF NOT EXISTS name_index_file ON name_index(file);
 CREATE INDEX IF NOT EXISTS name_index_hash ON name_index(hash);
 CREATE VIRTUAL TABLE IF NOT EXISTS name_fts USING fts5(qname, short, signature, doc, tokenize='unicode61 tokenchars ''_''');
 
--- Lifecycle history: every change to a branch's working state (import, update,
--- commit, verify, rollback...). Rolling back adds an entry, so nothing is lost.
-CREATE TABLE IF NOT EXISTS history (
+-- The working state (uncommitted), as rows: see docs/WORKING-STATE.md and
+-- ops/workrows.h. Content and layout are separate rows, so agents changing
+-- different definitions write different rows.
+-- A file: kind, language, the text after its last block (all of its text when
+-- it has no definitions) and, for a blob, its hash. For a split file, hash is
+-- the file object built from the rows when it was last saved.
+CREATE TABLE IF NOT EXISTS wfile (
+  branch TEXT NOT NULL,
+  path TEXT NOT NULL,
+  kind TEXT NOT NULL,           -- file | blob
+  lang TEXT NOT NULL,
+  tail BLOB NOT NULL,
+  hash TEXT NOT NULL,
+  PRIMARY KEY (branch, path)
+) WITHOUT ROWID;
+-- A block's content: a definition (d) or a fragment (f), keyed by lineage id.
+CREATE TABLE IF NOT EXISTS wblock (
+  branch TEXT NOT NULL,
+  id TEXT NOT NULL,
+  type TEXT NOT NULL,           -- d | f
+  lang TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  tail BLOB NOT NULL,           -- d: its text after its last child (all of it without children)
+  frag TEXT NOT NULL,           -- f: the fragment object
+  norm TEXT NOT NULL,           -- d: norm and lines of its own text, valid for the text hashing to own
+  lines INTEGER NOT NULL,
+  own TEXT NOT NULL,
+  tree TEXT NOT NULL,           -- d: the def object built from the rows when its file was last saved
+  qname TEXT NOT NULL,          -- d: its qualified name then
+  PRIMARY KEY (branch, id)
+) WITHOUT ROWID;
+-- A block's place: its container (f:<path>, or the id of the definition it is
+-- in), its order there (okey, then block), and the text before it.
+CREATE TABLE IF NOT EXISTS wplace (
+  branch TEXT NOT NULL,
+  block TEXT NOT NULL,
+  file TEXT NOT NULL,
+  container TEXT NOT NULL,
+  okey TEXT NOT NULL,
+  pre BLOB NOT NULL,
+  PRIMARY KEY (branch, block)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS wplace_file ON wplace(branch, file);
+CREATE INDEX IF NOT EXISTS wplace_order ON wplace(branch, container, okey, block);
+CREATE TABLE IF NOT EXISTS wtest (
+  branch TEXT NOT NULL, def TEXT NOT NULL, test TEXT NOT NULL,
+  PRIMARY KEY (branch, def, test)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS wtest_test ON wtest(branch, test);
+CREATE TABLE IF NOT EXISTS wattach (
+  branch TEXT NOT NULL, def TEXT NOT NULL, hash TEXT NOT NULL,
+  PRIMARY KEY (branch, def)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS wignore (
+  branch TEXT NOT NULL, pattern TEXT NOT NULL, why TEXT NOT NULL,
+  PRIMARY KEY (branch, pattern)
+) WITHOUT ROWID;
+-- Who last wrote each uncommitted target (ops/scope.h), noted when it is written.
+CREATE TABLE IF NOT EXISTS wowner (
+  branch TEXT NOT NULL, target TEXT NOT NULL, agent TEXT NOT NULL, step INTEGER NOT NULL,
+  PRIMARY KEY (branch, target)
+) WITHOUT ROWID;
+-- One row per branch: how many times its working state changed. A reader that
+-- has the rows of one count need not read them again while it is unchanged.
+CREATE TABLE IF NOT EXISTS wstate (
+  branch TEXT PRIMARY KEY, gen INTEGER NOT NULL
+) WITHOUT ROWID;
+-- Lifecycle history: every step on a branch (import, update, commit, verify,
+-- rollback...) and, in wchange, what it changed: before and after per file,
+-- name, test link, note and ignore rule. A recorded state is rebuilt by undoing
+-- the steps after it. Rolling back adds a step, so nothing is lost.
+CREATE TABLE IF NOT EXISTS wstep (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   branch TEXT NOT NULL,
+  gen INTEGER NOT NULL,         -- the working state's count after this step
   time INTEGER NOT NULL,
   step TEXT NOT NULL,
-  ns TEXT NOT NULL,
   commit_hash TEXT NOT NULL,
   agent TEXT NOT NULL,
   message TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS history_branch ON history(branch, id);
+CREATE INDEX IF NOT EXISTS wstep_branch ON wstep(branch, id);
+CREATE TABLE IF NOT EXISTS wchange (
+  step INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  kind TEXT NOT NULL,           -- file | name | test | notes | ignore
+  key TEXT NOT NULL,
+  before TEXT NOT NULL,         -- "" = absent
+  after TEXT NOT NULL,
+  PRIMARY KEY (step, seq)
+) WITHOUT ROWID;
 
 -- Verification results, keyed by the namespace they were run against.
 CREATE TABLE IF NOT EXISTS verification (
@@ -305,7 +385,14 @@ CREATE TABLE IF NOT EXISTS purged (
 ) WITHOUT ROWID;
 )SQL";
 
-Store::Store(const std::string& db_path, bool read_only) {
+OldStoreFormat::OldStoreFormat(const std::string& path, int v)
+    : std::runtime_error("store " + path + " uses format " + std::to_string(v) + ", from an older hashstash; this one "
+                         "works on format " + std::to_string(kStoreVersion) + ". Convert it with: hs migrate (in the "
+                         "project), or hshub migrate --root <data folder> for a hub's projects. It keeps a backup "
+                         "copy. Nothing was changed."),
+      version(v) {}
+
+Store::Store(const std::string& db_path, bool read_only, bool migrating) {
   if (sqlite3_open_v2(db_path.c_str(), &db_, read_only ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
     std::string msg = db_ ? sqlite3_errmsg(db_) : "out of memory";
     sqlite3_close(db_);
@@ -338,6 +425,18 @@ Store::Store(const std::string& db_path, bool read_only) {
     if (st.step()) found = st.text(0);
   }
   int version = found.empty() ? 0 : std::stoi(found);
+  if (version == 0) {  // no format recorded: a new store, unless it already holds a project
+    Stmt st(db_, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ref'");
+    if (st.step()) {
+      Stmt any(db_, "SELECT 1 FROM ref LIMIT 1");
+      if (any.step()) version = 1;
+    }
+  }
+  if (version != 0 && version < kStoreVersion && !migrating) {
+    sqlite3_close(db_);
+    db_ = nullptr;
+    throw OldStoreFormat(db_path, version);
+  }
   if (version > kStoreVersion)
     throw std::runtime_error("store " + db_path + " uses format " + std::to_string(version) +
                              ", written by a newer hashstash; this one reads up to format " +
@@ -354,6 +453,10 @@ Store::Store(const std::string& db_path, bool read_only) {
       /* 3 -> 4: delta renders: the manifest records each file's size and mtime */
       {"ALTER TABLE render_manifest ADD COLUMN size INTEGER NOT NULL DEFAULT -1",
        "ALTER TABLE render_manifest ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0"},
+      /* 4 -> 7: the working state as rows. The tables are in the schema above;
+         the rows of an existing store are written by ops/migrate.h, which then
+         records format 7. 5 and 6 are not used. */
+      {}, {}, {},
   };
   for (int v = version; v < kStoreVersion; ++v) {
     for (const char* sql : kMigrations.at(v)) {
@@ -363,8 +466,50 @@ Store::Store(const std::string& db_path, bool read_only) {
       }
     }
   }
-  if (version != kStoreVersion)
-    exec(("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '" + std::to_string(kStoreVersion) + "')").c_str());
+  // An existing store being converted keeps its format number until its rows
+  // are written (ops/migrate.h); it is at least the last namespace format now.
+  if (version != 0 && migrating) set_format(std::max(version, kNamespaceStoreVersion));
+  else if (version != kStoreVersion) set_format(kStoreVersion);
+}
+
+int Store::format() const {
+  Stmt st(db_, "SELECT value FROM meta WHERE key = 'schema_version'");
+  return st.step() ? std::stoi(st.text(0)) : 0;
+}
+
+void Store::set_format(int version) {
+  Stmt st(db_, "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)");
+  st.bind(1, std::to_string(version)).run();
+}
+
+void Store::snapshot(const std::function<void()>& fn) {
+  if (tx_depth_ > 0 || !sqlite3_get_autocommit(db_)) {  // already on one view
+    fn();
+    return;
+  }
+  exec("BEGIN");
+  try {
+    fn();
+  } catch (...) {
+    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    throw;
+  }
+  exec("COMMIT");
+}
+
+void Store::stage(const std::string& kind, const std::string& body, const Hash& h) {
+  for (auto& [hash, o] : staged_)
+    if (hash == h) return;
+  if (staged_.size() >= 6) staged_.erase(staged_.begin());
+  staged_.emplace_back(h, Object{kind, body});
+}
+
+void Store::persist(const Hash& h) {
+  for (auto& [hash, o] : staged_)
+    if (hash == h) {
+      put(o.kind, o.body);
+      return;
+    }
 }
 
 Store::~Store() { sqlite3_close(db_); }
@@ -391,6 +536,7 @@ void Store::transaction(const std::function<void()>& fn) {
   } catch (...) {
     log_event({}, "store.transaction.rollback", {{"sqlite_code",sqlite3_extended_errcode(db_)},{"error",sqlite3_errmsg(db_)},{"already_rolled_back",bool(sqlite3_get_autocommit(db_))}});
     --tx_depth_;
+    ++rollbacks_;
     // SQLITE_FULL/IOERR may already have rolled back. Preserve the original
     // failure, and roll back failed COMMITs as well as failed statements.
     if (!sqlite3_get_autocommit(db_)) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
@@ -413,7 +559,11 @@ std::optional<Object> Store::get(const Hash& h) const {
     ? "SELECT kind, CASE WHEN length(body) <= 67108864 THEN body ELSE NULL END FROM object WHERE hash = ?"
     : "SELECT kind, body FROM object WHERE hash = ?");
   st.bind(1, h);
-  if (!st.step()) return std::nullopt;
+  if (!st.step()) {
+    for (auto& [hash, o] : staged_)
+      if (hash == h) return o;
+    return std::nullopt;
+  }
   if (st.is_null(1)) throw std::runtime_error("Object exceeds the 64 MiB browser read limit. Inspect this content locally.");
   return Object{st.text(0), st.blob(1)};
 }
@@ -429,7 +579,10 @@ Object Store::must_get(const Hash& h) const {
 std::string Store::kind_of(const Hash& h) const {
   Stmt st(db_, "SELECT kind FROM object WHERE hash = ?");
   st.bind(1, h);
-  return st.step() ? st.text(0) : std::string();
+  if (st.step()) return st.text(0);
+  for (auto& [hash, o] : staged_)
+    if (hash == h) return o.kind;
+  return std::string();
 }
 std::vector<std::pair<Hash, std::string>> Store::object_kinds() const {
   std::vector<std::pair<Hash, std::string>> out;

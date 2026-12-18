@@ -1,4 +1,5 @@
 #include "ops/repo.h"
+#include "ops/workrows.h"
 
 #include <cstdlib>
 #include <stdexcept>
@@ -10,8 +11,8 @@ namespace hs {
 
 Hash empty_namespace(Store& s) { return put_namespace(s, Namespace{}); }
 
-Repo::Repo(fs::path root, bool read_only) : root_(std::move(root)) {
-  store_ = std::make_unique<Store>(to_generic(hs_dir() / "store.db"), read_only);
+Repo::Repo(fs::path root, bool read_only, bool migrating) : root_(std::move(root)), read_only_(read_only) {
+  store_ = std::make_unique<Store>(to_generic(hs_dir() / "store.db"), read_only, migrating);
   load_config();
 }
 
@@ -81,6 +82,8 @@ approval = "both" # local | hub | both | off
 # remote  = "origin"             # remote name or URL; empty = commit only
 # branch  = "main"
 # on_push = false                # hub: publish after every accepted push
+# nightly = "02:00"              # hub: publish every day at this time (the hub's clock); a run
+#                                # missed while the hub was off is made up after it starts
 )";
 
 std::unique_ptr<Repo> Repo::init(const fs::path& root, const std::string& name) {
@@ -92,12 +95,12 @@ std::unique_ptr<Repo> Repo::init(const fs::path& root, const std::string& name) 
   auto repo = std::unique_ptr<Repo>(new Repo(root));
   Store& s = repo->store();
   s.transaction([&] {
-    Hash ns = empty_namespace(s);
+    empty_namespace(s);  // stored: it is the head state of a branch without commits
     s.set_ref("HEAD", "main");
     s.set_ref("branch/main", "");
-    s.set_ref("work/main", ns);
     s.set_ref("project/name", name);
   });
+  repo->work_ns();  // the branch's working rows: none yet, and counted from here
   return repo;
 }
 
@@ -111,13 +114,21 @@ std::unique_ptr<Repo> Repo::open_readonly(const fs::path& root) {
   return std::unique_ptr<Repo>(new Repo(root, true));
 }
 
+std::unique_ptr<Repo> Repo::open_migrating(const fs::path& root) {
+  return std::unique_ptr<Repo>(new Repo(root, false, true));
+}
+
 void Repo::load_config() { config_ = read_config(hs_dir()); }
 
 // A small TOML subset: [sections], key = "string" | number | ["a", "b"], # comments.
 Config Repo::read_config(const fs::path& hs_dir) {
-  Config config_;
   fs::path p = hs_dir / "config.toml";
-  if (!fs::exists(p)) return config_;
+  if (!fs::exists(p)) return Config{};
+  return parse_config(read_file(p));
+}
+
+Config Repo::parse_config(const std::string& text) {
+  Config config_;
   std::string section;
   auto strip = [](std::string line) {  // drops a # comment outside quotes
     bool in_str = false;
@@ -130,7 +141,7 @@ Config Repo::read_config(const fs::path& hs_dir) {
     }
     return trim(line);
   };
-  auto lines = split_lines(read_file(p));
+  auto lines = split_lines(text);
   for (size_t li = 0; li < lines.size(); ++li) {
     std::string line = strip(lines[li]);
     if (line.empty()) continue;
@@ -179,6 +190,7 @@ Config Repo::read_config(const fs::path& hs_dir) {
     else if (key == "publish.mirror_remote") config_.publish_mirror_remote = unquote(val);
     else if (key == "publish.branch") config_.publish_branch = unquote(val);
     else if (key == "publish.on_push") config_.publish_on_push = unquote(val) == "true";
+    else if (key == "publish.nightly") config_.publish_nightly = unquote(val);
     else if ((key == "import.ignore" || key == "tests.exempt" || key == "tests.cpp_tests" || key == "publish.alias_branches") && val.size() >= 2 && val.front() == '[') {
       auto& list = key == "publish.alias_branches" ? config_.publish_alias_branches : key == "import.ignore" ? config_.ignore : key == "tests.cpp_tests" ? config_.cpp_tests : config_.tests_exempt;
       list.clear();
@@ -210,42 +222,102 @@ Hash Repo::head_ns_hash() {
   return load_commit(*store_, *c).ns;
 }
 
-Hash Repo::work_ns_hash() {
-  auto h = store_->ref("work/" + branch());
-  if (!h || h->empty()) return head_ns_hash();
-  return *h;
+// The rows of the current branch as a namespace, read once per change of the
+// rows: a process that reads the state again and again (the MCP server) pays
+// for it only when someone saved.
+std::shared_ptr<const Namespace> Repo::work_snapshot() {
+  std::string b = branch();
+  std::shared_ptr<const Namespace> found;
+  bool missing = false;
+  store_->snapshot([&] {
+    WorkStamp stamp = work_rows_stamp(*store_, b);
+    if (!stamp.exists) {
+      missing = true;
+      return;
+    }
+    if (work_ && work_branch_ == b && work_->gen == stamp.gen && work_rollbacks_ == store_->rollbacks()) {
+      found = work_;
+      return;
+    }
+    auto ns = std::make_shared<Namespace>(work_rows_load(*store_, b));
+    ns->gen = stamp.gen;
+    found = ns;
+  });
+  if (missing) {
+    // A branch with no rows yet (a new store or branch): its state is HEAD's.
+    Hash head = head_ns_hash();
+    Namespace at_head = head_commit() ? load_namespace(*store_, head) : Namespace{};
+    if (read_only_) {
+      auto ns = std::make_shared<Namespace>(std::move(at_head));
+      ns->gen = 0;
+      return ns;
+    }
+    work_rows_save(*this, nullptr, at_head, WorkSaveOptions{"init", "", true});
+    return work_snapshot();
+  }
+  adopt_work(found);
+  return found;
 }
 
-Namespace Repo::work_ns() { return load_namespace(*store_, work_ns_hash()); }
+// Entries (files and names) up to which a process keeps the state it read.
+// boneyard has 4,400, MultiLaserAblation 21,000; a project of 170,000 would
+// cost tens of megabytes in every process, and is read again each time instead.
+static const size_t kWorkCacheEntries = 60000;
+
+void Repo::adopt_work(std::shared_ptr<const Namespace> ns) {
+  if (ns && ns->files.size() + ns->lineage.size() > kWorkCacheEntries) ns.reset();
+  work_ = std::move(ns);
+  work_branch_ = branch();
+  work_rollbacks_ = store_->rollbacks();
+  if (!work_) work_hashed_.reset();
+}
+
+Namespace Repo::work_ns() {
+  auto snap = work_snapshot();
+  Namespace out = *snap;
+  out.base = snap;
+  return out;
+}
+
+Hash Repo::work_ns_hash() {
+  auto snap = work_snapshot();
+  // Hashed once per state: the object stays in memory for whoever loads it.
+  if (snap.get() != work_hashed_.get() || store_->kind_of(work_hash_).empty()) {
+    work_hash_ = stage_namespace(*store_, *snap);
+    work_hashed_ = snap.get() == work_.get() ? snap : nullptr;  // kept only with the state itself
+  }
+  return work_hash_;
+}
 
 void Repo::set_work_ns(const Namespace& ns, const std::string& step, const std::string& message) {
-  set_work_ns_hash(put_namespace(*store_, ns), step, message);
+  OperationLog audit(hs_dir()/"logs","store.update",{{"step",step},{"agent",agent()}});
+  auto saved = work_rows_save(*this, ns.base.get(), ns, WorkSaveOptions{step, message, false});
+  audit.annotate({{"changed",saved.changed},{"gen",saved.gen},{"files",saved.files.size()},{"plan_ms",saved.plan_ms},
+                  {"write_ms",saved.write_ms},{"index_ms",saved.index_ms}});
 }
 
 void Repo::set_work_ns_hash(const Hash& h, const std::string& step, const std::string& message) {
-  OperationLog audit(hs_dir()/"logs","store.update",{{"step",step},{"agent",agent()},{"before",work_ns_hash()},{"after",h}});
-  store_->transaction([&] {
-    bool changed = work_ns_hash() != h;
-    if (!changed) return;
-    Namespace previous = work_ns();
-    store_->set_ref("work/" + branch(), h);
-    rebuild_index(*this, &previous);
-    if (changed) record(step, h, "", message);
-  });
+  OperationLog audit(hs_dir()/"logs","store.update",{{"step",step},{"agent",agent()},{"after",h}});
+  Namespace ns = load_namespace(*store_, h);
+  auto saved = work_rows_save(*this, nullptr, ns, WorkSaveOptions{step, message, true});
+  audit.annotate({{"changed",saved.changed}});
+}
+
+void Repo::follow_work_ns(const Hash& from, const Hash& to, const std::string& step, const std::string& message) {
+  OperationLog audit(hs_dir()/"logs","store.update",{{"step",step},{"agent",agent()},{"before",from},{"after",to}});
+  Namespace before = from.empty() || !store_->get(from) ? Namespace{} : load_namespace(*store_, from);
+  Namespace after = load_namespace(*store_, to);
+  work_snapshot();  // the rows exist
+  before.gen = -2;  // never the rows' count: other writers may have been there
+  auto saved = work_rows_save(*this, &before, after, WorkSaveOptions{step, message, true});
+  audit.annotate({{"changed",saved.changed}});
 }
 
 void Repo::record(const std::string& step, const Hash& ns, const std::string& commit,
                   const std::string& message) {
-  Stmt st(store_->db(),
-          "INSERT INTO history(branch, time, step, ns, commit_hash, agent, message) VALUES (?, ?, ?, ?, ?, ?, ?)");
-  st.bind(1, branch()).bind(2, now_seconds()).bind(3, step).bind(4, ns).bind(5, commit)
-      .bind(6, agent()).bind(7, message).run();
-  if (config_.history_keep > 0) {
-    Stmt prune(store_->db(),
-               "DELETE FROM history WHERE branch = ? AND id <= "
-               "(SELECT id FROM history WHERE branch = ? ORDER BY id DESC LIMIT 1 OFFSET ?)");
-    prune.bind(1, branch()).bind(2, branch()).bind(3, (long long)config_.history_keep).run();
-  }
+  (void)ns;
+  work_snapshot();  // the rows exist
+  work_rows_record(*this, step, commit, message);
 }
 
 Actor Repo::actor() const {

@@ -283,15 +283,22 @@ struct Resolver {
 
 }  // namespace
 
-void rebuild_index(Repo& repo, const Namespace* previous) {
+void rebuild_index(Repo& repo, const Namespace* previous, const Namespace* current, const std::vector<std::string>* changed) {
   Store& s = repo.store();
-  Namespace ns = repo.work_ns();
+  Namespace read;
+  if (!current) {
+    read = repo.work_ns();
+    current = &read;
+  }
+  const Namespace& ns = *current;
   const bool incremental = previous != nullptr;
   std::set<std::string> changed_files, dirty, removed, symbols, modules, dependent_files;
   std::map<std::string, Node> old_nodes;
   std::map<std::string, std::pair<std::string, int>> old_meta;
   std::vector<FlatDef> flat;
-  if (incremental) {
+  if (incremental && changed) {
+    changed_files.insert(changed->begin(), changed->end());
+  } else if (incremental) {
     for (auto& [path, entry] : ns.files) {
       auto old = previous->files.find(path);
       if (old == previous->files.end() || old->second.kind != entry.kind || old->second.hash != entry.hash)
@@ -416,8 +423,9 @@ void rebuild_index(Repo& repo, const Namespace* previous) {
       ins.reset();
     }
     auto mark = [&] {
-      Stmt done(s.db(), "INSERT OR REPLACE INTO meta(key,value) VALUES ('index_namespace',?)");
-      done.bind(1,repo.work_ns_hash()).run();
+      // Which state the index describes: the branch and its change count.
+      Stmt done(s.db(), "INSERT OR REPLACE INTO meta(key,value) VALUES ('index_state',?)");
+      done.bind(1,repo.branch()+"@"+std::to_string(ns.gen)).run();
     };
     if (incremental && dirty.empty()) { mark(); return; }
     Resolver r;

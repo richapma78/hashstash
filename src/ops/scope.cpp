@@ -12,6 +12,7 @@
 #include "ops/diff.h"
 #include "ops/locks.h"
 #include "ops/query.h"
+#include "ops/workrows.h"
 
 namespace hs {
 namespace {
@@ -435,65 +436,10 @@ void take_keys(Map& out, const Map& base, const Map& work, const std::string& pr
     if (!work.count(k) && take.count(prefix + k)) out.erase(k);
 }
 
-// Who last wrote each wanted target: the agent of the newest history step that changed it.
+// Who last wrote each wanted target: noted when it was written (ops/workrows.h).
 std::map<std::string, std::string> owners(Repo& repo, const Hash& head_ns, const std::set<std::string>& wanted) {
-  std::map<std::string, std::string> by;
-  Store& s = repo.store();
-  struct Row {
-    std::string ns, agent, step;
-  };
-  std::vector<Row> rows;
-  {
-    Stmt st(s.db(), "SELECT ns, agent, step FROM history WHERE branch = ? ORDER BY id DESC LIMIT 600");
-    st.bind(1, repo.branch());
-    while (st.step()) rows.push_back({st.text(0), st.text(1), st.text(2)});
-  }
-  // Since the working state last was HEAD's, every difference is newer than
-  // that. One agent alone since then wrote them all: nothing to compare.
-  size_t end = rows.size();
-  for (size_t i = 0; i < rows.size(); ++i)
-    if (rows[i].ns == head_ns) {
-      end = i;
-      break;
-    }
-  if (end < rows.size()) {
-    std::set<std::string> agents;
-    for (size_t i = 0; i < end; ++i) agents.insert(rows[i].agent);
-    if (agents.size() == 1) {
-      for (auto& t : wanted) by[t] = *agents.begin();
-      return by;
-    }
-  }
-  std::map<std::string, std::shared_ptr<Namespace>> loaded;
-  auto ns = [&](const std::string& h) {
-    auto it = loaded.find(h);
-    if (it != loaded.end()) return it->second;
-    if (loaded.size() > 2) loaded.clear();
-    return loaded[h] = std::make_shared<Namespace>(h.empty() || !s.has(h) ? Namespace{} : load_namespace(s, h));
-  };
-  for (size_t i = 0; i < end && by.size() < wanted.size();) {
-    std::string older = i + 1 < rows.size() ? rows[i + 1].ns : std::string();
-    if (older == rows[i].ns) {  // a step that left the state as it was
-      ++i;
-      continue;
-    }
-    // Verification puts another state in place for its run and the old one
-    // back afterwards (the hub does, for a push): neither step wrote anything.
-    if (rows[i].step == "verify") {
-      size_t same = 0;
-      for (size_t j = i + 1; j < rows.size() && !same; ++j)
-        if (rows[j].ns == rows[i].ns) same = j;
-      if (same) {
-        i = same;
-        continue;
-      }
-    }
-    auto after = ns(rows[i].ns), before = ns(older);
-    for (auto& c : changes_between(s, *before, *after))
-      if (wanted.count(c.target) && !by.count(c.target)) by[c.target] = rows[i].agent;
-    ++i;
-  }
-  return by;
+  (void)head_ns;
+  return work_rows_owners(repo, std::vector<std::string>(wanted.begin(), wanted.end()));
 }
 
 std::vector<WorkChange> with_owners(Repo& repo, const Hash& head_ns, std::vector<WorkChange> changes) {

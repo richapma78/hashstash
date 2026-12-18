@@ -33,7 +33,8 @@ nlohmann::json log(Repo& repo, int limit, const std::string& name = "");
 struct HistoryEntry {
   long long id = 0;
   long long time = 0;
-  std::string step, ns, commit, agent, message;
+  std::string step, commit, agent, message;
+  long long gen = 0;  // the working state's change count after it: equal counts, the same state
 };
 std::vector<HistoryEntry> history(Repo& repo, int limit);
 std::optional<HistoryEntry> history_entry(Repo& repo, long long id);

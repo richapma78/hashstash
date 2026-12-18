@@ -45,21 +45,27 @@ static json parse_kind(const Store& s, const Hash& h, const char* kind) {
   return json::parse(o.body);
 }
 
-Hash put_def(Store& s, const Def& d) {
+static std::string def_body(const Def& d) {
   json j = {{"lang", d.lang}, {"kind", d.kind}, {"name", d.name},
             {"norm", d.norm}, {"lines", d.lines}, {"parts", parts_to_json(d.parts)}};
-  return s.put("def", j.dump());
+  return j.dump();
 }
+
+Hash put_def(Store& s, const Def& d) { return s.put("def", def_body(d)); }
+Hash hash_def(const Def& d) { return hash_bytes("def", def_body(d)); }
 
 Hash put_frag(Store& s, const Frag& f) {
   json j = {{"id", f.id}, {"label", f.label}, {"text", f.text}};
   return s.put("frag", j.dump());
 }
 
-Hash put_file(Store& s, const FileTrail& f) {
+static std::string file_body(const FileTrail& f) {
   json j = {{"lang", f.lang}, {"parts", parts_to_json(f.parts)}};
-  return s.put("file", j.dump());
+  return j.dump();
 }
+
+Hash put_file(Store& s, const FileTrail& f) { return s.put("file", file_body(f)); }
+Hash hash_file(const FileTrail& f) { return hash_bytes("file", file_body(f)); }
 
 static std::string namespace_body(const Namespace& n) {
   json files = json::object();
@@ -75,6 +81,12 @@ static std::string namespace_body(const Namespace& n) {
 }
 
 Hash put_namespace(Store& s, const Namespace& n) { return s.put("namespace", namespace_body(n)); }
+Hash stage_namespace(Store& s, const Namespace& n) {
+  std::string body = namespace_body(n);
+  Hash h = hash_bytes("namespace", body);
+  s.stage("namespace", body, h);
+  return h;
+}
 Hash hash_namespace(const Namespace& n) { return hash_bytes("namespace", namespace_body(n)); }
 
 Hash put_commit(Store& s, const Commit& c) {

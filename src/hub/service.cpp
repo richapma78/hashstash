@@ -1,5 +1,6 @@
 #include "hub/service.h"
 
+#include <ctime>
 #include <deque>
 #include <optional>
 #include <set>
@@ -276,6 +277,82 @@ std::unique_lock<std::timed_mutex> HubService::lock_publish(const std::string& p
   return std::unique_lock<std::timed_mutex>(locks(project).publish);
 }
 
+std::optional<WorkspaceConnection> HubService::connect(const std::string& project, Workspace& ws, const std::string& agent) {
+  if (ws.cached()) return std::nullopt;
+  ProjectLocks& l = locks(project);
+  // The settings a connection reads when it is opened: one opened under other
+  // settings is not used again.
+  std::string config;
+  {
+    std::error_code ec;
+    fs::path p = ws.repo().hs_dir() / "config.toml";
+    auto t = fs::last_write_time(p, ec);
+    config = ec ? "" : std::to_string(t.time_since_epoch().count()) + "/" + std::to_string(fs::file_size(p, ec));
+  }
+  {
+    std::lock_guard<std::mutex> g(l.pool);
+    if (l.idle_config != config) {
+      l.idle.clear();
+      l.idle_config = config;
+    }
+    l.last_use = now_seconds();
+    if (!l.idle.empty()) {
+      WorkspaceConnection c = std::move(l.idle.back());
+      l.idle.pop_back();
+      c.repo->set_agent(agent);
+      c.repo->adopt_work(l.snapshot);
+      return c;
+    }
+  }
+  auto c = ws.connect(agent);
+  if (c) {
+    std::lock_guard<std::mutex> g(l.pool);
+    c->repo->adopt_work(l.snapshot);
+  }
+  return c;
+}
+
+void HubService::release(const std::string& project, WorkspaceConnection&& c) {
+  c.repo->set_agent("hub");
+  c.repo->set_actor(std::nullopt);
+  c.repo->set_authority(nullptr);
+  ProjectLocks& l = locks(project);
+  std::lock_guard<std::mutex> g(l.pool);
+  // The state it read (or saved) serves the project's next call; the
+  // connection itself keeps nothing while it waits.
+  if (auto seen = c.repo->work_cached(); seen && (!l.snapshot || seen->gen >= l.snapshot->gen)) l.snapshot = seen;
+  c.repo->adopt_work(nullptr);
+  l.last_use = now_seconds();
+  if (l.idle.size() < 4) l.idle.push_back(std::move(c));
+}
+
+int HubService::trim_idle(long long now, long long idle_seconds) {
+  std::vector<std::pair<std::string, ProjectLocks*>> all;
+  {
+    std::lock_guard<std::mutex> g(maps_mu_);
+    for (auto& [name, l] : locks_) all.emplace_back(name, l.get());
+  }
+  int trimmed = 0;
+  for (auto& [name, l] : all) {
+    {
+      std::lock_guard<std::mutex> g(l->pool);
+      if (now - l->last_use < idle_seconds) continue;
+      if (l->idle.empty() && !l->snapshot) continue;
+      l->idle.clear();
+      l->snapshot.reset();
+    }
+    // The workspace's own connection, if nobody is using it right now.
+    std::unique_lock<std::timed_mutex> held(l->state, std::try_to_lock);
+    if (held.owns_lock()) {
+      std::lock_guard<std::mutex> g(maps_mu_);
+      auto it = workspaces_.find(name);
+      if (it != workspaces_.end()) it->second->repo().adopt_work(nullptr);
+    }
+    ++trimmed;
+  }
+  return trimmed;
+}
+
 Workspace* HubService::workspace(const std::string& project) {
   Workspace* ws = nullptr;
   {
@@ -360,15 +437,11 @@ json HubService::push(const std::string& project, ProjectStore& p, const json& r
     Workspace* ws = workspace(p.name());
     ws->fetch(new_head);
     Repo& r = ws->repo();
-    Hash keep = r.work_ns_hash();
-    r.set_work_ns_hash(new_ns, "verify", "hub verification of #" + short_hash(new_head));
-    json v = verify(r, false, {}, true);  // the pushed state as it is, whoever wrote it
-    if (v["status"] != "passed") {
-      r.set_work_ns_hash(keep, "verify", "hub verification failed");
-      throw std::runtime_error("push: hub verification failed: " + v["failures"].dump());
-    }
+    // The pushed state as it is, whoever wrote it. The hub's own working
+    // state is not touched for the run.
+    json v = verify(r, false, {}, true, new_ns);
+    if (v["status"] != "passed") throw std::runtime_error("push: hub verification failed: " + v["failures"].dump());
     report = v.dump();
-    r.set_work_ns_hash(keep, "verify", "hub verification done");
   }
   // The report carries the test results; workspaces read them from here.
   p.set_verification(new_ns, "passed", report);
@@ -450,30 +523,39 @@ json HubService::handle_op(const std::string& project, const std::string& op, co
   }
   if (op == "push") return push(project, *p, req, who);  // locks only while it changes the project
 
+  if (op == "put_objects") {
+    // Decoded and checked before anything is locked; then stored on a
+    // connection of its own, so an upload holds up no lock, unlock or other
+    // request of the project. (Without one: under the project's lock.)
+    std::vector<std::pair<Hash, Object>> objects;
+    for (auto& o : req.at("objects")) {
+      Object obj{o.at("k"), base64_decode(o.at("b").get<std::string>())};
+      Hash h = o.at("h");
+      if (hash_bytes(obj.kind, obj.body) != h) throw std::runtime_error("object #" + short_hash(h) + " doesn't match its hash");
+      objects.emplace_back(h, std::move(obj));
+    }
+    if (auto sink = p->sink()) {
+      sink->put_all(objects);
+      return {{"stored", (int)objects.size()}};
+    }
+    auto held = lock_state(project);
+    p->begin();
+    try {
+      for (auto& [h, obj] : objects) p->put(h, obj);
+      p->commit();
+    } catch (...) {
+      p->rollback();
+      throw;
+    }
+    return {{"stored", (int)objects.size()}};
+  }
+
   // Everything else is one short step on the project's store, under its lock.
   auto held = lock_state(project);
   if (op == "refs") {
     json locks = json::array();
     for (auto& l : p->coord().locks()) locks.push_back(lock_json(l));
     return {{"branches", p->branches()}, {"locks", locks}};
-  }
-  if (op == "put_objects") {
-    int n = 0;
-    p->begin();
-    try {
-      for (auto& o : req.at("objects")) {
-        Object obj{o.at("k"), base64_decode(o.at("b").get<std::string>())};
-        Hash h = o.at("h");
-        if (hash_bytes(obj.kind, obj.body) != h) throw std::runtime_error("object #" + short_hash(h) + " doesn't match its hash");
-        p->put(h, obj);
-        ++n;
-      }
-      p->commit();
-    } catch (...) {
-      p->rollback();
-      throw;
-    }
-    return {{"stored", n}};
   }
   if (op == "put_reviews") {
     int n = 0;
@@ -492,8 +574,15 @@ json HubService::handle_op(const std::string& project, const std::string& op, co
       if (held.target == l.target && held.holder == l.holder) l = held;
     return {{"ok", true}, {"lock", lock_json(l)}};
   }
-  if (op == "unlock")
+  if (op == "unlock") {
+    if (req.contains("targets")) {  // several in one call
+      int n = 0;
+      for (auto& t : req["targets"])
+        n += p->coord().release(t.get<std::string>(), req.value("agent", ""), req.value("force", false));
+      return {{"released", n > 0}, {"count", n}};
+    }
     return {{"released", p->coord().release(req.at("target"), req.value("agent", ""), req.value("force", false))}};
+  }
   if (op == "locks") {
     json locks = json::array();
     for (auto& l : p->coord().locks()) locks.push_back(lock_json(l));
@@ -525,6 +614,7 @@ int HubService::run_jobs() {
 std::string HubService::run_job(const HubJob& j) {
   if (j.kind != "publish") return "unknown job kind";
   auto publishing = lock_publish(j.project);
+  if (opt_.publish_runner) return opt_.publish_runner(j.project, j.arg);
   std::optional<WorkspaceConnection> own;
   {
     auto held = lock_state(j.project);
@@ -534,6 +624,67 @@ std::string HubService::run_job(const HubJob& j) {
     if (!own) return publish(ws->repo(), j.arg).dump();  // a cached workspace changes only under its lock
   }
   return publish(*own->repo, j.arg).dump();
+}
+
+// The most recent time of day "HH:MM" (local) that is not after now: its
+// moment in seconds and its date. False if the text is not a time.
+static bool last_slot(const std::string& hhmm, long long now, long long& at, std::string& date) {
+  int h = -1, m = -1;
+  size_t colon = hhmm.find(':');
+  try {
+    if (colon == std::string::npos) return false;
+    h = std::stoi(hhmm.substr(0, colon));
+    m = std::stoi(hhmm.substr(colon + 1));
+  } catch (...) {
+    return false;
+  }
+  if (h < 0 || h > 23 || m < 0 || m > 59) return false;
+  for (int back = 0; back < 2; ++back) {
+    std::time_t t = (std::time_t)now;
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    tm.tm_mday -= back;
+    tm.tm_hour = h, tm.tm_min = m, tm.tm_sec = 0, tm.tm_isdst = -1;
+    std::time_t slot = std::mktime(&tm);
+    if (slot == (std::time_t)-1 || (long long)slot > now) continue;
+    char buf[16];
+    std::strftime(buf, sizeof buf, "%Y-%m-%d", &tm);
+    at = (long long)slot;
+    date = buf;
+    return true;
+  }
+  return false;
+}
+
+int HubService::schedule_publishes(long long now, long long started) {
+  int queued = 0;
+  for (auto& name : backend_.projects()) {
+    try {
+      auto p = backend_.project(name, false);
+      if (!p) continue;
+      Config c = Repo::parse_config(p->config_text());
+      if (c.publish_nightly.empty() || c.publish_git_dir.empty()) continue;
+      long long at = 0;
+      std::string date;
+      if (!last_slot(c.publish_nightly, now, at, date)) continue;
+      std::string key = "publish-nightly/" + name;
+      if (backend_.setting(key) == date) continue;  // that day's run was queued already
+      if (now - at > 300 && now - started < 600) continue;  // a missed run: not while the machine is starting
+      auto heads = p->branches();
+      std::string branch = heads.count("main") ? "main" : heads.empty() ? "" : heads.begin()->first;
+      backend_.set_setting(key, date);
+      if (branch.empty()) continue;  // nothing committed yet: nothing to publish
+      backend_.enqueue({0, name, "publish", branch});
+      ++queued;
+    } catch (std::exception&) {
+      // One project's settings must not stop the others.
+    }
+  }
+  return queued;
 }
 
 // Webhooks: each subscription gets its agent's new events, in order, as

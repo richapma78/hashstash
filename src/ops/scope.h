@@ -7,8 +7,8 @@
 // The committed state is HEAD plus the taken changes, put together per
 // definition, so it never holds another agent's unfinished work.
 //
-// Who wrote a change is read from the history: the agent of the last step
-// that changed it. Nothing is stored for it.
+// Who wrote a change is noted when it is written (the wowner rows,
+// ops/workrows.h): the agent of the last save that changed that target.
 #include <set>
 #include <string>
 #include <vector>

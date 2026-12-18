@@ -564,16 +564,22 @@ json McpServer::call_tool(const std::string& t, const json& a) {
   if (t == "hs_unlock" && a.value("all",false)) return {{"released",release_all(r)}};
   if (t == "hs_lock" || t == "hs_unlock") {
     json out = json::array();
-    for (auto& n : str_list(a, "names")) {
-      if (t == "hs_lock") {
-        out.push_back(lock_for_write(r, a, n));
-      } else if (starts_with(n, "file:")) {
-        out.push_back({{"unlocked", n}, {"was_locked", release_lock(r, n, a.value("force", false))}});
-      } else {
-        IndexRow row = resolve_name(r, n);
-        out.push_back({{"unlocked", row.qname}, {"was_locked", release_lock(r, row.lineage, a.value("force", false))}});
-      }
+    if (t == "hs_lock") {
+      for (auto& n : str_list(a, "names")) out.push_back(lock_for_write(r, a, n));
+      return out;
     }
+    // Released together: with a hub that is one call to it, however many.
+    std::vector<std::string> targets;
+    for (auto& n : str_list(a, "names")) {
+      std::string target = n, shown = n;
+      if (!starts_with(n, "file:")) {
+        IndexRow row = resolve_name(r, n);
+        target = row.lineage, shown = row.qname;
+      }
+      out.push_back({{"unlocked", shown}, {"was_locked", lock_on(r, target).has_value()}});
+      targets.push_back(target);
+    }
+    release_locks(r, targets, a.value("force", false));
     return out;
   }
   if (t == "hs_locks") {

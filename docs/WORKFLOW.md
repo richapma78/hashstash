@@ -199,7 +199,7 @@ The extension is an initial integration. It provides store views, region edits, 
 
 ## GitHub publication and source parity
 
-The hub may publish after an accepted push with `[publish] on_push=true`. This is event-driven publication, not a nightly scheduled task.
+The hub may publish after an accepted push with `[publish] on_push=true`: event-driven publication. It can also publish once a day with `[publish] nightly = "02:00"`; the hub keeps that schedule itself (no operating-system task), makes up a run it missed while it was off, stops at once when the head is already published everywhere, and runs each publish as a separate low-priority process.
 
 Example hub project configuration:
 

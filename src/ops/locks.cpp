@@ -14,6 +14,8 @@
 namespace hs {
 
 static RemoteLockHook g_hook = nullptr;
+static RemoteUnlockHook g_unlock_hook = nullptr;
+void set_remote_unlock_hook(RemoteUnlockHook hook) { g_unlock_hook = hook; }
 
 // This store as the authority on locks (a project without a hub).
 static std::unique_ptr<Coordination> local_coordination(Repo& repo) {
@@ -163,6 +165,45 @@ bool release_lock(Repo& repo, const std::string& target, bool force) {
   return true;
 }
 
+int release_locks(Repo& repo, const std::vector<std::string>& targets, bool force) {
+  if (targets.size() == 1) return release_lock(repo, targets[0], force) ? 1 : 0;
+  std::vector<LockInfo> held;
+  for (auto& t : targets) {
+    auto l = lock_on(repo, t);
+    if (!l) continue;
+    if (!force && l->holder != repo.agent())
+      throw std::runtime_error(l->name + " is locked by " + l->holder + " (use --force to break it)");
+    held.push_back(*l);
+  }
+  if (held.empty()) return 0;
+  if (auto* c = repo.coordination_override()) {
+    int n = 0;
+    for (auto& l : held) n += c->release(l.target, l.holder, true);
+    return n;
+  }
+  // One call to the hub for all of them, not one each.
+  bool told = false;
+  if (g_unlock_hook) {
+    try {
+      g_unlock_hook(repo, held, force);
+      told = true;
+    } catch (std::exception&) {
+      // A hub that does not take several at once, or is unreachable: one by one below.
+    }
+  }
+  for (auto& l : held) {
+    if (!told && g_hook) {
+      try {
+        g_hook(repo, l, false, force);
+      } catch (std::exception&) {
+        // Hub unreachable: release locally; on the hub the lock runs out on its own.
+      }
+    }
+    local_coordination(repo)->release(l.target, l.holder, true);
+  }
+  return (int)held.size();
+}
+
 std::vector<LockInfo> list_locks(Repo& repo) {
   std::vector<LockInfo> out;
   if (auto* c = repo.coordination_override()) {
@@ -233,10 +274,10 @@ std::vector<LockInfo> current_locks(Repo& repo, std::string* hub_head) {
 }
 
 int release_all(Repo& repo) {
-  int n = 0;
+  std::vector<std::string> mine;
   for (auto& l : list_locks(repo))
-    if (l.holder == repo.agent()) n += release_lock(repo, l.target);
-  return n;
+    if (l.holder == repo.agent()) mine.push_back(l.target);
+  return release_locks(repo, mine);
 }
 
 namespace {
@@ -291,13 +332,13 @@ int release_after_commit(Repo& repo, int* kept_for_push) {
     left.diff = diff_namespaces(s, left.hub, left.work);
     left.known = true;
     if (left.diff.empty()) return release_all(repo);
-    int gone = 0;
+    std::vector<std::string> gone;
     for (auto& l : list_locks(repo))
-      if (l.holder == repo.agent() && !covers_unpushed(left, l)) gone += release_lock(repo, l.target);
-    return gone;
+      if (l.holder == repo.agent() && !covers_unpushed(left, l)) gone.push_back(l.target);
+    return release_locks(repo, gone);
   }
   Unpushed u = unpushed_work(repo);
-  int released = 0;
+  std::vector<std::string> done;
   // Every lock held in this agent's name, however this store came to know of it.
   for (auto& l : list_locks(repo)) {
     if (l.holder != repo.agent()) continue;
@@ -305,10 +346,10 @@ int release_after_commit(Repo& repo, int* kept_for_push) {
       mark_for_push(repo, l.target);
       if (kept_for_push) ++*kept_for_push;
     } else {
-      released += release_lock(repo, l.target);
+      done.push_back(l.target);
     }
   }
-  return released;
+  return release_locks(repo, done);
 }
 
 int release_landed_locks(Repo& repo) {
@@ -321,10 +362,10 @@ int release_landed_locks(Repo& repo) {
     st.bind(1, repo.agent()).bind(2, std::string(kReleaseOnPush));
     while (st.step()) marked.insert(st.text(0));
   }
-  int released = 0;
+  std::vector<std::string> landed;
   for (auto& l : list_locks(repo))
-    if (l.holder == repo.agent() && marked.count(l.target) && !covers_unpushed(u, l)) released += release_lock(repo, l.target);
-  return released;
+    if (l.holder == repo.agent() && marked.count(l.target) && !covers_unpushed(u, l)) landed.push_back(l.target);
+  return release_locks(repo, landed);
 }
 
 // ---- keys, waiting and refused writes ---------------------------------------

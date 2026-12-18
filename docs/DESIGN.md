@@ -48,9 +48,10 @@ read-only source tree, generated on demand.
 
 ## 3. Data model
 
-Everything is an immutable **object** stored by hash. The hash is BLAKE3-256 over a
+Every version is an immutable **object** stored by hash. The hash is BLAKE3-256 over a
 canonical byte encoding, shown in base32 (`#k3v9q2mz…`, usually shortened to 10
-characters).
+characters). The uncommitted working state is not an object: it is rows, one per
+definition (see "The working state is rows" below).
 
 | Object | Holds |
 |--------|-------|
@@ -60,6 +61,54 @@ characters).
 | **Crumbtrail** | The ordered placement list for a file (or for a container's body): a sequence of Def, Glue and Fragment references. |
 | **Namespace** | The tree of a project: qualified names to Def hashes, file paths to crumbtrails, plus each definition's lineage ID. |
 | **Commit** | A namespace hash, parent commit hashes, author, time and message. |
+
+### The working state is rows
+
+Many agents write to one store at once. If the uncommitted state were one object,
+every save would replace it as a whole, and two agents changing different functions
+would either refuse or overwrite each other. So a branch's working state is rows in
+the store's SQLite file, and a save writes only the rows of what it changed
+(`src/ops/workrows.h`; the requirements are in [WORKING-STATE.md](WORKING-STATE.md)):
+
+| Table | One row per | Holds |
+|-------|-------------|-------|
+| `wblock` | definition or fragment, keyed by lineage id | its content: language, kind, name, and its text after its last child (all of its text when it has none) |
+| `wplace` | block | its place: the container (a file, or the definition it is in), an order key, and the text before it there |
+| `wfile` | file | kind, language, the text after its last block; a blob's hash |
+| `wtest`, `wattach`, `wignore` | test link, definition with notes, ignore rule | as in a namespace |
+| `wowner` | uncommitted target | the agent that last wrote it (section 7a) |
+| `wstep`, `wchange` | lifecycle step; value it changed | history (section 5c) |
+
+* **Content and layout are separate.** Editing a function writes its `wblock` row.
+  Adding one writes a new block and a new placement and touches no neighbour: the
+  text between definitions belongs to the placement of the block after it, and order
+  keys are strings between which another can always be made. Moving one writes its
+  placement. So agents changing, adding and arranging different definitions of one
+  file, or of one class, write different rows.
+* **A save is a difference.** `Repo::work_ns()` builds a `Namespace` from the rows and
+  remembers the state it was read as. The edit code works on namespaces and trees as
+  everywhere else. `Repo::set_work_ns()` works out what differs between the state read
+  and the state made, and applies that row by row in one transaction, each row checked
+  to still hold what was read. A row someone else changed meanwhile refuses the save
+  (`WriteRefused`, reason `original_changed`, naming the definition); under the locks
+  that happens only to a writer whose lock ran out. A namespace that did not come from
+  `work_ns()` (a pull, a rollback) replaces the state.
+* **Versions come from the rows.** Each touched file's tree is rebuilt from its rows
+  in the same transaction and stored, which gives the file's hash, the qualified names
+  in it and its index entries. When nobody else saved in between, the rebuilt tree must
+  be the one the writer made; that is checked on every such save. A namespace object
+  is written only by what records one (a commit); `work_ns_hash()` hashes the state
+  and keeps the object in memory for the process.
+* **Order** inside a container is `ORDER BY okey, block`. Two agents adding at the same
+  place both succeed; the order between them is the store's, the same for every reader.
+
+Measured on a store of 939 files and 3,427 definitions: a save prepares for 14 ms
+outside the write lock and holds it for 14 ms (3 ms of row writes, 11 ms updating the
+index for the touched file); before, it held the lock for 34 ms and stored 0.6 MB.
+Four agents made 160 edits to one file on a hub in five seconds, none refused. A
+process keeps the state it read until someone saves (`wstate` counts the saves), up
+to 60,000 files and names; a larger project is read again each time rather than held
+in every process.
 
 ### Languages and what becomes a definition
 
@@ -89,8 +138,16 @@ Stored data has to keep working as hashstash changes:
   adapter's rules later doesn't invalidate stored objects: they hold text, not parse
   trees, and files are re-split only when they are edited or imported again.
 * **Stores are versioned.** Each store records its format (`kStoreVersion` in
-  `src/core/store.h`). Opening one runs the numbered migrations it is missing, in
-  order, and a store written by a newer hashstash is refused instead of misread.
+  `src/core/store.h`). A store written by a newer hashstash is refused instead of
+  misread. So is one in an older format: a store is never converted by being opened.
+  `hs migrate` (in the project) or `hshub migrate --root <data>` (a hub's projects,
+  with the hub stopped) converts it, after copying it to
+  `.hs/store.format<N>-backup-<date>.db`. Format 7 made the working state rows;
+  converting to it keeps objects, commits, branches, the working state (rebuilt from
+  the new rows and compared with the original before the format is recorded), locks,
+  work items, reviews and verification records, and does not carry over lifecycle
+  history. Formats 5 and 6 are not used: an unpublished build once marked stores with
+  them.
 * **If an object encoding ever has to change** in a way that changes hashes, the plan
   is an `hs upgrade` that rewrites every object into the new form, maps old hashes to
   new ones (commits, namespaces, files and definitions refer to each other by hash),
@@ -281,10 +338,12 @@ With a hub token set, a browser enters it once and keeps it in a cookie.
 ## 5c. Lifecycle history and rollback
 
 Every step that changes a branch's working state is recorded: import, update,
-note, context, test links, commit, verify, rollback. `hs rollback @<id>` restores
-any recorded state *as a new step*, so the latest state is never lost and the two can
-be compared (`hs diff --from @12 --to work`). `[history] keep = 500` sets how many steps
-are kept per branch.
+note, context, test links, commit, verify, rollback. A step records what it changed
+(the before and after of each file, name, test link, note and ignore rule it touched),
+not a copy of the project, so a recorded state is rebuilt by undoing the steps after
+it. `hs rollback @<id>` restores any recorded state *as a new step*, so the latest
+state is never lost and the two can be compared (`hs diff --from @12 --to work`).
+`[history] keep = 500` sets how many steps are kept per branch.
 
 Commits require a description of what changed (`-m`), and each commit also stores a
 generated per-definition change list.
@@ -615,11 +674,10 @@ takes only the committing agent's changes, or the ones of them it names
   (a file's module-level code), `file:<path>` (a new, deleted or unsplit file),
   `tests:<lineage>`, `notes:<lineage>` and `ignore:<pattern>`. Spacing alone is not
   a change.
-* **Ownership.** Nothing is stored for it. The writer of a target is the agent of
-  the newest lifecycle step whose own before/after difference contains it. Steps
-  that put a state in place only for a verification run are skipped; a rollback
-  belongs to the agent that made it. With one writer since the working state last
-  equalled HEAD, no comparison is needed.
+* **Ownership.** The writer of a target is the agent of the last save whose own
+  before/after difference contains it, noted when that save is made (`wowner`). A
+  rollback belongs to the agent that made it. A verification run writes nothing: it
+  checks a state without putting it in place.
 * **Composition.** The committed namespace is HEAD with the taken targets applied.
   Each scope (a file's crumbtrail, a definition's parts) is aligned piece by piece
   between HEAD and the working state, a child definition matching by lineage
@@ -632,9 +690,10 @@ takes only the committing agent's changes, or the ones of them it names
   hash, the hash the commit then has. The hub verifies a pushed state as it is.
 * **Locks.** A commit releases the locks over what it committed and keeps those
   over work that is still uncommitted.
-* **Limits.** Ownership is read from the last 600 lifecycle steps. A pull still
-  needs a working state without uncommitted changes: merging on pull (section 7)
-  is the same per-definition composition, not yet applied there.
+* **Limits.** A pull still needs a working state without uncommitted changes:
+  merging on pull (section 7) is the same per-definition composition, not yet
+  applied there. Changes that were uncommitted when a store was converted from an
+  older format have no writer on record: a commit takes them when it names them.
 
 ## 8. Sync
 
@@ -717,20 +776,27 @@ for as long as it changes it:
 |------|------|
 | object reads: `missing`, `get_objects`, `reachable`, `verification`, `reviews` (what a clone or pull asks for, batch after batch) | none: each runs on its own read-only view (`ProjectStore::reader()`, a SQLite WAL snapshot) |
 | a push | none while it checks the pushed history (on a read-only view); the project's state lock only to move the branch, land requests and sync locks |
-| locks, coordination, `refs`, `put_objects`, an MCP tool | the project's state lock, for that one step |
-| MCP `hs_verify` | none while it runs (the state lock only to bring the workspace up to date first): it runs on a connection of its own (`Workspace::connect`), as `hs verify` does from another process; the verification lock in `.hs/verify` keeps runs from sharing the build tree |
-| MCP `hs_render` / `hs_publish`, publish jobs | the project's publish lock (one at a time per project), on a connection of their own |
+| locks, coordination, `refs` | the project's state lock, for that one step (a millisecond) |
+| `put_objects` (an upload) | none: the objects are decoded and checked, then stored on a connection of their own (`ProjectStore::sink()`) |
+| an MCP tool | none while it runs (the state lock only to bring the workspace up to date first): each call runs on a connection of its own (`HubService::connect`), as several `hs mcp` processes do on one local store, and saves write different rows. Connections are kept for the next call |
+| MCP `hs_verify` | as any tool; the verification lock in `.hs/verify` keeps runs from sharing the build tree |
+| MCP `hs_render` / `hs_publish` | also the project's publish lock (one at a time per project) |
+| publish jobs (after a push, or scheduled) | the project's publish lock; the publish itself runs as a separate low-priority process (`hshub publish <project> --background`) |
 | webhooks | the state lock to read due events; posted without it |
 
-So one agent's test run, a large clone or a publish holds up neither the project's
-other agents nor other projects. The HTTP server has 64 workers, so agents waiting on
+So one agent's edit, test run, upload, a large clone or a publish holds up neither
+the project's other agents nor other projects. Agents may work on a hub project
+directly over its MCP endpoint, with no local store, as freely as on a local one;
+when a push moves the branch, the hub applies what the head moved by to its working
+rows, and uncommitted work on anything else stays. The HTTP server has 64 workers, so agents waiting on
 event long polls (up to 60 s each) leave plenty for everyone else. A pull or clone
 stores each batch of objects in its own short transaction, so the client's store stays
 usable by its other agents meanwhile; commits are stored last, oldest first, so a pull
 cut short leaves no commit whose history is missing, and the next pull tells the hub only
 about commits its refs lead to. A cached workspace (`--force-cache`) runs everything,
 `hs_verify` included, under the state lock, since its store changes only through the
-workspace; so does `--verify-on-push`, which runs the tests in the hub's workspace.
+workspace; so does `--verify-on-push`, which runs the tests on the pushed state in the
+hub's workspace without putting that state in place.
 
 ### Publishing to git ("nightly builds")
 
@@ -748,9 +814,23 @@ on_push = true                  # publish after every accepted push
 `hshub publish <project>` (or `hs publish` / `hs_publish` locally) renders the tree,
 replaces the files in the working copy, commits with the hashstash commit messages
 since the last publish and pushes. Recommended setup: publish on every verified push
-to a dedicated branch such as `nightly`, and put `hshub publish` on a schedule
-(Task Scheduler, cron) if you want one commit per day instead. Keep `main` for
-releases you choose to promote.
+to a dedicated branch such as `nightly`. For one commit per day instead, the hub
+publishes on a schedule itself:
+
+```toml
+[publish]
+nightly = "02:00"               # every day at this time, by the hub's clock
+```
+
+No operating-system task is needed. A run missed because the hub was off is made up
+once the hub has been up for ten minutes. Keep `main` for releases you choose to
+promote.
+
+A publish with nothing to publish stops at once: when the head is the one last
+published, the working copy is at its commit and every destination has that commit
+(asked with `git ls-remote`), nothing is fetched, rendered or read. The hub runs each
+publish job as a process of its own at low CPU, disk and memory priority, without a
+window, so a large project costs the hub no memory and the machine stays responsive.
 
 **Keeping things out of git.** Some files belong in hashstash but not on GitHub: local
 settings, internal notes, scratch tools, test data. `hs gitignore add <path|glob>
@@ -770,6 +850,8 @@ A namespace without rules has no `git_ignore` key, so older hashes are unchanged
 ```
 Available now:
 hs init [name]                   create a project store in .hs/
+hs migrate [--no-backup]         convert a store made by an older hashstash to the current
+                                 format (keeps a copy; lifecycle history is not carried over)
 hs import <path> [--prefix dir]  bring in existing source code, index it, build the graphs
 hs ls [prefix]                   list definitions
 hs view <name>                   show a definition
@@ -836,7 +918,8 @@ hshub serve --root <dir> [--port 7420] [--token T] [--review-token R] [--cache d
                                   HTTP sync, locks, MCP at /mcp/<project>, review pages at /ui
 hshub create <project> --root <dir>
 hshub list --root <dir>
-hshub publish <project> --root <dir> [--branch b]
+hshub publish <project> --root <dir> [--branch b] [--background]
+hshub migrate [project...] --root <dir> [--no-backup]   convert older stores (hub stopped)
 hshub user add <name> --root <dir> [--password p]   someone who can sign in to the pages
 hshub key orchestrator <project> --root <dir> [--days 30] [--label l]
 hshub cleanup <project> [plan|apply] --root <dir> [--path globs] [--import-ignore]

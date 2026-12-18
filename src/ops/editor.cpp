@@ -203,7 +203,6 @@ json editor_save(Repo& repo, const std::string& file, const std::string& target,
     return with_waiting(repo,{{"stored",outcome.changed},{"namespace",repo.work_ns_hash()}},held);
   }
   Store& s = repo.store();
-  Hash before = repo.work_ns_hash();
   auto trail = load_file(s,ns.files.at(file).hash);
   bool changed = false;
   std::function<bool(std::vector<Part>&)> update = [&](std::vector<Part>& parts) {
@@ -227,10 +226,7 @@ json editor_save(Repo& repo, const std::string& file, const std::string& target,
   changed = update(trail.parts);
   if (!changed) throw std::runtime_error("fragment no longer exists");
   ns.files[file] = {"file",put_file(s,trail)};
-  s.transaction([&] {
-    if (repo.work_ns_hash() != before) throw std::runtime_error("working store changed; retry from current definitions");
-    repo.set_work_ns(ns,"update",reason);
-  });
+  repo.set_work_ns(ns,"update",reason);  // writes the fragment's row, checked to be the one read
   return with_waiting(repo,{{"stored",json::array({region["name"]})},{"namespace",repo.work_ns_hash()}},held);
 }
 
@@ -244,28 +240,27 @@ json put_blob_text(Repo& repo, const std::string& file, const std::string& key,
   Store& s = repo.store();
   std::string target = "file:" + file;
   // Changing a stored file is a write under its lock; a new file has nothing to lock yet.
-  bool existed = repo.work_ns().files.count(file) > 0;
+  // The lock is asked for before anything is written: with a hub that is a
+  // call to it, and no write to this store waits for one. The save writes the
+  // file's row only if it is still the one read here.
+  Namespace ns = repo.work_ns();
+  auto old = ns.files.find(file);
+  bool existed = old != ns.files.end();
   std::optional<LockInfo> held;
-  if (existed) held = require_lock_key(repo,target,file,key);
-  Hash hash;
-  s.transaction([&] {
-    Namespace ns = repo.work_ns();
-    auto old = ns.files.find(file);
-    if ((old != ns.files.end()) != existed) throw WriteRefused("original_changed",0,original_changed_message(file));
-    if (!existed) {
-      if (!trim(original).empty())
-        throw WriteRefused("original_changed",0,"Not stored: there is no stored file " + file + " (it may have been "
-                           "deleted since you read it). To create it, send an empty original; if you meant to change "
-                           "an existing file, find out why it is gone (hs_log, hs_diff) before writing it again.");
-      held = acquire_lock(repo,target,file);  // its creator holds it until the change is committed
-    } else {
-      if (old->second.kind != "blob") throw std::runtime_error("edit parsed source through its stored definitions");
-      require_original_text(file,original,s.must_get(old->second.hash).body);
-    }
-    hash = s.put("blob",code);
-    ns.files[file] = {"blob",hash};
-    repo.set_work_ns(ns,"update",reason);
-  });
+  if (existed) {
+    held = require_lock_key(repo,target,file,key);
+    if (old->second.kind != "blob") throw std::runtime_error("edit parsed source through its stored definitions");
+    require_original_text(file,original,s.must_get(old->second.hash).body);
+  } else {
+    if (!trim(original).empty())
+      throw WriteRefused("original_changed",0,"Not stored: there is no stored file " + file + " (it may have been "
+                         "deleted since you read it). To create it, send an empty original; if you meant to change "
+                         "an existing file, find out why it is gone (hs_log, hs_diff) before writing it again.");
+    held = acquire_lock(repo,target,file);  // its creator holds it until the change is committed
+  }
+  Hash hash = s.put("blob",code);
+  ns.files[file] = {"blob",hash};
+  repo.set_work_ns(ns,"update",reason);
   json out = {{"file",file},{"hash",hash},{"namespace",repo.work_ns_hash()}};
   if (!existed) add_lock_terms(repo,out,*held);
   return with_waiting(repo,out,*held);
@@ -290,18 +285,17 @@ json put_blob_text(Repo& repo, const std::string& file, const std::string& key,
       } else throw std::runtime_error("encoding is utf8 or base64");
       if (bytes.size() > limit) throw std::runtime_error("import payload exceeds 256 MiB decoded limit");
       Store& s = repo.store();
-      FileEntry entry;
-      s.transaction([&] {
-        Namespace ns = repo.work_ns(), previous = ns;
-        auto old = ns.files.find(file);
-        if (old == ns.files.end() ? !base.empty() : old->second.hash != base)
-          throw std::runtime_error("stored file changed; read its current hash before importing");
-        acquire_lock(repo, "file:" + file, file);
-        entry = store_file(s, file, bytes);
-        ns.files[file] = entry;
-        fix_lineage(s, ns, &previous);
-        repo.set_work_ns(ns, "import", reason);
-      });
+      // Lock, parse and store the objects first; the save then writes rows only,
+      // each checked to be what was read here.
+      Namespace ns = repo.work_ns(), previous = ns;
+      auto old = ns.files.find(file);
+      if (old == ns.files.end() ? !base.empty() : old->second.hash != base)
+        throw std::runtime_error("stored file changed; read its current hash before importing");
+      acquire_lock(repo, "file:" + file, file);
+      FileEntry entry = store_file(s, file, bytes);
+      ns.files[file] = entry;
+      fix_lineage(s, ns, &previous);
+      repo.set_work_ns(ns, "import", reason);
       return {{"file",file}, {"kind",entry.kind}, {"hash",entry.hash},
               {"bytes",bytes.size()}, {"content_hash",hash_bytes("blob",bytes)},
               {"namespace",repo.work_ns_hash()}};
@@ -392,19 +386,17 @@ json put_blob_text(Repo& repo, const std::string& file, const std::string& key,
           if (!prior || prior->holder != repo.agent()) acquired.push_back(target);
         }
         Store& s = repo.store();
-        s.transaction([&] {
-          Namespace ns = repo.work_ns(), previous = ns;
-          check_import_batch_bases(ns, decoded);
-          for (const auto& [file, value] : decoded) {
-            FileEntry entry = store_file(s, file, value.second);
-            ns.files[file] = entry;
-            total += value.second.size();
-            receipts.push_back({{"file", file}, {"kind", entry.kind}, {"hash", entry.hash},
-                {"bytes", value.second.size()}, {"content_hash", hash_bytes("blob", value.second)}});
-          }
-          fix_lineage(s, ns, &previous);
-          repo.set_work_ns(ns, "import", reason);
-        });
+        Namespace ns = repo.work_ns(), previous = ns;
+        check_import_batch_bases(ns, decoded);
+        for (const auto& [file, value] : decoded) {
+          FileEntry entry = store_file(s, file, value.second);
+          ns.files[file] = entry;
+          total += value.second.size();
+          receipts.push_back({{"file", file}, {"kind", entry.kind}, {"hash", entry.hash},
+              {"bytes", value.second.size()}, {"content_hash", hash_bytes("blob", value.second)}});
+        }
+        fix_lineage(s, ns, &previous);
+        repo.set_work_ns(ns, "import", reason);  // all of the batch's rows, or none
       } catch (...) {
         auto original = std::current_exception();
         size_t cleanup_failures = 0;

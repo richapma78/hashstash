@@ -11,6 +11,8 @@
 #include "core/model.h"
 #include "core/util.h"
 #include "lang/lang.h"
+#include "ops/migrate.h"
+#include "ops/workrows.h"
 #include "ops/build.h"
 #include "ops/context.h"
 #include "ops/edit.h"
@@ -455,6 +457,12 @@ TEST(verify_runs_cpp_tests) {
 }
 
 // Calls the hub service directly, as the HTTP server would.
+// Records the working state as verified, as a passed hs verify does.
+static void mark_verified(Repo& r) {
+  Stmt st(r.store().db(), "INSERT OR REPLACE INTO verification(ns, status, time, agent, report) VALUES (?, 'passed', 0, 'test', '{}')");
+  st.bind(1, r.work_ns_hash()).run();
+}
+
 struct InProcessHub : HubTransport {
   HubService& svc;
   std::string project;
@@ -488,8 +496,7 @@ TEST(hub_sync) {
       refused = true;
     }
     CHECK(refused);  // not verified
-    a->store().exec("INSERT INTO verification(ns, status, time, agent, report) "
-                    "SELECT value, 'passed', 0, 'test', '{}' FROM ref WHERE name = 'work/main'");
+    mark_verified(*a);
     auto pr = push(*a, hub);
     CHECK(pr["uploaded"].get<int>() > 10);
 
@@ -523,8 +530,7 @@ TEST(hub_sync) {
     CHECK(ea.ok);
     commit_edits(*a, nsa, {&ea});
     commit(*a, "simpler mul");
-    a->store().exec("INSERT OR IGNORE INTO verification(ns, status, time, agent, report) "
-                    "SELECT value, 'passed', 0, 'test', '{}' FROM ref WHERE name = 'work/main'");
+    mark_verified(*a);
     push(*a, hub);
     auto pl2 = pull(*b, hub);
     CHECK(starts_with(pl2["result"].get<std::string>(), "fast-forward"));
@@ -542,8 +548,7 @@ TEST(hub_sync) {
     commit_edits(*a, nsa2, {&ea2});
     commit(*a, "sq");
     for (auto* r : {a.get(), b.get()})
-      r->store().exec("INSERT OR IGNORE INTO verification(ns, status, time, agent, report) "
-                      "SELECT value, 'passed', 0, 'test', '{}' FROM ref WHERE name = 'work/main'");
+      mark_verified(*r);
     push(*a, hub);
     bool stale = false;
     try {
@@ -563,6 +568,7 @@ TEST(hub_sync) {
     CHECK(read_file(hub_repo->root() / "git-out" / "calc" / "ops.py").find("def sq(a):") != std::string::npos);
     auto pub2 = publish(*hub_repo2);
     CHECK(!pub2["changed"].get<bool>());
+    CHECK(pub2.contains("skipped") && pub2["written"] == 0);  // the head is the one published: nothing rendered or read
     set_lock_transport_override(nullptr);
   }
   std::error_code ec;
@@ -639,8 +645,7 @@ TEST(review_flags_and_sync) {
     CHECK(st.level == "human" && st.human_approved && st.label() == "human approved");
 
     // Push carries the reviews; the hub has the same flag.
-    a->store().exec("INSERT INTO verification(ns, status, time, agent, report) "
-                    "SELECT value, 'passed', 0, 'test', '{}' FROM ref WHERE name = 'work/main'");
+    mark_verified(*a);
     auto pr = push(*a, hub);
     CHECK(pr["reviews_sent"] == 2);
     CHECK(pr["commits"] == 1 && pr["human_reviewed"] == 1);
@@ -667,11 +672,6 @@ TEST(review_flags_and_sync) {
     set_lock_transport_override(nullptr);
   }
   fs::remove_all(dir);
-}
-
-static void mark_verified(Repo& r) {
-  r.store().exec("INSERT OR IGNORE INTO verification(ns, status, time, agent, report) "
-                 "SELECT value, 'passed', 0, 'test', '{}' FROM ref WHERE name = 'work/main'");
 }
 
 static bool throws(const std::function<void()>& f) {
@@ -1183,13 +1183,23 @@ TEST(store_format_versions) {
   fs::path dir = temp_dir("storever");
   std::string db = to_generic(dir / "s.db");
   {
-    Store s(db);
-    s.exec("UPDATE meta SET value = '1' WHERE key = 'schema_version'");
+    Store s(db);  // a new store is in the current format
+    CHECK(s.format() == kStoreVersion);
+    s.exec("UPDATE meta SET value = '4' WHERE key = 'schema_version'");
   }
+  // An older store is never converted by being opened: it is refused, with the command that converts it.
+  bool refused = false;
+  try {
+    Store s(db);
+  } catch (const OldStoreFormat& e) {
+    refused = e.version == 4 && std::string(e.what()).find("hs migrate") != std::string::npos;
+  }
+  CHECK(refused);
+  CHECK(stored_format(dir / "s.db") == 4);
+  CHECK(migrate_plain_store(dir / "s.db")["migrated"] == true);
   {
-    Store s(db);  // upgrades 1 -> current
-    Stmt st(s.db(), "SELECT value FROM meta WHERE key = 'schema_version'");
-    CHECK(st.step() && st.text(0) == std::to_string(kStoreVersion));
+    Store s(db);
+    CHECK(s.format() == kStoreVersion);
     s.exec("UPDATE meta SET value = '99' WHERE key = 'schema_version'");
   }
   CHECK(throws([&] { Store s(db); }));  // written by a newer hashstash
@@ -1222,6 +1232,474 @@ TEST(roundtrip_corpus) {
   std::cerr << "  corpus: " << files << " files, " << bad << " mismatches\n";
   CHECK(bad == 0);
   fs::remove_all(tmp);
+}
+
+// ---- the working state as rows (docs/WORKING-STATE.md) ----------------------
+#include "ops/index.h"
+static void store_test_code(Repo& repo, const std::string& file, const std::string& code);
+
+TEST(order_keys) {
+  // Between any two keys there is another; none ends in 'a', so there is room before any key.
+  auto sound = [](const std::string& k) { return !k.empty() && k.back() != 'a' && k.find_first_not_of("abcdefghijklmnopqrstuvwxyz") == std::string::npos; };
+  CHECK(sound(okey_between("", "")));
+  std::vector<std::string> keys = okey_spread("", "", 500);
+  CHECK(keys.size() == 500);
+  for (size_t i = 0; i < keys.size(); ++i) CHECK(sound(keys[i]) && (i == 0 || keys[i - 1] < keys[i]) && keys[i].size() <= 4);
+  // Random insertions, always between neighbours (or at an end), stay strictly ordered.
+  unsigned seed = 12345;
+  auto next = [&] { return seed = seed * 1103515245u + 12345u, (seed >> 8) & 0xffffff; };
+  for (int round = 0; round < 4000; ++round) {
+    size_t at = next() % (keys.size() + 1);
+    if (round % 3 == 0) at = round % 2 ? 0 : keys.size();  // keep hitting both ends too
+    std::string lo = at ? keys[at - 1] : "", hi = at < keys.size() ? keys[at] : "";
+    std::string k = okey_between(lo, hi);
+    CHECK(sound(k) && (lo.empty() || lo < k) && (hi.empty() || k < hi));
+    keys.insert(keys.begin() + at, k);
+  }
+  // The same spot again and again: keys grow, slowly.
+  std::string lo = "m", hi = "n";
+  for (int i = 0; i < 200; ++i) {
+    std::string k = okey_between(lo, hi);
+    CHECK(lo < k && k < hi && sound(k));
+    hi = k;
+  }
+  auto run = okey_spread("mb", "mc", 50);
+  for (size_t i = 0; i < run.size(); ++i) CHECK("mb" < run[i] && run[i] < "mc" && (i == 0 || run[i - 1] < run[i]));
+}
+
+static std::string stored_text(Repo& repo, const std::string& file) {
+  return render_entry(repo.store(), repo.work_ns().files.at(file));
+}
+
+TEST(agents_write_their_own_rows) {
+  fs::path dir = temp_dir("rows");
+  {
+    auto a = Repo::init(dir, "rows");
+    store_test_code(*a, "shop.py",
+                    "import os\n\n\nclass Cart:\n    def add(self, x):\n        return x\n\n    def total(self):\n        return 0\n\n\n"
+                    "def first():\n    return 1\n\n\ndef second():\n    return 2\n");
+    commit(*a, "base");
+    auto b = Repo::open(dir);
+    auto c = Repo::open(dir);
+    a->set_agent("a"), b->set_agent("b"), c->set_agent("c");
+
+    // Two methods added to one class from the same state: both are there.
+    Namespace na = a->work_ns(), nb = b->work_ns();
+    auto ea = add_def(*a, na, "shop.py", "Cart", "", "def clear(self):\n    return None\n", "a adds a method");
+    auto eb = add_def(*b, nb, "shop.py", "Cart", "", "def count(self):\n    return 2\n", "b adds a method");
+    CHECK(ea.ok && eb.ok);
+    commit_edits(*a, na, {&ea});
+    commit_edits(*b, nb, {&eb});
+    std::string text = stored_text(*c, "shop.py");
+    CHECK(text.find("def clear(self):") != std::string::npos && text.find("def count(self):") != std::string::npos);
+    CHECK(text.find("def add(self, x):") < text.find("def total(self):") && text.find("def total(self):") < text.find("def first():"));
+    CHECK(text.find("def clear(self):") < text.find("def first():") && text.find("def count(self):") < text.find("def first():"));
+    CHECK(work_rows_check(*c).empty());
+    CHECK(resolve_name(*c, "shop.py:Cart.clear").lineage != resolve_name(*c, "shop.py:Cart.count").lineage);
+    // The class's own lines were recounted for the text the two additions gave it.
+    CHECK(load_def(c->store(), resolve_name(*c, "shop.py:Cart").hash).lines == 1);
+
+    // Two functions added at the end of the file from the same state, and a third
+    // agent changing an existing one meanwhile: all three land.
+    na = a->work_ns(), nb = b->work_ns();
+    Namespace nc = c->work_ns();
+    ea = add_def(*a, na, "shop.py", "", "", "def third():\n    return 3\n", "a appends");
+    eb = add_def(*b, nb, "shop.py", "", "", "def fourth():\n    return 4\n", "b appends");
+    auto ec = replace_def(*c, nc, "shop.py:first", "def first():\n    return 100\n", "", "c edits");
+    CHECK(ea.ok && eb.ok && ec.ok);
+    commit_edits(*b, nb, {&eb});
+    commit_edits(*c, nc, {&ec});
+    commit_edits(*a, na, {&ea});
+    text = stored_text(*a, "shop.py");
+    CHECK(text.find("def third():") != std::string::npos && text.find("def fourth():") != std::string::npos);
+    CHECK(text.find("return 100") != std::string::npos);
+    CHECK(text.find("def second():") < text.find("def third():") && text.find("def second():") < text.find("def fourth():"));
+    CHECK(work_rows_check(*a).empty());
+    CHECK(a->work_ns_hash() == b->work_ns_hash() && b->work_ns_hash() == c->work_ns_hash());
+    // Every reader gets the same order, and the index knows all of it.
+    CHECK(stored_text(*b, "shop.py") == text && stored_text(*c, "shop.py") == text);
+    CHECK(resolve_name(*a, "shop.py:third").qname == "shop.py:third" && resolve_name(*a, "shop.py:fourth").qname == "shop.py:fourth");
+    // Each agent's commit takes its own rows.
+    auto mine = commit_scope(*c);
+    CHECK(mine.taken.size() == 1 && mine.taken[0].name == "shop.py:first");
+
+    // One agent rearranges the file while another edits a function in it: the
+    // order is the one's, the text the other's.
+    na = a->work_ns(), nb = b->work_ns();
+    {
+      Namespace before = na;
+      std::string now = stored_text(*a, "shop.py");
+      size_t cut = now.find("def first():"), end = now.find("def second():");
+      std::string moved = now.substr(0, cut) + now.substr(end) + "\n\n" + now.substr(cut, end - cut);
+      while (ends_with(moved, "\n\n")) moved.pop_back();
+      na.files["shop.py"] = store_file(a->store(), "shop.py", moved);
+      fix_lineage(a->store(), na, &before);
+    }
+    eb = replace_def(*b, nb, "shop.py:second", "def second():\n    return 22\n", "", "b edits while a moves");
+    CHECK(eb.ok);
+    a->set_work_ns(na, "import", "first() moved to the end");
+    commit_edits(*b, nb, {&eb});
+    text = stored_text(*c, "shop.py");
+    CHECK(text.find("return 22") != std::string::npos);
+    CHECK(text.find("def second():") < text.find("def first():"));
+    CHECK(work_rows_check(*c).empty());
+
+    // Deleting a definition someone else changed meanwhile is refused; so is
+    // changing one that was deleted.
+    na = a->work_ns(), nb = b->work_ns();
+    ea = delete_def(*a, na, "shop.py:third");
+    eb = replace_def(*b, nb, "shop.py:third", "def third():\n    return 33\n", "", "b edits what a deletes");
+    CHECK(ea.ok && eb.ok);
+    commit_edits(*b, nb, {&eb});
+    bool refused = false;
+    try {
+      commit_edits(*a, na, {&ea});
+    } catch (const WriteRefused& e) {
+      refused = e.reason == "original_changed" && std::string(e.what()).find("shop.py:third") != std::string::npos;
+    }
+    CHECK(refused);
+    CHECK(stored_text(*c, "shop.py").find("return 33") != std::string::npos);
+    na = a->work_ns(), nb = b->work_ns();
+    ea = delete_def(*a, na, "shop.py:fourth");
+    eb = replace_def(*b, nb, "shop.py:fourth", "def fourth():\n    return 44\n", "", "b edits what a deletes");
+    commit_edits(*a, na, {&ea});
+    refused = false;
+    try {
+      commit_edits(*b, nb, {&eb});
+    } catch (const WriteRefused& e) {
+      refused = e.reason == "original_changed";
+    }
+    CHECK(refused);
+    CHECK(stored_text(*c, "shop.py").find("def fourth") == std::string::npos);
+
+    // A method added to a class that was deleted meanwhile is refused too.
+    na = a->work_ns(), nb = b->work_ns();
+    ea = delete_def(*a, na, "shop.py:Cart");
+    eb = add_def(*b, nb, "shop.py", "Cart", "", "def late(self):\n    return 9\n", "b adds to a class a deletes");
+    CHECK(ea.ok && eb.ok);
+    commit_edits(*a, na, {&ea});
+    CHECK(throws([&] { commit_edits(*b, nb, {&eb}); }));
+    CHECK(stored_text(*c, "shop.py").find("class Cart") == std::string::npos);
+    CHECK(work_rows_check(*c).empty());
+
+    // Notes on one definition from two agents both stay; test links too.
+    store_test_code(*a, "test_shop.py", "def test_first():\n    assert True\n\n\ndef test_second():\n    assert True\n");
+    na = a->work_ns(), nb = b->work_ns();
+    add_note(*a, na, "shop.py:first", 1, 1, "a's note");
+    add_note(*b, nb, "shop.py:first", 2, 2, "b's note");
+    a->set_work_ns(na, "note", "a");
+    b->set_work_ns(nb, "note", "b");
+    Namespace seen = c->work_ns();
+    CHECK(attach_of(c->store(), seen, resolve_name(*c, "shop.py:first").lineage).notes.size() == 2);
+    link_tests(*a, "shop.py:first", {"test_shop.py:test_first"});
+    link_tests(*b, "shop.py:first", {"test_shop.py:test_second"});
+    seen = c->work_ns();
+    CHECK(seen.tests[resolve_name(*c, "shop.py:first").lineage].size() == 2);
+
+    // A save writes rows, not a copy of the project: no namespace object is stored for it.
+    auto namespaces = [&] {
+      Stmt st(c->store().db(), "SELECT count(*) FROM object WHERE kind = 'namespace'");
+      return st.step() ? st.integer(0) : -1;
+    };
+    long long before = namespaces();
+    nc = c->work_ns();
+    ec = replace_def(*c, nc, "shop.py:second", "def second():\n    return 222\n", "", "no project copy for this");
+    commit_edits(*c, nc, {&ec});
+    CHECK(c->work_ns().files.count("shop.py") && c->work_ns_hash() == a->work_ns_hash());
+    CHECK(namespaces() == before);
+  }
+  fs::remove_all(dir);
+}
+
+TEST(history_is_what_changed) {
+  fs::path dir = temp_dir("rowhist");
+  {
+    auto r = Repo::init(dir, "rowhist");
+    r->set_agent("me");
+    store_test_code(*r, "a.py", "def one():\n    return 1\n\n\ndef two():\n    return 2\n");
+    Hash first = r->work_ns_hash();
+    long long first_step = history(*r, 1)[0].id;
+    store_test_code(*r, "b.py", "def three():\n    return 3\n");
+    Namespace ns = r->work_ns();
+    auto e = replace_def(*r, ns, "a.py:one", "def one():\n    return 11\n", "", "changed");
+    commit_edits(*r, ns, {&e});
+    ns = r->work_ns();
+    e = delete_def(*r, ns, "a.py:two");
+    commit_edits(*r, ns, {&e});
+    Hash last = r->work_ns_hash();
+    CHECK(first != last);
+    // A recorded state is rebuilt from the rows by undoing the steps after it.
+    CHECK(hash_namespace(work_rows_at(*r, first_step)) == first);
+    CHECK(resolve_ns(*r, "@" + std::to_string(first_step)) == first);
+    CHECK(resolve_ns(*r, "work") == last && history(*r, 1)[0].gen == work_rows_stamp(r->store(), "main").gen);
+    // Each step keeps a few rows of what changed, not the project.
+    Stmt st(r->store().db(), "SELECT count(*) FROM wchange");
+    CHECK(st.step() && st.integer(0) < 20);
+    // Rolling back makes that state the working state again, as a new step.
+    rollback(*r, first_step);
+    CHECK(r->work_ns_hash() == first);
+    CHECK(stored_text(*r, "a.py") == "def one():\n    return 1\n\n\ndef two():\n    return 2\n");
+    CHECK(!r->work_ns().files.count("b.py"));
+    CHECK(work_rows_check(*r).empty());
+    CHECK(history(*r, 1)[0].step == "rollback");
+    // And forward again: the state before the rollback is still on record.
+    rollback(*r, history(*r, 2)[1].id);
+    CHECK(r->work_ns_hash() == last);
+    CHECK(work_rows_check(*r).empty());
+    // A save inside a transaction that is rolled back was never made: the
+    // state this process read during it is not used again.
+    std::string text = stored_text(*r, "a.py");
+    CHECK(throws([&] {
+      r->store().transaction([&] {
+        Namespace inside = r->work_ns();
+        auto doomed = replace_def(*r, inside, "a.py:one", "def one():\n    return 999\n", "", "rolled back");
+        commit_edits(*r, inside, {&doomed});
+        CHECK(stored_text(*r, "a.py").find("999") != std::string::npos);
+        throw std::runtime_error("the outer step failed");
+      });
+    }));
+    CHECK(stored_text(*r, "a.py") == text && r->work_ns_hash() == last);
+    CHECK(work_rows_check(*r).empty());
+  }
+  fs::remove_all(dir);
+}
+
+// Makes a store look as format 4 kept it: the working state as one namespace
+// object named by the ref work/<branch>, a history of whole states, no rows.
+static void as_format_4(const fs::path& root) {
+  auto r = Repo::open(root);
+  Store& s = r->store();
+  Hash work = put_namespace(s, r->work_ns());
+  s.transaction([&] {
+    s.set_ref("work/main", work);
+    s.exec("CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, branch TEXT NOT NULL, time INTEGER NOT NULL, "
+           "step TEXT NOT NULL, ns TEXT NOT NULL, commit_hash TEXT NOT NULL, agent TEXT NOT NULL, message TEXT NOT NULL)");
+    Stmt h(s.db(), "INSERT INTO history(branch, time, step, ns, commit_hash, agent, message) VALUES ('main', 1, 'import', ?, '', 'old', 'x')");
+    h.bind(1, work).run();
+    for (const char* t : {"wfile", "wblock", "wplace", "wtest", "wattach", "wignore", "wowner", "wstate", "wstep", "wchange"})
+      s.exec((std::string("DELETE FROM ") + t).c_str());
+    s.set_format(kNamespaceStoreVersion);
+  });
+}
+
+TEST(migrate_keeps_the_current_state) {
+  fs::path dir = temp_dir("migrate");
+  {
+    Hash work, head;
+    {
+      auto r = Repo::init(dir / "p", "old");
+      r->set_agent("someone");
+      import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+      autolink_tests(*r);
+      commit(*r, "import");
+      head = *r->head_commit();
+      Namespace ns = r->work_ns();
+      IndexRow mul = resolve_name(*r, "mul");
+      auto e = replace_def(*r, ns, mul.qname, "def mul(a, b):\n    return b * a\n", "", "uncommitted at migration");
+      CHECK(e.ok);
+      commit_edits(*r, ns, {&e});
+      add_note(*r, ns = r->work_ns(), mul.qname, 1, 1, "a note");
+      r->set_work_ns(ns, "note", "note");
+      work = r->work_ns_hash();
+    }
+    as_format_4(dir / "p");
+    CHECK(stored_format(dir / "p/.hs/store.db") == 4);
+    // Opening it converts nothing: it is refused, and still format 4 afterwards.
+    bool refused = false;
+    try {
+      Repo::open(dir / "p");
+    } catch (const OldStoreFormat&) {
+      refused = true;
+    }
+    CHECK(refused && stored_format(dir / "p/.hs/store.db") == 4);
+
+    json done = migrate_project(dir / "p");
+    CHECK(done["migrated"] == true && done["from"] == 4 && done["to"] == kStoreVersion);
+    CHECK(done["history_steps_dropped"] == 1);
+    CHECK(done["branches"].size() == 1 && done["branches"][0]["uncommitted"] == true);
+    CHECK(fs::exists(from_utf8(done["backup"].get<std::string>())));
+    CHECK(stored_format(from_utf8(done["backup"].get<std::string>())) == 4);  // the copy is the store as it was
+
+    auto r = Repo::open(dir / "p");
+    r->set_agent("someone");
+    CHECK(r->work_ns_hash() == work);          // the working state, to the bit
+    CHECK(*r->head_commit() == head);          // commits are kept
+    CHECK(work_rows_check(*r).empty());
+    CHECK(!r->store().ref("work/main"));
+    CHECK(history(*r, 10).size() == 1 && history(*r, 10)[0].step == "migrate");  // no history carried over
+    // The uncommitted change is there, with no writer on record: a commit takes it when it names it.
+    auto scope = commit_scope(*r);
+    CHECK(scope.taken.empty() && !scope.left.empty() && scope.left[0].by.empty());
+    IndexRow mul = resolve_name(*r, "mul");
+    CHECK(render_def(r->store(), mul.hash).find("b * a") != std::string::npos);
+    auto named = commit_scope(*r, {mul.qname});
+    CHECK(!named.taken.empty());
+    // It works on: an edit, and a second migration has nothing to do.
+    Namespace ns = r->work_ns();
+    auto e = replace_def(*r, ns, mul.qname, "def mul(a, b):\n    return a * b * 1\n", "", "after migration");
+    CHECK(e.ok);
+    commit_edits(*r, ns, {&e});
+    CHECK(migrate_project(dir / "p")["migrated"] == false);
+  }
+  fs::remove_all(dir);
+}
+
+TEST(hub_tool_calls_have_their_own_connections) {
+  fs::path dir = temp_dir("hubconn");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    HubService svc(*backend);
+    svc.handle("demo", "create", {});
+    {
+      Repo* r = backend->project("demo", false)->native_repo();
+      store_test_code(*r, "m.py", "def one():\n    return 1\n\n\ndef two():\n    return 2\n");
+      commit(*r, "base");
+    }
+    Workspace* ws = nullptr;
+    {
+      auto held = svc.lock_state("demo");
+      ws = svc.workspace("demo");
+    }
+    // Two calls at once: each on a connection of its own, neither under the project's lock.
+    auto c1 = svc.connect("demo", *ws, "agent-one");
+    auto c2 = svc.connect("demo", *ws, "agent-two");
+    CHECK(c1 && c2 && c1->repo.get() != c2->repo.get());
+    Namespace n1 = c1->repo->work_ns(), n2 = c2->repo->work_ns();
+    auto e1 = replace_def(*c1->repo, n1, "m.py:one", "def one():\n    return 10\n", "", "one");
+    auto e2 = replace_def(*c2->repo, n2, "m.py:two", "def two():\n    return 20\n", "", "two");
+    CHECK(e1.ok && e2.ok);
+    commit_edits(*c2->repo, n2, {&e2});
+    commit_edits(*c1->repo, n1, {&e1});
+    svc.release("demo", std::move(*c1));
+    svc.release("demo", std::move(*c2));
+    // The next call takes a waiting connection, as another agent, and sees both saves.
+    auto c3 = svc.connect("demo", *ws, "agent-three");
+    CHECK(c3 && c3->repo->agent() == "agent-three");
+    CHECK(stored_text(*c3->repo, "m.py") == "def one():\n    return 10\n\n\ndef two():\n    return 20\n");
+    CHECK(work_rows_check(*c3->repo).empty());
+    auto mine = commit_scope(*c3->repo);
+    CHECK(mine.taken.empty() && mine.left.size() == 2);  // the two agents' work, not this one's
+    svc.release("demo", std::move(*c3));
+    // A project nobody uses for a while holds nothing; the next call just opens again.
+    CHECK(svc.trim_idle(now_seconds() + 1000) == 1);
+    CHECK(svc.trim_idle(now_seconds() + 2000) == 0);
+    auto c4 = svc.connect("demo", *ws, "agent-four");
+    CHECK(c4 && stored_text(*c4->repo, "m.py").find("return 20") != std::string::npos);
+    svc.release("demo", std::move(*c4));
+  }
+  fs::remove_all(dir);
+}
+
+TEST(scheduled_publishing) {
+  fs::path dir = temp_dir("nightly");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    std::vector<std::string> ran;
+    HubOptions opt;
+    opt.publish_runner = [&](const std::string& project, const std::string& branch) {
+      ran.push_back(project + "@" + branch);
+      return std::string("{}");
+    };
+    HubService svc(*backend, opt);
+    svc.handle("daily", "create", {});
+    svc.handle("empty", "create", {});
+    svc.handle("off", "create", {});
+    auto settings = [&](const std::string& project, const std::string& publish) {
+      Repo* r = backend->project(project, false)->native_repo();
+      write_file(r->hs_dir() / "config.toml", read_file(r->hs_dir() / "config.toml") + "\n[publish]\ngit_dir = \"git-out\"\n" + publish);
+    };
+    // The time of day as the hub's clock has it, a minute ago: due now, and on time.
+    long long now = now_seconds();
+    auto hhmm = [](long long t) {
+      std::time_t tt = (std::time_t)t;
+      std::tm tm{};
+#ifdef _WIN32
+      localtime_s(&tm, &tt);
+#else
+      localtime_r(&tt, &tm);
+#endif
+      char buf[8];
+      std::strftime(buf, sizeof buf, "%H:%M", &tm);
+      return std::string(buf);
+    };
+    settings("daily", "nightly = \"" + hhmm(now - 60) + "\"\n");
+    settings("empty", "nightly = \"" + hhmm(now - 60) + "\"\n");
+    settings("off", "");
+    {
+      Repo* r = backend->project("daily", false)->native_repo();
+      store_test_code(*r, "m.py", "def one():\n    return 1\n");
+      commit(*r, "something to publish");
+    }
+    // The hub has just started, the run is on time: queued once, for the project with commits.
+    CHECK(svc.schedule_publishes(now, now) == 1);
+    CHECK(svc.schedule_publishes(now + 30, now) == 0);  // that day's run is not queued twice
+    CHECK(svc.run_jobs() == 1);
+    CHECK(ran.size() == 1 && ran[0] == "daily@main");
+    // The next day, the hub was off at the time and comes up hours later: the
+    // missed run waits until the hub has been up ten minutes, then happens.
+    long long late = now + 24 * 3600 + 3 * 3600;
+    CHECK(svc.schedule_publishes(late, late - 60) == 0);
+    CHECK(svc.schedule_publishes(late + 700, late - 60) == 1);
+    CHECK(svc.schedule_publishes(late + 760, late - 60) == 0);
+    CHECK(svc.run_jobs() == 1 && ran.size() == 2);
+  }
+  fs::remove_all(dir);
+}
+
+TEST(hub_keeps_direct_work_when_a_push_lands) {
+  fs::path dir = temp_dir("hubdirect");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    HubService svc(*backend);
+    svc.handle("demo", "create", {});
+    InProcessHub hub(svc, "demo");
+    set_lock_transport_override(&hub);
+    auto verified = [](Repo& r) {
+      mark_verified(r);
+    };
+    auto a = Repo::init(dir / "a", "demo");
+    a->set_agent("agent-a");
+    set_remote(*a, "origin", "http://unused/demo");
+    store_test_code(*a, "m.py", "def one():\n    return 1\n\n\ndef two():\n    return 2\n");
+    commit(*a, "base");
+    verified(*a);
+    push(*a, hub);
+
+    // An agent working on the hub itself changes one() and commits nothing yet.
+    {
+      auto held = svc.lock_state("demo");
+      Repo& h = svc.workspace("demo")->repo();
+      h.set_agent("hub-agent");
+      Namespace nh = h.work_ns();
+      auto eh = replace_def(h, nh, "m.py:one", "def one():\n    return 100\n", "", "on the hub");
+      CHECK(eh.ok);
+      commit_edits(h, nh, {&eh});
+      h.set_agent("hub");
+    }
+    // Agent A pushes a change to two(), and adds three().
+    Namespace na = a->work_ns();
+    auto ea = replace_def(*a, na, "m.py:two", "def two():\n    return 200\n", "", "a");
+    CHECK(ea.ok);
+    commit_edits(*a, na, {&ea});
+    store_test_code(*a, "m.py", "def three():\n    return 3\n");
+    commit(*a, "two and three");
+    verified(*a);
+    push(*a, hub);
+    {
+      auto held = svc.lock_state("demo");
+      Repo& h = svc.workspace("demo")->repo();  // follows the head
+      std::string text = stored_text(h, "m.py");
+      CHECK(text.find("return 100") != std::string::npos);  // the hub agent's uncommitted work is still there
+      CHECK(text.find("return 200") != std::string::npos && text.find("def three():") != std::string::npos);
+      CHECK(work_rows_check(h).empty());
+      h.set_agent("hub-agent");
+      auto scope = commit_scope(h);
+      CHECK(scope.taken.size() == 1 && scope.taken[0].name == "m.py:one");
+      h.set_agent("hub");
+    }
+    set_lock_transport_override(nullptr);
+  }
+  fs::remove_all(dir);
 }
 
 int main(int argc, char** argv) {
@@ -1429,10 +1907,14 @@ TEST(cpp_tests_beside_code) {
 
 
 TEST(competing_local_updates) {
+  // Two agents on one store. Each save writes the rows of what it changed, so
+  // a save based on the state before the other's lands all the same; only the
+  // same definition changed by both refuses the second.
   fs::path dir=temp_dir("competing");
   {
     auto a=Repo::init(dir,"competing");
     store_test_code(*a,"shared.py","def first():\n    return 1\ndef second():\n    return 2\n");
+    commit(*a,"base");
     auto b=Repo::open(dir);
     a->set_agent("a"); b->set_agent("b");
     Namespace na=a->work_ns(),nb=b->work_ns();
@@ -1440,18 +1922,26 @@ TEST(competing_local_updates) {
     auto eb=replace_def(*b,nb,"shared.py:second","def second():\n    return 20\n","","agent b");
     CHECK(ea.ok && eb.ok);
     commit_edits(*a,na,{&ea});
-    bool stale=false;
-    try {commit_edits(*b,nb,{&eb});} catch(const std::exception& e) {
-      stale=std::string(e.what()).find("working store changed")!=std::string::npos;
-    }
-    CHECK(stale);
-    CHECK(render_def(a->store(),resolve_name(*a,"shared.py:first").hash).find("return 10")!=std::string::npos);
-    nb=b->work_ns();
-    eb=replace_def(*b,nb,"shared.py:second","def second():\n    return 20\n","","retry against current store");
-    CHECK(eb.ok);
-    commit_edits(*b,nb,{&eb});
-    CHECK(render_def(a->store(),resolve_name(*a,"shared.py:first").hash).find("return 10")!=std::string::npos);
-    CHECK(render_def(a->store(),resolve_name(*a,"shared.py:second").hash).find("return 20")!=std::string::npos);
+    commit_edits(*b,nb,{&eb});  // read before a's save: its own row is untouched, so it is written
+    auto c=Repo::open(dir);
+    CHECK(render_entry(c->store(),c->work_ns().files.at("shared.py"))=="def first():\n    return 10\ndef second():\n    return 20\n");
+    CHECK(a->work_ns_hash()==b->work_ns_hash());
+    CHECK(work_rows_check(*c).empty());
+    // Who wrote what is known per definition: each agent's commit takes its own.
+    auto mine=commit_scope(*a);
+    CHECK(mine.taken.size()==1 && mine.taken[0].name=="shared.py:first");
+    CHECK(mine.left.size()==1 && mine.left[0].by=="b");
+    // The same definition from the same state: the second writer is refused.
+    na=a->work_ns(); nb=b->work_ns();
+    ea=replace_def(*a,na,"shared.py:first","def first():\n    return 11\n","","agent a again");
+    eb=replace_def(*b,nb,"shared.py:first","def first():\n    return 12\n","","agent b on a's definition");
+    CHECK(ea.ok && eb.ok);
+    commit_edits(*a,na,{&ea});
+    bool refused=false;
+    try {commit_edits(*b,nb,{&eb});} catch(const WriteRefused& e) {refused=e.reason=="original_changed";}
+    CHECK(refused);
+    CHECK(render_def(c->store(),resolve_name(*c,"shared.py:first").hash).find("return 11")!=std::string::npos);
+    CHECK(work_rows_check(*c).empty());
   }
   fs::remove_all(dir);
 }
@@ -3258,16 +3748,24 @@ TEST(cleanup_unreachable_and_who_may) {
     // Everything retained is still whole.
     RenderResult now = render_to(*r, dir / "now");
     CHECK(now.purged == 0 && fs::exists(dir / "now/calc.py") && fs::exists(dir / "now/n.txt"));
-    for (auto& e : history(*r, 10)) CHECK(e.ns.empty() || s.has(e.ns));
+    // Every step still in the history can be rolled back to: what it replaced is kept.
+    for (auto& e : history(*r, 10)) {
+      Namespace then = work_rows_at(*r, e.id);
+      for (auto& [path, entry] : then.files) CHECK(s.has(entry.hash));
+    }
     // Recording the cleanup is itself a step: with keep = 2 it pushes the oldest
-    // step out, whose state is unreachable from then on. A second run takes that,
-    // and then nothing is left over.
-    json plan2 = cleanup_plan(*r, CleanupRequest{});
-    CleanupRequest q2;
-    q2.reason = "again";
-    cleanup_apply(*r, q2, plan2["confirm"]);
+    // step out, and what only that step kept is unreachable from then on. A few
+    // more runs take that, and then nothing is left over.
+    size_t runs = 1;
+    for (; runs < 5; ++runs) {
+      json again = cleanup_plan(*r, CleanupRequest{});
+      if (again["unreachable"]["objects"] == 0) break;
+      CleanupRequest more;
+      more.reason = "again";
+      cleanup_apply(*r, more, again["confirm"]);
+    }
     CHECK(cleanup_plan(*r, CleanupRequest{})["unreachable"]["objects"] == 0);
-    CHECK(deletion_records(s).size() == 2);
+    CHECK(deletion_records(s).size() == runs);
 
     // A setting that isn't one refuses rather than guessing.
     std::string c2 = read_file(dir / "p/.hs/config.toml");

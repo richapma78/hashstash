@@ -1,10 +1,10 @@
 #pragma once
-// A project: its .hs/ folder, store, config, current branch and working namespace.
+// A project: its .hs/ folder, store, config, current branch and working state.
 //
 // Refs in the store:
 //   HEAD            current branch name
 //   branch/<name>   commit hash ("" for a branch with no commits yet)
-//   work/<name>     working namespace hash for that branch (uncommitted state)
+// The uncommitted state of a branch is rows, not a ref (ops/workrows.h).
 #include <memory>
 #include <optional>
 #include <string>
@@ -59,6 +59,7 @@ struct Config {
   std::string publish_mirror_remote;        // optional second repository: same verified source commit
   std::vector<std::string> publish_alias_branches; // additional fast-forward branches, e.g. main
   bool publish_on_push = false;            // hub: publish after every accepted push
+  std::string publish_nightly;             // hub: publish every day at this local time, "HH:MM" ("" = off)
 };
 
 class Repo {
@@ -67,9 +68,13 @@ class Repo {
   static std::unique_ptr<Repo> init(const fs::path& root, const std::string& name);
   static std::unique_ptr<Repo> open(const fs::path& start);
   static std::unique_ptr<Repo> open_readonly(const fs::path& root);
+  // For ops/migrate.h only: opens a store in an older format as it is.
+  static std::unique_ptr<Repo> open_migrating(const fs::path& root);
   // The settings in hs_dir/config.toml as they are now (defaults where the
   // file says nothing, or is not there).
   static Config read_config(const fs::path& hs_dir);
+  // The same, from the file's text.
+  static Config parse_config(const std::string& text);
 
   const fs::path& root() const { return root_; }
   fs::path hs_dir() const { return root_ / ".hs"; }
@@ -80,15 +85,35 @@ class Repo {
   std::string branch() const;
   std::optional<Hash> head_commit() const;  // nullopt before the first commit
   Hash head_ns_hash();                      // namespace of HEAD (empty namespace if none)
+  // The working state is rows in the store (ops/workrows.h), not an object.
+  // work_ns builds the namespace they amount to; work_ns_hash is the hash
+  // that namespace would have as an object, and makes it loadable by that
+  // hash in this process (Store::stage), so nothing is written for a read.
   Hash work_ns_hash();
   Namespace work_ns();
-  // Replaces the working namespace, refreshes the index, and records the
-  // lifecycle step in the history (unless the state didn't change).
+  // Saves a namespace as the working state, refreshes the index, and records
+  // the lifecycle step (unless nothing changed). One that came from work_ns
+  // is saved as its difference from the state it was read as: only the rows of
+  // what it changed are written, each checked to be what was read, so other
+  // agents' changes made meanwhile stay (a WriteRefused, ops/locks.h, says
+  // which row someone else changed). Any other namespace replaces the state.
   void set_work_ns(const Namespace& ns, const std::string& step, const std::string& message = "");
+  // The working state becomes this stored namespace (a pull, a rollback).
   void set_work_ns_hash(const Hash& h, const std::string& step, const std::string& message = "");
-  // Adds a history entry for the current branch.
+  // Follows a branch head that moved from one namespace to another: applies
+  // what differs between the two to the rows, the new head winning where an
+  // uncommitted change is in its way; other uncommitted changes stay.
+  void follow_work_ns(const Hash& from, const Hash& to, const std::string& step, const std::string& message = "");
+  // Adds a history entry for the current branch (ns is not used: a step
+  // records the state the working rows have).
   void record(const std::string& step, const Hash& ns, const std::string& commit,
               const std::string& message);
+  // The namespace the rows were last read or saved as, for the next read
+  // (null: none). It is used only while the rows' change count is the one it
+  // was read at. A very large one is not kept: reading the rows again costs
+  // less than holding it in every process that has the store open.
+  void adopt_work(std::shared_ptr<const Namespace> ns);
+  std::shared_ptr<const Namespace> work_cached() const { return work_; }
 
   // Who is acting: --as flag, HS_AGENT, config author, or user@host.
   std::string agent() const;
@@ -109,10 +134,17 @@ class Repo {
   void set_coordination_override(Coordination* c) { coord_override_ = c; }
 
  private:
-  Repo(fs::path root, bool read_only = false);
+  Repo(fs::path root, bool read_only = false, bool migrating = false);
   void load_config();
+  std::shared_ptr<const Namespace> work_snapshot();
   fs::path root_;
+  bool read_only_ = false;
   std::unique_ptr<Store> store_;
+  std::shared_ptr<const Namespace> work_;  // the rows as last read, while their count (gen) is unchanged
+  std::string work_branch_;
+  long long work_rollbacks_ = 0;  // the store's rollbacks when it was read: one since, and it may never have been stored
+  std::shared_ptr<const Namespace> work_hashed_;  // the state work_hash_ is the hash of
+  Hash work_hash_;
   Config config_;
   std::string agent_;
   std::optional<Actor> actor_;

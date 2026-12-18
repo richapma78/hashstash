@@ -61,6 +61,16 @@ class ObjectSource {
   virtual nlohmann::json deletions(long long after, int limit) { (void)after; (void)limit; return nlohmann::json::array(); }
 };
 
+// Where an upload's objects go: a connection of its own, so storing a large
+// batch holds up no other request of the project. Objects are immutable and
+// named by their hash, so nothing else needs to agree with it.
+class ObjectSink {
+ public:
+  virtual ~ObjectSink() = default;
+  // Stores them all, or none. The caller has verified each hash.
+  virtual void put_all(const std::vector<std::pair<Hash, Object>>& objects) = 0;
+};
+
 class ProjectStore : public ObjectSource {
  public:
   virtual std::string name() const = 0;
@@ -75,6 +85,10 @@ class ProjectStore : public ObjectSource {
 
   // Objects (has/get: see ObjectSource)
   virtual void put(const Hash& h, const Object& o) = 0;  // caller has verified h
+  // A connection of its own for storing uploaded objects, used from one
+  // thread and dropped when the request is done. nullptr: this backend has
+  // none, and uploads go through put under the project's lock.
+  virtual std::unique_ptr<ObjectSink> sink() { return nullptr; }
 
   // Refs (branches: see ObjectSource)
   // Sets branch to new_head only if it is currently old_head ("" = absent).

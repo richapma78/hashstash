@@ -172,8 +172,26 @@ void remote_lock_hook(Repo& repo, const LockInfo& l, bool acquire, bool force) {
   }
 }
 
+// Releases several locks on the hub in one call.
+void remote_unlock_hook(Repo& repo, const std::vector<LockInfo>& locks, bool force) {
+  if (const char* off = std::getenv("HS_OFFLINE"); off && *off) return;
+  std::unique_ptr<HubTransport> owned;
+  HubTransport* t = g_lock_override;
+  if (!t) {
+    if (!remote_url(repo, "origin")) return;
+    owned = open_remote(repo, "origin");
+    t = owned.get();
+  }
+  json targets = json::array();
+  for (auto& l : locks) targets.push_back(l.target);
+  t->call("unlock", {{"targets", targets}, {"agent", locks.front().holder}, {"force", force}});
+}
+
 struct RegisterHook {
-  RegisterHook() { set_remote_lock_hook(remote_lock_hook); }
+  RegisterHook() {
+    set_remote_lock_hook(remote_lock_hook);
+    set_remote_unlock_hook(remote_unlock_hook);
+  }
 } register_hook;
 
 }  // namespace

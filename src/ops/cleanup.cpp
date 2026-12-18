@@ -1,3 +1,4 @@
+#include "ops/workrows.h"
 #include "ops/cleanup.h"
 
 #include <algorithm>
@@ -56,6 +57,9 @@ struct Roots {
   std::vector<Hash> commits, namespaces;
   std::unordered_set<Hash> current;  // states in use now: nothing is purged from them
   std::vector<Hash> step_ns;         // the states of kept lifecycle steps
+  // States that are not stored objects: each branch's working rows, and per
+  // lifecycle step what it replaced (the versions a rollback would need).
+  std::map<Hash, Namespace> rows;
 };
 
 Roots find_roots(Store& s) {
@@ -71,13 +75,37 @@ Roots find_roots(Store& s) {
       r.current.insert(value);
     }
   }
-  Stmt st(s.db(), "SELECT ns, commit_hash FROM history");
-  while (st.step()) {
-    Hash ns = st.text(0), c = st.text(1);
-    if (looks_like_hash(ns)) {
-      r.namespaces.push_back(ns);
-      r.step_ns.push_back(ns);
+  // The working state of each branch is rows (ops/workrows.h).
+  std::vector<std::string> branches;
+  {
+    Stmt st(s.db(), "SELECT branch FROM wstate");
+    while (st.step()) branches.push_back(st.text(0));
+  }
+  for (auto& b : branches) {
+    Hash id = hash_bytes("cleanup-rows", b);
+    r.rows[id] = work_rows_load(s, b);
+    r.namespaces.push_back(id);
+    r.current.insert(id);
+  }
+  // A lifecycle step keeps what it replaced: the files and notes as they were
+  // before it. Those are the old versions a purge can take from the history.
+  {
+    Stmt st(s.db(), "SELECT step, kind, key, before FROM wchange WHERE kind IN ('file', 'notes') AND before <> ''");
+    while (st.step()) {
+      Hash id = hash_bytes("cleanup-step", std::to_string(st.integer(0)));
+      auto [it, fresh] = r.rows.emplace(id, Namespace{});
+      if (fresh) {
+        r.namespaces.push_back(id);
+        r.step_ns.push_back(id);
+      }
+      std::string kind = st.text(1), key = st.text(2), v = st.text(3).substr(1);
+      if (kind == "file") it->second.files[key] = FileEntry{v.substr(0, v.find(' ')), v.substr(v.find(' ') + 1)};
+      else it->second.attach[key] = v;
     }
+  }
+  Stmt st(s.db(), "SELECT commit_hash FROM wstep");
+  while (st.step()) {
+    Hash c = st.text(0);
     if (looks_like_hash(c)) r.commits.push_back(c);
   }
   return r;
@@ -106,9 +134,10 @@ std::unordered_set<Hash> scan_states(Store& s, const Roots& r, bool purging, Pla
   std::unordered_map<Hash, std::string> matched;           // hash -> a path it was stored under
   std::unordered_map<Hash, std::vector<Hash>> matched_in;  // namespace -> its matching entries
   for (auto& ns : r.namespaces) {
-    if (reach.count(ns) || s.kind_of(ns) != "namespace") continue;
-    reach.insert(ns);
-    Namespace n = load_namespace(s, ns);
+    auto rows = r.rows.find(ns);
+    if (reach.count(ns) || (rows == r.rows.end() && s.kind_of(ns) != "namespace")) continue;
+    if (rows == r.rows.end()) reach.insert(ns);
+    Namespace n = rows == r.rows.end() ? load_namespace(s, ns) : rows->second;
     bool now = r.current.count(ns) > 0;
     for (auto& [id, h] : n.attach) keep.insert(h);
     for (auto& [path, e] : n.files) {
@@ -217,8 +246,10 @@ long long measured_bytes(Store& s, const std::map<Hash, std::string>& m) {
 std::string fingerprint(Store& s) {
   std::string fp;
   for (auto& [name, value] : s.refs_with_prefix("")) fp += name + "=" + value + "\n";
-  Stmt st(s.db(), "SELECT count(*), coalesce(max(id), 0) FROM history");
+  Stmt st(s.db(), "SELECT count(*), coalesce(max(id), 0) FROM wstep");
   if (st.step()) fp += std::to_string(st.integer(0)) + "/" + std::to_string(st.integer(1));
+  Stmt rows(s.db(), "SELECT branch, gen FROM wstate ORDER BY branch");
+  while (rows.step()) fp += "\n" + rows.text(0) + "@" + std::to_string(rows.integer(1));
   return fp;
 }
 
@@ -322,7 +353,7 @@ void close_record(Repo& repo, const Run& run, const std::string& status, long lo
   s.transaction([&] {
     Stmt up(s.db(), "UPDATE deletion_log SET objects = ?, bytes = ?, status = ?, details = ? WHERE id = ?");
     up.bind(1, run.done).bind(2, bytes).bind(3, status).bind(4, details.dump()).bind(5, run.id).run();
-    repo.record("cleanup", repo.work_ns_hash(), "",
+    repo.record("cleanup", "", "",
                 "cleanup #" + std::to_string(run.id) + " (" + run.action + (status == "done" ? "" : ", " + status) +
                     ") by " + who.describe() + ": " + trim(reason));
   });

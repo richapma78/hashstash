@@ -68,6 +68,8 @@ LockInfo acquire_lock(Repo& repo, const std::string& target, const std::string& 
                       std::string* hub_head = nullptr);
 // Returns false if no lock was held. Without force, only the holder may release.
 bool release_lock(Repo& repo, const std::string& target, bool force = false);
+// Releases several locks: with a hub, in one call to it. Returns how many were held.
+int release_locks(Repo& repo, const std::vector<std::string>& targets, bool force = false);
 std::optional<LockInfo> lock_on(Repo& repo, const std::string& target);  // unexpired only
 std::vector<LockInfo> list_locks(Repo& repo);                             // unexpired only
 // Nullopt if the current agent may change target, else the blocking lock.
@@ -77,6 +79,9 @@ std::optional<LockInfo> blocking_lock(Repo& repo, const std::string& target);
 // (set by the sync module). Throws to refuse.
 using RemoteLockHook = void (*)(Repo&, const LockInfo&, bool acquire, bool force);
 void set_remote_lock_hook(RemoteLockHook hook);
+// Releasing several locks on the hub in one call.
+using RemoteUnlockHook = void (*)(Repo&, const std::vector<LockInfo>&, bool force);
+void set_remote_unlock_hook(RemoteUnlockHook hook);
 int release_all(Repo& repo);  // releases every lock the current agent holds
 // After a commit. Without a hub the change is in the shared store, so the
 // agent's locks are released and go to whoever is queued. With a hub the

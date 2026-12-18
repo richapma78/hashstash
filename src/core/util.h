@@ -25,6 +25,13 @@ struct RunResult {
 };
 // Runs a shell command in dir and waits for it.
 RunResult run_command(const fs::path& dir, const std::string& command);
+// Runs a program with these arguments (no shell) in dir and waits for it. It
+// gets no console window and none of this process's open files or sockets.
+// low_priority: it and what it starts run when the machine has nothing else
+// to do (idle CPU priority; the program may lower its disk priority itself).
+RunResult run_program(const fs::path& dir, const std::vector<std::string>& argv, bool low_priority = false);
+// Lowers this process's CPU, disk and memory priority for background work.
+void lower_own_priority();
 std::string shell_quote(const std::string& s);
 
 std::string base64_encode(std::string_view in);

@@ -7,10 +7,19 @@
 #include <stdexcept>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #define popen _popen
 #define pclose _pclose
 #else
+#include <sys/resource.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include "core/diagnostics.h"
@@ -53,6 +62,109 @@ RunResult run_command(const fs::path& dir, const std::string& command) {
   if(r.code!=0)audit.error("process returned a nonzero exit code");
   return r;
 }
+
+#ifdef _WIN32
+namespace {
+std::wstring widen(const std::string& s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+  std::wstring w(n, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+  return w;
+}
+// One argument as CreateProcess's command line takes it.
+std::string quote_arg(const std::string& a) {
+  if (!a.empty() && a.find_first_of(" \t\"") == std::string::npos) return a;
+  std::string q = "\"";
+  size_t slashes = 0;
+  for (char c : a) {
+    if (c == '\\') {
+      ++slashes;
+    } else if (c == '"') {
+      q.append(slashes + 1, '\\');
+      slashes = 0;
+    } else {
+      slashes = 0;
+    }
+    q += c;
+  }
+  q.append(slashes, '\\');
+  return q + "\"";
+}
+}  // namespace
+
+RunResult run_program(const fs::path& dir, const std::vector<std::string>& argv, bool low_priority) {
+  RunResult r;
+  if (argv.empty()) return r;
+  OperationLog audit({}, "process.run", {{"directory", to_generic(dir)}, {"program", argv[0]}});
+  std::string line;
+  for (auto& a : argv) line += (line.empty() ? "" : " ") + quote_arg(a);
+  std::wstring cmd = widen(line), cwd = dir.wstring();
+  SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
+  HANDLE rd = nullptr, wr = nullptr;
+  if (!CreatePipe(&rd, &wr, &inherit, 0)) return r;
+  SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+  HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
+  // The child inherits these two handles and nothing else: not this process's
+  // sockets, so a server it outlives does not keep its port.
+  HANDLE pass[2] = {wr, nul};
+  SIZE_T size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+  std::string room(size, '\0');
+  auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(room.data());
+  bool listed = InitializeProcThreadAttributeList(attrs, 1, 0, &size) &&
+                UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, pass, sizeof pass, nullptr, nullptr);
+  STARTUPINFOEXW si{};
+  si.StartupInfo.cb = sizeof si;
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = nul;
+  si.StartupInfo.hStdOutput = wr;
+  si.StartupInfo.hStdError = wr;
+  si.lpAttributeList = listed ? attrs : nullptr;
+  PROCESS_INFORMATION pi{};
+  DWORD flags = CREATE_NO_WINDOW | (listed ? EXTENDED_STARTUPINFO_PRESENT : 0) | (low_priority ? IDLE_PRIORITY_CLASS : 0);
+  BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, flags, nullptr, dir.empty() ? nullptr : cwd.c_str(),
+                           &si.StartupInfo, &pi);
+  if (listed) DeleteProcThreadAttributeList(attrs);
+  CloseHandle(wr);
+  CloseHandle(nul);
+  if (!ok) {
+    CloseHandle(rd);
+    audit.error("could not start process");
+    return r;
+  }
+  char buf[4096];
+  DWORD n = 0;
+  while (ReadFile(rd, buf, sizeof buf, &n, nullptr) && n) r.output.append(buf, n);
+  CloseHandle(rd);
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD code = 1;
+  GetExitCodeProcess(pi.hProcess, &code);
+  CloseHandle(pi.hProcess);
+  CloseHandle(pi.hThread);
+  r.code = (int)code;
+  audit.annotate({{"exit_code", r.code}, {"output_bytes", r.output.size()}});
+  if (r.code != 0) audit.error("process returned a nonzero exit code");
+  return r;
+}
+
+void lower_own_priority() {
+  // Idle CPU class first: what this process starts (git) inherits it. Then
+  // background mode, which lowers this process's disk and memory priority too.
+  SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+  SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
+}
+#else
+RunResult run_program(const fs::path& dir, const std::vector<std::string>& argv, bool low_priority) {
+  std::string command = low_priority ? "nice -n 19 " : "";
+  for (auto& a : argv) command += shell_quote(a) + " ";
+  return run_command(dir.empty() ? fs::current_path() : dir, command + "< /dev/null");
+}
+
+void lower_own_priority() {
+  setpriority(PRIO_PROCESS, 0, 19);
+}
+#endif
 
 static const char* kB64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

@@ -8,6 +8,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <algorithm>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -19,6 +20,7 @@
 #include <set>
 
 #include "mcp/server.h"
+#include "ops/migrate.h"
 #include "ops/cleanup.h"
 #include "ops/identity.h"
 #include "ops/query.h"
@@ -40,7 +42,10 @@ static const char* kUsage = R"(hshub - hashstash hub server
                                                          configure Windows LAN rules (Administrator)
   hshub create  <project> [--root dir]
   hshub list    [--root dir]
-  hshub publish <project> [--branch main] [--root dir]
+  hshub migrate [project...] [--no-backup] [--root dir]  convert stores made by an older hshub to the current
+                                                         format (hub stopped; keeps a copy of each)
+  hshub publish <project> [--branch main] [--background] [--root dir]
+                                                         --background: at low CPU, disk and memory priority
   hshub user add <name> [--password p] [--root dir]      someone who can sign in to the pages
   hshub key orchestrator <project> [--days 30] [--label l] [--root dir]
                                                          make an orchestrator key here instead
@@ -90,7 +95,8 @@ std::map<std::string, std::string> opts(int argc, char** argv, std::vector<std::
     std::string a = argv[i];
     if (a == "--verify-on-push" || a == "--force-cache" || a == "--no-discovery" ||
         a == "--no-firewall" || a == "--no-elevate" || a == "--allow-remote" || a == "--import-ignore" ||
-        a == "--no-unreachable" || a == "--sizes" || a == "--compact") o[a] = "1";
+        a == "--no-unreachable" || a == "--sizes" || a == "--compact" || a == "--background" ||
+        a == "--no-backup") o[a] = "1";
     else if (starts_with(a, "--") && i + 1 < argc) o[a] = argv[++i];
     else pos.push_back(a);
   }
@@ -162,6 +168,21 @@ std::string mcp_refusal(Access& access, const std::string& project, const Princi
   return "";
 }
 
+// This program's own path ("" if it cannot be told).
+std::string own_executable() {
+#ifdef _WIN32
+  std::wstring path(32768, L'\0');
+  DWORD n = GetModuleFileNameW(nullptr, path.data(), (DWORD)path.size());
+  if (!n || n >= path.size()) return "";
+  path.resize(n);
+  return to_generic(fs::path(path));
+#else
+  std::error_code ec;
+  auto p = fs::read_symlink("/proc/self/exe", ec);
+  return ec ? "" : to_generic(p);
+#endif
+}
+
 int serve(const std::map<std::string, std::string>& o) {
   std::string root = get(o, "--root", "hub-data");
   auto env = [](const char* name, const std::string& fallback) {
@@ -195,6 +216,21 @@ int serve(const std::map<std::string, std::string>& o) {
   hopt.verify_on_push = o.count("--verify-on-push") > 0;
   hopt.cache_dir = get(o, "--cache", "");
   hopt.force_cache = o.count("--force-cache") > 0;
+  // A publish job runs as a process of its own, at low priority and without a
+  // window: `hshub publish <project> --background`. The memory a large publish
+  // needs is that process's and is gone when it ends, and the machine stays
+  // responsive while it runs. (A cached workspace is published in this process.)
+  if (!hopt.force_cache) {
+    std::string exe = own_executable();
+    if (!exe.empty())
+      hopt.publish_runner = [exe, root](const std::string& project, const std::string& branch) {
+        std::vector<std::string> argv = {exe, "publish", project, "--root", to_generic(fs::absolute(from_utf8(root))), "--background"};
+        if (!branch.empty()) argv.push_back("--branch"), argv.push_back(branch);
+        RunResult r = run_program(fs::path(), argv, true);
+        if (r.code != 0) throw std::runtime_error(trim(r.output).empty() ? "publish process failed" : trim(r.output));
+        return trim(r.output);
+      };
+  }
   HubService service(*backend, hopt);
   // Cached backends prepare their read models before accepting page requests;
   // pushes/MCP writes keep these workspaces current afterward.
@@ -343,10 +379,12 @@ int serve(const std::map<std::string, std::string>& o) {
   });
   // MCP over HTTP (JSON responses). The hub's tools act on the project's
   // working state there: edits made through it are like editing on the website.
-  // Each call holds its own project's state lock while it runs, except the
-  // long tools below, which run on a connection of their own (as hs verify
-  // and hshub publish do from another process): one agent's test run or
-  // publish holds up neither the project's other agents nor other projects.
+  // Each call runs on a connection of its own (HubService::connect), as several
+  // hs mcp processes do on one local store: an agent's call holds up neither
+  // the project's other agents nor other projects, and their saves write
+  // different rows (ops/workrows.h). The project's state lock is held only to
+  // bring the workspace up to date first. (A cached workspace has no second
+  // connection: its calls run one at a time under the state lock.)
   // hs_verify needs no hub lock at all (verify serializes use of its build
   // tree itself); hs_render and hs_publish write files, one at a time per
   // project, under its publish lock.
@@ -399,15 +437,16 @@ int serve(const std::map<std::string, std::string>& o) {
       std::string refused;
       std::optional<WorkspaceConnection> own;
       std::unique_lock<std::timed_mutex> publishing;
-      if (kLongTools.count(tool)) {
-        if (!kNoPublishLock.count(tool)) publishing = service.lock_publish(project);
+      {
+        if (kLongTools.count(tool) && !kNoPublishLock.count(tool)) publishing = service.lock_publish(project);
         auto held = service.lock_state(project);  // just to bring the workspace up to date
         Workspace* ws = service.workspace(project);
         if (!ws) throw std::runtime_error("no project '" + project + "'");
-        own = ws->connect(agent);  // none for a cached workspace: then it runs below, locked
+        own = service.connect(project, *ws, agent);  // none for a cached workspace: then it runs below, locked
       }
       if (own) {
         refused = run(*own->repo);
+        service.release(project, std::move(*own));  // kept for the next call; dropped if this one threw
       } else {
         auto held = service.lock_state(project);
         Workspace* ws = service.workspace(project);
@@ -478,6 +517,16 @@ int serve(const std::map<std::string, std::string>& o) {
     if (n) std::cout << "ran " << n << " background job(s)" << std::endl;
   });
   std::thread webhooks = every_two_seconds("webhooks", [&] { service.deliver_webhooks(); });
+  // Scheduled publishing ([publish] nightly in a project's settings): looked at
+  // twice a minute. Queued publishes are run by the jobs thread above.
+  const long long started = now_seconds();
+  std::atomic<int> ticks{0};
+  std::thread schedule = every_two_seconds("scheduled publishing", [&] {
+    if (ticks++ % 15) return;
+    service.trim_idle(now_seconds());  // projects nobody is using hold no memory
+    int n = service.schedule_publishes(now_seconds(), started);
+    if (n) std::cout << "queued " << n << " scheduled publish(es)" << std::endl;
+  });
 
   std::cout << "hshub serving " << to_generic(fs::absolute(from_utf8(root))) << " on http://" << host << ":" << port
             << (token.empty() ? "" : " (token required)") << "\n  review pages: http://" << (local_only ? host : hostname) << ":" << port
@@ -489,6 +538,7 @@ int serve(const std::map<std::string, std::string>& o) {
   running = false;
   jobs.join();
   webhooks.join();
+  schedule.join();
   if (!ok) {
     std::cerr << "hshub: cannot listen on " << host << ":" << port << "\n";
     return 1;
@@ -512,6 +562,29 @@ int main(int argc, char** argv) {
       ensure_lan_firewall(std::stoi(get(o, "--port", "7420")),
                           o.count("--no-discovery") ? 0 : std::stoi(get(o, "--discovery-port", "7420")));
       std::cout << "Hashstash LAN firewall rules are ready.\n";
+      return 0;
+    }
+    if (pos[0] == "migrate") {
+      // Converts the hub's own database and every project under --root (or
+      // the named ones) to the current store format. Run it with the hub stopped.
+      MigrateOptions mopt;
+      mopt.backup = !o.count("--no-backup");
+      json done = json::array();
+      fs::path base = from_utf8(root);
+      if (pos.size() < 2) done.push_back(migrate_plain_store(base / "hub.db", mopt));
+      for (auto& e : fs::directory_iterator(base)) {
+        if (!e.is_directory() || !fs::exists(e.path() / ".hs" / "store.db")) continue;
+        std::string name = to_generic(e.path().filename());
+        if (pos.size() > 1 && std::find(pos.begin() + 1, pos.end(), name) == pos.end()) continue;
+        try {
+          done.push_back(migrate_project(e.path(), mopt));
+        } catch (std::exception& err) {
+          done.push_back({{"project", to_generic(e.path())}, {"migrated", false}, {"error", err.what()}});
+        }
+      }
+      std::cout << done.dump(2) << "\n";
+      for (auto& d : done)
+        if (d.contains("error")) return 1;
       return 0;
     }
     auto backend = make_sqlite_backend(root);
@@ -595,6 +668,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (pos[0] == "publish") {
+      if (o.count("--background")) lower_own_priority();
       HubOptions hopt;
       hopt.cache_dir = get(o, "--cache", "");
       hopt.force_cache = o.count("--force-cache") > 0;

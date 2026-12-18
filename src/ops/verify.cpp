@@ -270,14 +270,15 @@ std::string verification_status(Repo& repo, const Hash& ns) {
   return st.step() ? st.text(0) : "";
 }
 
-nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only, bool whole_state) {
+nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only, bool whole_state, const Hash& state) {
   OperationLog audit(repo.hs_dir()/"logs","verify",{{"agent",repo.agent()},{"all",all}});
   VerificationLock verification_lock(repo.hs_dir() / "verify");
   Store& s = repo.store();
   // The state under test is the one a commit by this agent takes: HEAD and
   // its own changes, without other agents' unfinished ones.
   CommitScope scope;
-  if (whole_state) scope.base = repo.head_ns_hash(), scope.work = scope.ns = repo.work_ns_hash();
+  if (!state.empty()) scope.base = repo.head_ns_hash(), scope.work = repo.work_ns_hash(), scope.ns = state;
+  else if (whole_state) scope.base = repo.head_ns_hash(), scope.work = scope.ns = repo.work_ns_hash();
   else scope = commit_scope(repo, only);
   Hash work_hash = scope.ns;
   const bool partial = scope.ns != scope.work;

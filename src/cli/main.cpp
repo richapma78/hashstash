@@ -7,6 +7,8 @@
 #include <thread>
 #include <vector>
 
+#include "ops/workrows.h"
+#include "ops/migrate.h"
 #include "ops/cleanup.h"
 #include "ops/context.h"
 #include "ops/diff.h"
@@ -44,6 +46,8 @@ const char* kUsage = R"(hs - hashstash, version control for AI/SI agentic coding
 
 Project
   hs init [name]                      create a project store (.hs/) here
+  hs migrate [--no-backup]            convert this project's store, made by an older hashstash, to
+                                      the current format (keeps a copy; history steps are not kept)
   hs import <path> [--prefix dir]     bring in existing code: split, index, graph
   hs render [--out dir] [--at ref] [--full]
                                       generate source files (default out: ./out); only files
@@ -331,6 +335,34 @@ int cmd_init(const Args& a) {
   std::string name = a.pos.size() > 1 ? a.pos[1] : to_generic(root.filename());
   Repo::init(root, name);
   std::cout << "Created hashstash project '" << name << "' in " << to_generic(root / ".hs") << "\n";
+  return 0;
+}
+
+// Converts this project's store to the current format (ops/migrate.h).
+int cmd_migrate(const Args& a) {
+  auto root = Repo::find_root(fs::current_path());
+  if (!root) throw std::runtime_error("not inside a hashstash project");
+  MigrateOptions opt;
+  opt.backup = !a.has("--no-backup");
+  json r = migrate_project(*root, opt);
+  if (g_json) {
+    out_json(r);
+    return 0;
+  }
+  if (!r.value("migrated", false)) {
+    std::cout << "Store format " << r["from"] << ": " << r.value("note", "nothing to do") << ".\n";
+    return 0;
+  }
+  std::cout << "Converted " << r["project"].get<std::string>() << " from store format " << r["from"] << " to " << r["to"] << ".\n";
+  if (r.contains("backup")) std::cout << "The store as it was: " << r["backup"].get<std::string>() << "\n";
+  for (auto& b : r["branches"]) {
+    std::cout << "  " << b["branch"].get<std::string>() << ": ";
+    if (b.contains("note")) std::cout << b["note"].get<std::string>() << "\n";
+    else std::cout << b["files"] << " files, " << b["blocks"] << " definitions as rows; working state #"
+                   << b["namespace"].get<std::string>() << " rebuilt and checked"
+                   << (b.value("uncommitted", false) ? " (has uncommitted changes)" : "") << "\n";
+  }
+  std::cout << r["history_steps_dropped"] << " lifecycle steps were not carried over.\n" << r["note"].get<std::string>() << "\n";
   return 0;
 }
 
@@ -690,19 +722,19 @@ int cmd_log(Repo& repo, const Args& a) {
 
 int cmd_history(Repo& repo, const Args& a) {
   auto entries = history(repo, std::stoi(a.get("-n", "30")));
-  Hash cur = repo.work_ns_hash();
+  long long cur = work_rows_stamp(repo.store(), repo.branch()).gen;  // the state as it is now
   if (g_json) {
     json j = json::array();
     for (auto& e : entries)
       j.push_back({{"id", e.id}, {"time", format_time(e.time)}, {"step", e.step}, {"agent", e.agent},
-                   {"message", e.message}, {"current", e.ns == cur}});
+                   {"message", e.message}, {"current", e.gen == cur}});
     return out_json(j), 0;
   }
   bool marked = false;
   for (auto& e : entries) {
     std::string step = e.step;
     step.resize(9, ' ');
-    bool here = !marked && e.ns == cur;
+    bool here = !marked && e.gen == cur;
     marked = marked || here;
     std::cout << (here ? "* " : "  ") << "@" << e.id << "  " << format_time(e.time) << "  " << step
               << e.message << "\n";
@@ -1520,6 +1552,7 @@ int main(int argc, char** argv) {
     }
     if (cmd == "init") return cmd_init(a);
     if (cmd == "clone") return cmd_clone(a);
+    if (cmd == "migrate") return cmd_migrate(a);
     auto repo = Repo::open(fs::current_path());
     if (a.has("--as")) repo->set_agent(a.get("--as"));
     if(cmd!="mcp")audit=std::make_unique<OperationLog>(repo->hs_dir()/"logs","cli.command",json{{"command",cmd},{"agent",repo->agent()}});

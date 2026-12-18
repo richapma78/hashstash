@@ -448,9 +448,12 @@ on_push = true                                      <span class="c"># publish af
 - mul: reject negative multipliers (#dsardkmbte, alice)
 - Import the calc sample (#t4vmgaayks, alice)</span></pre>
   A fresh clone of <code>nightly</code> holds the plain files, and <code>pytest</code> passes on them.</li>
-  <li>Or once a night with Task Scheduler, instead of <code>on_push</code>:
-<pre><span class="p">&gt; </span>schtasks /Create /SC DAILY /ST 02:00 /TN "hashstash nightly calc" ^
-    /TR "C:\Projects\hashstash\build\hshub.exe publish calc --root D:\hashstash-hub"</pre></li>
+  <li>Or once a night instead of <code>on_push</code>. The hub keeps the schedule itself; no Task Scheduler entry is needed:
+<pre>[publish]
+nightly = "02:00"                                   <span class="c"># every day at this time, by the hub's clock</span></pre>
+  A run missed because the hub was off is made up ten minutes after it starts. A night with nothing new to publish
+  costs nothing: the hub asks the remote whether it already has the commit and stops there. Each publish runs as its
+  own low-priority process, with no window.</li>
 </ol>
 <div class="warn"><b>Use a separate branch.</b> Publishing replaces every file on the target branch with the rendered tree.
 Point it at a branch like <code>nightly</code>, and merge into <code>main</code> on GitHub when you choose to release.
