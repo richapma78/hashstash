@@ -31,12 +31,15 @@ class LanAdvertisement {
 
 // Returns only advertisements received from directly connected IPv4 subnets.
 // No HTTP requests, authentication or automatic connection to discovered hosts.
-nlohmann::json discover_hubs(int wait_ms = 1500, int port = kDiscoveryPort);
+// With mdns, hubs announced over multicast DNS (hub/mdns.h) are added as well, so a
+// hub is found whatever its discovery port.
+nlohmann::json discover_hubs(int wait_ms = 1500, int port = kDiscoveryPort, bool mdns = false);
 
 // Windows: exact executable, LocalSubnet, Private/Domain, no edge traversal.
 // Creates/repairs only Hashstash's rules. An elevated first run is required.
 // Other platforms: leaves firewall management to the administrator.
-void ensure_lan_firewall(int http_port, int discovery_port);
-void elevate_lan_firewall(int http_port, int discovery_port);
+// mdns_port (5353, or 0 for none) is the multicast DNS port the hub answers on.
+void ensure_lan_firewall(int http_port, int discovery_port, int mdns_port = 0);
+void elevate_lan_firewall(int http_port, int discovery_port, int mdns_port = 0);
 
 }  // namespace hs

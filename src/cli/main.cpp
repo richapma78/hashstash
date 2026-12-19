@@ -273,7 +273,9 @@ int cmd_browse(const Args& a) {
 }
 
 int cmd_discover(const Args& a) {
-  auto hubs = discover_hubs(std::stoi(a.get("--wait-ms", "1500")), std::stoi(a.get("--discovery-port", "7420")));
+  // A port named means "scan that port"; otherwise mDNS also finds hubs on any other.
+  bool mdns = !a.has("--discovery-port") && !a.has("--no-mdns");
+  auto hubs = discover_hubs(std::stoi(a.get("--wait-ms", "1500")), std::stoi(a.get("--discovery-port", "7420")), mdns);
   if (g_json) { out_json({{"hubs", hubs}}); return 0; }
   std::cout << "Available local Hashstash hubs:\n";
   if (hubs.empty()) std::cout << "  None found. Check that the hub is running, the network is Private, and Wi-Fi client isolation is off.\n";

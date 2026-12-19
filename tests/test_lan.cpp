@@ -1,4 +1,5 @@
 #include "hub/lan.h"
+#include "hub/mdns.h"
 #include <iostream>
 static int failed = 0;
 #define CHECK(expr) do { if (!(expr)) { ++failed; std::cerr << "Failed: " #expr "\n"; } } while (0)
@@ -39,8 +40,105 @@ static void lan_hostname_validation() {
   CHECK(!hs::valid_lan_hostname(std::string(64, 'a')));
 }
 
+
+// ---- multicast DNS ----------------------------------------------------------
+static std::string mdns_query(const std::string& name_dotted, uint16_t type, uint16_t id = 0, bool unicast_bit = false) {
+  std::string q; auto put16 = [&](uint16_t v) { q += char(v >> 8); q += char(v & 0xFF); };
+  put16(id); put16(0); put16(1); put16(0); put16(0); put16(0);
+  size_t start = 0;
+  while (start <= name_dotted.size()) {
+    size_t dot = name_dotted.find('.', start); if (dot == std::string::npos) dot = name_dotted.size();
+    q += char(dot - start); q += name_dotted.substr(start, dot - start); start = dot + 1;
+  }
+  q += '\0'; put16(type); put16(unicast_bit ? 0x8001 : 1);
+  return q;
+}
+
+static void mdns_only_answers_the_local_network() {
+  // 192.168.1.32/24 on Wi-Fi, 10.7.2.3/16 on Ethernet, plus loopback.
+  std::vector<hs::LanInterface> interfaces{{0xc0a80120, 0xffffff00}, {0x0a070203, 0xffff0000}, {0x7f000001, 0xff000000}};
+  CHECK(hs::mdns_answering_interface(interfaces, 0xc0a8012d) == 0xc0a80120);  // 192.168.1.45: the Wi-Fi side
+  CHECK(hs::mdns_answering_interface(interfaces, 0x0a07fffe) == 0x0a070203);  // 10.7.255.254: the Ethernet side
+  CHECK(hs::mdns_answering_interface(interfaces, 0xc0a80120) == 0xc0a80120);  // looped back from this machine
+  CHECK(hs::mdns_answering_interface(interfaces, 0xc0a8022d) == 0);  // 192.168.2.45: beyond a router
+  CHECK(hs::mdns_answering_interface(interfaces, 0x08080808) == 0);  // 8.8.8.8: the internet
+  CHECK(hs::mdns_answering_interface(interfaces, 0x0a080203) == 0);  // 10.8.2.3: next subnet over
+  CHECK(hs::mdns_answering_interface(interfaces, 0xc0a801ff) == 0);  // the subnet's broadcast address
+  CHECK(hs::mdns_answering_interface(interfaces, 0xc0a80100) == 0);  // the subnet's network address
+  CHECK(hs::mdns_answering_interface(interfaces, 0xe00000fb) == 0);  // a multicast "sender"
+  CHECK(hs::mdns_answering_interface(interfaces, 0x7f000001) == 0);  // loopback is not a LAN
+  CHECK(hs::mdns_answering_interface({}, 0xc0a8012d) == 0);          // no interfaces: nobody
+}
+
+static void mdns_protocol() {
+  hs::MdnsHub hub{"Studio-PC", 7420, 7420, true, "0.2.1"};
+  CHECK(hs::mdns_instance_name(hub) == "Hashstash hub on Studio-PC");
+  CHECK(hs::mdns_host_name("Studio-PC") == "Studio-PC.local");
+  CHECK(hs::mdns_host_name("my-pc.home.arpa") == "my-pc.local");
+  CHECK(hs::mdns_instance_name({"pc", 8000}) == "Hashstash hub on pc (port 8000)");
+  CHECK(hs::mdns_instance_name({std::string(63, 'a'), 65535}).size() <= 63);
+  const uint32_t me = 0xc0a80120;
+  bool unicast = true;
+
+  // A browser asking for the service type gets the hub, with SRV, TXT and address added.
+  auto reply = hs::mdns_reply(hub, mdns_query("_hashstash._tcp.local", 12), 5353, me, unicast);
+  CHECK(!reply.empty() && !unicast);
+  auto hubs = hs::mdns_parse_hubs(reply);
+  CHECK(hubs.size() == 1);
+  if (hubs.size() == 1) {
+    CHECK(hubs[0]["instance"] == "Hashstash hub on Studio-PC");
+    CHECK(hubs[0]["hostname"] == "Studio-PC" && hubs[0]["port"] == 7420 && hubs[0]["discovery_port"] == 7420);
+    CHECK(hubs[0]["token_required"] == true && hubs[0]["version"] == "0.2.1");
+  }
+  CHECK(reply.find("auth=token") != std::string::npos);
+  CHECK(reply.find(std::string("\xc0\xa8\x01\x20", 4)) != std::string::npos);  // A 192.168.1.32
+  // Web browsers looking for any web page find it too, with the page's path.
+  reply = hs::mdns_reply(hub, mdns_query("_http._tcp.local", 12), 5353, me, unicast);
+  CHECK(!reply.empty() && reply.find("path=/ui") != std::string::npos);
+  // The list of service types names it.
+  reply = hs::mdns_reply(hub, mdns_query("_services._dns-sd._udp.local", 12), 5353, me, unicast);
+  CHECK(reply.find("_hashstash") != std::string::npos);
+  // Names are compared without case; the QU bit asks for a unicast reply.
+  reply = hs::mdns_reply(hub, mdns_query("_HASHSTASH._TCP.LOCAL", 12, 0, true), 5353, me, unicast);
+  CHECK(!reply.empty() && unicast);
+  // The host name resolves.
+  reply = hs::mdns_reply(hub, mdns_query("studio-pc.local", 1), 5353, me, unicast);
+  CHECK(!reply.empty());
+
+  // A legacy (one-shot) query from another port: unicast, its id and question echoed, TTL at most 10 s.
+  reply = hs::mdns_reply(hub, mdns_query("_hashstash._tcp.local", 12, 0x1234), 50000, me, unicast);
+  CHECK(unicast && reply.size() > 12 && uint8_t(reply[0]) == 0x12 && uint8_t(reply[1]) == 0x34 && reply[5] == 1);
+  CHECK(hs::mdns_parse_hubs(reply).size() == 1);
+  CHECK(hs::mdns_parse_hubs(hs::mdns_reply(hub, hs::mdns_browse_query(0), 50000, me, unicast)).size() == 1);
+
+  // Nothing for other names, other services, responses, or junk.
+  CHECK(hs::mdns_reply(hub, mdns_query("_ipp._tcp.local", 12), 5353, me, unicast).empty());
+  CHECK(hs::mdns_reply(hub, mdns_query("other-pc.local", 1), 5353, me, unicast).empty());
+  auto response = mdns_query("_hashstash._tcp.local", 12); response[2] = char(0x84);
+  CHECK(hs::mdns_reply(hub, response, 5353, me, unicast).empty());
+  CHECK(hs::mdns_reply(hub, "", 5353, me, unicast).empty());
+  CHECK(hs::mdns_reply(hub, std::string(12, '\0') + "\x05short", 5353, me, unicast).empty());
+  // A compression pointer to itself (or forwards) must not loop.
+  std::string loop = std::string("\0\0\0\0\0\1\0\0\0\0\0\0", 12) + "\xc0\x0c" + std::string("\0\x0c\0\x01", 4);
+  CHECK(hs::mdns_reply(hub, loop, 5353, me, unicast).empty());
+  CHECK(hs::mdns_parse_hubs(loop).empty());
+  CHECK(hs::mdns_parse_hubs("not a packet").empty());
+  // A truncated reply gives nothing rather than a half-read hub.
+  reply = hs::mdns_reply(hub, mdns_query("_hashstash._tcp.local", 12), 5353, me, unicast);
+  CHECK(hs::mdns_parse_hubs(reply.substr(0, reply.size() - 9)).empty());
+  // An announcement says a token is needed (the hub never has the token to give away).
+  CHECK(hs::mdns_announcement(hub, me, false).find("auth=token") != std::string::npos);
+  // A goodbye withdraws the hub's own records (TTL 0) and leaves the machine's address alone.
+  auto bye = hs::mdns_announcement(hub, me, true);
+  CHECK(bye.find(std::string("\xc0\xa8\x01\x20", 4)) == std::string::npos);
+  CHECK(bye.find(std::string("\0\0\0\0", 4), 12) != std::string::npos);
+  // A hostile hostname in a reply is refused.
+  hs::MdnsHub bad{"bad name", 7420, 7420, false, "1"};
+  CHECK(hs::mdns_parse_hubs(hs::mdns_reply(bad, mdns_query("_hashstash._tcp.local", 12), 5353, me, unicast)).empty());
+}
+
 int main() {
-  lan_subnet_policy(); lan_hostname_validation();
+  lan_subnet_policy(); lan_hostname_validation(); mdns_only_answers_the_local_network(); mdns_protocol();
   std::cout << "LAN policy tests: " << failed << " failures\n";
   return failed ? 1 : 0;
 }

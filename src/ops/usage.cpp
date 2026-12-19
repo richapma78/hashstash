@@ -157,8 +157,10 @@ This program
   hs help                             this text (the hub's pages have the full manual: /ui/help)
 
 Hub (hshub)
-  hs discover [--wait-ms 1500] [--discovery-port 7420] [--json]
-                                      find advertised hubs on the local network (no credentials sent)
+  hs discover [--wait-ms 1500] [--discovery-port 7420] [--no-mdns] [--json]
+                                      find advertised hubs on the local network (no credentials sent):
+                                      Hashstash discovery on UDP 7420 and multicast DNS; with
+                                      --discovery-port, only that port is scanned
   hs remote add <name> <url>          e.g. hs remote add origin http://localhost:7420/myproject
   hs clone <url> [dir]                copy a hub project
   hs push [remote] [branch]           send verified commits (and your locks) to the hub
@@ -184,10 +186,10 @@ const char* hshub_usage() {
 
   hshub serve   [--root dir] [--host 0.0.0.0] [--port 7420] [--verify-on-push] [--token secret]
                 [--review-token secret] [--cache dir] [--force-cache]
-                [--name hostname] [--discovery-port 7420] [--no-discovery]
+                [--name hostname] [--discovery-port 7420] [--no-discovery] [--no-mdns]
                 [--no-firewall] [--no-elevate] [--allow-remote]
                 [--clients dir] [--source url]
-  hshub firewall [--port 7420] [--discovery-port 7420] [--no-discovery]
+  hshub firewall [--port 7420] [--discovery-port 7420] [--no-discovery] [--no-mdns]
                                                          configure Windows LAN rules (Administrator)
   hshub version [--json]                                 this program's version, build and platform
   hshub clients [--clients dir] [--json]                 the client downloads this hub hands out
@@ -230,6 +232,10 @@ The first LAN start requests Windows administrator consent to install those rule
 --no-elevate fails instead of prompting; --no-firewall leaves rules to the administrator.
 --host 127.0.0.1 disables LAN discovery and firewall setup (local-only operation).
 --allow-remote explicitly disables the HTTP subnet restriction; firewall rules remain LAN-only.
+It is also announced over multicast DNS (UDP 5353) as _hashstash._tcp and as _http._tcp
+(path=/ui), so any Bonjour/Avahi browser finds it with no hs and no port known, e.g.
+  dns-sd -B _hashstash._tcp     avahi-browse -rt _hashstash._tcp
+--no-mdns (or HS_HUB_NO_MDNS=1) leaves mDNS off; if 5353 cannot be shared it stays off.
 No router forwarding or UPnP is configured. Clients find local hubs with hs discover.
 With --token (or HS_HUB_TOKEN), clients must send the same token (HS_TOKEN), and the
 review pages ask for it once per browser.

@@ -18,6 +18,7 @@
 #include "hub/service.h"
 #include "hub/workspace.h"
 #include "hub/lan.h"
+#include "hub/mdns.h"
 #include <set>
 
 #include "core/version.h"
@@ -44,7 +45,7 @@ std::map<std::string, std::string> opts(int argc, char** argv, std::vector<std::
   std::map<std::string, std::string> o;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
-    if (a == "--verify-on-push" || a == "--force-cache" || a == "--no-discovery" ||
+    if (a == "--verify-on-push" || a == "--force-cache" || a == "--no-discovery" || a == "--no-mdns" ||
         a == "--no-firewall" || a == "--no-elevate" || a == "--allow-remote" || a == "--import-ignore" ||
         a == "--no-unreachable" || a == "--sizes" || a == "--compact" || a == "--background" ||
         a == "--no-backup" || a == "--json") o[a] = "1";
@@ -139,17 +140,30 @@ int serve(const std::map<std::string, std::string>& o) {
   int discovery_port = port_option("--discovery-port", "HS_HUB_DISCOVERY_PORT");
   bool local_only = host == "127.0.0.1" || host == "localhost" || host.rfind("127.", 0) == 0;
   bool advertise = !local_only && !o.count("--no-discovery");
+  // Multicast DNS: found by any Bonjour/Avahi browser, with no hs and no port known.
+  bool announce = !local_only && !o.count("--no-mdns") && env("HS_HUB_NO_MDNS", "").empty();
+  int mdns_port = announce ? kMdnsPort : 0;
   const std::string own_url = "http://" + (local_only ? host : hostname) + ":" + std::to_string(port);
 #ifndef HS_SOURCE_URL
 #define HS_SOURCE_URL ""
 #endif
   Distribution dist(from_utf8(get(o, "--clients", env("HS_HUB_CLIENTS", ""))), get(o, "--source", env("HS_SOURCE_URL", HS_SOURCE_URL)));
+  std::string mdns_firewall;  // set when other machines cannot reach mDNS through the firewall
   if (!local_only && !o.count("--no-firewall")) {
     try { ensure_lan_firewall(port, advertise ? discovery_port : 0); }
     catch (const std::exception& e) {
       if (o.count("--no-elevate")) throw;
       std::cerr << e.what() << "\nRequesting Windows permission to configure LAN-only firewall rules...\n";
-      elevate_lan_firewall(port, advertise ? discovery_port : 0);
+      elevate_lan_firewall(port, advertise ? discovery_port : 0, mdns_port);  // the mDNS rule too, while elevated
+    }
+    // The mDNS rule is optional: a hub upgraded in place, without administrator rights
+    // at hand, starts exactly as before and says how to add it.
+    if (mdns_port) {
+      try { ensure_lan_firewall(port, advertise ? discovery_port : 0, mdns_port); }
+      catch (const std::exception&) {
+        mdns_firewall = "; the Windows firewall has no rule for UDP 5353 yet, so other machines cannot see it:"
+                        " run  hshub firewall  once as Administrator";
+      }
     }
   }
   std::string token = get(o, "--token", std::getenv("HS_HUB_TOKEN") ? std::getenv("HS_HUB_TOKEN") : "");
@@ -441,6 +455,20 @@ int serve(const std::map<std::string, std::string>& o) {
   // Do not advertise an HTTP listener until its bind has succeeded.
   if (!srv.bind_to_port(host, port)) throw std::runtime_error("cannot listen on " + host + ":" + std::to_string(port));
   std::unique_ptr<LanAdvertisement> advertisement;
+  // Best effort: a machine whose 5353 cannot be shared still serves and still answers hs discover.
+  // Started before any other thread, so that a stop signal says goodbye first.
+  std::shared_ptr<MdnsAdvertisement> mdns;
+  std::string mdns_status = "disabled";
+  if (announce) {
+    try {
+      mdns = std::make_shared<MdnsAdvertisement>(
+          MdnsHub{hostname, port, advertise ? discovery_port : 0, !token.empty(), build_info().version}, host);
+      mdns_goodbye_on_exit_signal(mdns);
+      mdns_status = "\"" + mdns_instance_name({hostname, port}) + "\" as _hashstash._tcp and _http._tcp" + mdns_firewall;
+    } catch (const std::exception& e) {
+      mdns_status = std::string("not available (") + e.what() + ")";
+    }
+  }
   if (advertise) advertisement = std::make_unique<LanAdvertisement>(hostname, port, discovery_port, host, !token.empty());
 
   // Background work runs off the request path, each kind on its own thread and
@@ -481,8 +509,10 @@ int serve(const std::map<std::string, std::string>& o) {
             << "\n  help: " << own_url << "/ui/help\n  client downloads: " << dist.downloads().size() << " (" << own_url
             << "/api/version; more go in " << to_generic(dist.dir()) << ")"
             << (advertise ? "\n  LAN discovery: UDP " + std::to_string(discovery_port) : "\n  LAN discovery: disabled")
+            << "\n  mDNS: " << mdns_status
             << (o.count("--allow-remote") ? "\n  HTTP remote clients: explicitly enabled" : "\n  HTTP access: local subnets only") << std::endl;
   bool ok = srv.listen_after_bind();
+  if (mdns) mdns->stop();
   advertisement.reset();
   running = false;
   jobs.join();
@@ -529,7 +559,8 @@ int main(int argc, char** argv) {
     }
     if (pos[0] == "firewall") {
       ensure_lan_firewall(std::stoi(get(o, "--port", "7420")),
-                          o.count("--no-discovery") ? 0 : std::stoi(get(o, "--discovery-port", "7420")));
+                          o.count("--no-discovery") ? 0 : std::stoi(get(o, "--discovery-port", "7420")),
+                          o.count("--no-mdns") ? 0 : kMdnsPort);
       std::cout << "Hashstash LAN firewall rules are ready.\n";
       return 0;
     }

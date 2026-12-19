@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <map>
 #include <mutex>
 #include <set>
@@ -23,6 +24,7 @@
 #include <thread>
 #include "core/util.h"
 #include "core/hash.h"
+#include "hub/mdns.h"
 
 namespace hs {
 namespace {
@@ -220,9 +222,14 @@ LanAdvertisement::LanAdvertisement(const std::string& hostname, int http_port, i
     : impl_(std::make_unique<Impl>(hostname, http_port, discovery_port, bind_host, token_required)) {}
 LanAdvertisement::~LanAdvertisement() = default;
 
-nlohmann::json discover_hubs(int wait_ms, int port) {
+nlohmann::json discover_hubs(int wait_ms, int port, bool mdns) {
   check_port(port);
   if (wait_ms < 100 || wait_ms > 10000) throw std::runtime_error("discovery wait must be 100..10000 milliseconds");
+  // Over mDNS at the same time; a network or machine without it just adds nothing.
+  std::future<json> announced;
+  if (mdns) announced = std::async(std::launch::async, [wait_ms] {
+    try { return mdns_browse_hubs(wait_ms); } catch (const std::exception&) { return json::array(); }
+  });
   UdpSocket socket;
   int enabled = 1, ttl = 1;
   if (setsockopt(socket.value, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<char*>(&enabled), sizeof(enabled)) != 0)
@@ -278,6 +285,12 @@ nlohmann::json discover_hubs(int wait_ms, int port) {
       else { seen[key] = hubs.size(); hubs.push_back(std::move(hub)); }
     } catch (const std::exception&) { /* Discovery is untrusted input. */ }
   }
+  if (announced.valid())
+    for (auto& hub : announced.get()) {
+      auto same = std::find_if(hubs.begin(), hubs.end(), [&](const json& h) { return h["url"] == hub["url"]; });
+      if (same == hubs.end()) hubs.push_back(std::move(hub));
+      else (*same)["mdns_name"] = hub["mdns_name"];
+    }
   std::sort(hubs.begin(), hubs.end(), [](const auto& a, const auto& b) { return a["url"] < b["url"]; });
   return hubs;
 }

@@ -5,7 +5,10 @@ Hashstash's local content-addressed store is the working source. Files emitted f
 ## Finding and connecting to hubs
 
 Run `hs` with no command, or `hs discover`, to list advertised Hashstash hubs on
-directly connected IPv4 networks. `hs discover --json` returns their hostname,
+directly connected IPv4 networks: it asks on UDP 7420 and over multicast DNS at the
+same time, so it also finds hubs whose discovery port is not 7420. With
+`--discovery-port <port>` it scans only that port; `--no-mdns` leaves mDNS out.
+`hs discover --json` returns their hostname,
 observed IP address, HTTP URL, project-list URL and per-project MCP URL template.
 Discovery does not send credentials, select a server, clone anything or change
 an existing store's `origin`.
@@ -29,9 +32,46 @@ LAN, remain accessible using an explicit URL; no remote scan is performed.
 on IPv4 interfaces (including loopback), advertises the computer's hostname and
 rejects HTTP/MCP requests from outside its directly connected subnets. It checks
 the actual socket peer, not forwarded headers. Discovery uses Hashstash-specific
-UDP queries to subnet broadcast addresses on port 7420 and unicast replies; it
-does not require Bonjour and is not an mDNS advertisement. Only Hashstash-aware
-clients discover it. TCP 7420 carries the existing UI, sync API and MCP routes.
+UDP queries to subnet broadcast addresses on port 7420 and unicast replies, which
+only Hashstash clients send. TCP 7420 carries the existing UI, sync API and MCP routes.
+
+### Finding a hub without hs (multicast DNS)
+
+The hub also announces itself over multicast DNS (mDNS, UDP 5353), the way printers
+and other network devices do, so a machine with no hs installed and no port known
+can find it:
+
+| System | Command |
+|---|---|
+| macOS | `dns-sd -B _hashstash._tcp`, then `dns-sd -L "<name>" _hashstash._tcp` for its host and port |
+| Linux | `avahi-browse -rt _hashstash._tcp` |
+| Windows | any mDNS/Bonjour browser app, or `dns-sd -B _hashstash._tcp` where Apple's Bonjour service is installed |
+
+It is announced twice: as `_hashstash._tcp`, and as `_http._tcp` so that anything
+listing web pages on the network lists it too. The name is `Hashstash hub on
+<computer>`, with `(port N)` added when the HTTP port is not 7420. The TXT record
+carries `path=/ui`, `api=/api/version`, `version`, `auth=token|none` (whether a token
+is needed; never the token), `discovery` (the UDP discovery port) and `name` (the
+advertised hostname).
+
+mDNS reaches the local network only:
+
+* It is sent to 224.0.0.251, a link-local group that routers never forward.
+* The hub answers only senders inside a directly connected IPv4 subnet, the same
+  rule as for HTTP; a query from anywhere else gets no reply of any kind, even if
+  5353 were reachable from outside.
+* On Windows its firewall rule, like the others, allows `LocalSubnet` only, on
+  Private and Domain networks, with no edge traversal. Unlike the others it is not
+  required: a hub upgraded without administrator rights at hand starts as before,
+  and its startup output says to run `hshub firewall` once as Administrator.
+
+It shares 5353 with the machine's own responder (mDNSResponder, Avahi, the Windows
+DNS client). If it cannot, the hub says `mDNS: not available` at startup and runs
+on without it. Stopped with Ctrl+C or SIGTERM, it withdraws its announcement; a
+hub stopped harder (or `stop-hub.ps1`, which ends the process) drops out of
+browsers within two minutes, the lifetime of its records. `--no-mdns` or
+`HS_HUB_NO_MDNS=1` turns it off; `--host 127.0.0.1` turns it off with the rest of
+LAN discovery.
 
 On Windows, startup automatically installs or validates firewall rules for the
 exact executable and ports. Rules allow inbound traffic from `LocalSubnet` on
@@ -52,7 +92,8 @@ Options (command-line values override environment defaults):
 | UDP discovery port | `--discovery-port` | `HS_HUB_DISCOVERY_PORT`, otherwise `7420` |
 
 `--host 127.0.0.1` keeps the hub on this computer and disables discovery/firewall
-setup. `--no-discovery` disables advertisements. `--no-elevate` fails instead of
+setup. `--no-discovery` disables the Hashstash UDP advertisement; `--no-mdns` the
+multicast DNS one. `--no-elevate` fails instead of
 showing UAC, for unattended services; provision rules beforehand with an elevated
 `hshub firewall`. `--no-firewall` leaves firewall setup to an administrator and
 retains the application subnet restriction. `--allow-remote` explicitly removes

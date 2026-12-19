@@ -92,7 +92,7 @@ void ensure_rule(INetFwRules* rules, const std::wstring& app, int port, long pro
   checked(rules->Add(rule.value));
 }
 }
-void ensure_lan_firewall(int http_port, int discovery_port) {
+void ensure_lan_firewall(int http_port, int discovery_port, int mdns_port) {
   ComInit init;
   ComPtr<INetFwPolicy2> policy;
   checked(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER,
@@ -101,11 +101,13 @@ void ensure_lan_firewall(int http_port, int discovery_port) {
   auto path = exe_path();
   ensure_rule(rules.value, path, http_port, NET_FW_IP_PROTOCOL_TCP);
   if (discovery_port) ensure_rule(rules.value, path, discovery_port, NET_FW_IP_PROTOCOL_UDP);
+  if (mdns_port) ensure_rule(rules.value, path, mdns_port, NET_FW_IP_PROTOCOL_UDP);
 }
-void elevate_lan_firewall(int http_port, int discovery_port) {
+void elevate_lan_firewall(int http_port, int discovery_port, int mdns_port) {
   auto path = exe_path();
   auto args = L"firewall --port " + std::to_wstring(http_port) +
-    (discovery_port ? L" --discovery-port " + std::to_wstring(discovery_port) : L" --no-discovery");
+    (discovery_port ? L" --discovery-port " + std::to_wstring(discovery_port) : L" --no-discovery") +
+    (mdns_port ? L"" : L" --no-mdns");
   SHELLEXECUTEINFOW info{}; info.cbSize = sizeof(info); info.fMask = SEE_MASK_NOCLOSEPROCESS;
   info.lpVerb = L"runas"; info.lpFile = path.c_str(); info.lpParameters = args.c_str(); info.nShow = SW_HIDE;
   if (!ShellExecuteExW(&info)) throw std::runtime_error("Windows firewall permission was not granted; LAN hub was not started");
@@ -113,12 +115,12 @@ void elevate_lan_firewall(int http_port, int discovery_port) {
   if (wait == WAIT_OBJECT_0) GetExitCodeProcess(info.hProcess, &code);
   CloseHandle(info.hProcess);
   if (wait != WAIT_OBJECT_0 || code) throw std::runtime_error("elevated firewall setup did not complete; LAN hub was not started");
-  ensure_lan_firewall(http_port, discovery_port);
+  ensure_lan_firewall(http_port, discovery_port, mdns_port);
 }
 }  // namespace hs
 #else
 namespace hs {
-void ensure_lan_firewall(int, int) {}
-void elevate_lan_firewall(int, int) {}
+void ensure_lan_firewall(int, int, int) {}
+void elevate_lan_firewall(int, int, int) {}
 }
 #endif

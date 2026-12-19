@@ -112,6 +112,31 @@ def fake_advertisements():
             thread.join(timeout=2)
 
 
+def announced(tcp):
+    """Hubs a plain hs discover finds on this HTTP port. The test hub's discovery port is
+    not the default one, so only multicast DNS can find it."""
+    hubs = json.loads(run(HS, "discover", "--wait-ms", 1500, "--json").stdout)["hubs"]
+    return [h for h in hubs if h["port"] == tcp]
+
+
+def mdns_discovery(root, tcp, udp):
+    with server(root, tcp, udp, "--name", "mdns-test") as process:
+        log = (root / f"server-{tcp}.log").read_text()
+        if "mDNS: not available" in log:
+            print("SKIP: multicast DNS is not available on this machine")
+            return
+        found = announced(tcp)
+        assert len(found) == 1, found
+        assert found[0]["hostname"] == "mdns-test", found
+        assert found[0]["mdns_name"] == f"Hashstash hub on mdns-test (port {tcp})", found
+        with HTTP.open(found[0]["projects_url"], timeout=3) as reply:
+            assert json.load(reply)["projects"] == ["demo"]
+    with server(root, tcp, udp, "--name", "mdns-test", "--no-mdns"):
+        assert announced(tcp) == [], "--no-mdns must not announce"
+    with server(root, tcp, udp, "--name", "mdns-test", env=dict(ENV, HS_HUB_NO_MDNS="1")):
+        assert announced(tcp) == [], "HS_HUB_NO_MDNS must not announce"
+
+
 def main():
     fake_advertisements()
     with tempfile.TemporaryDirectory(prefix="hs_lan_") as directory:
@@ -142,6 +167,7 @@ def main():
                          "--discovery-port", udp, "--no-firewall", ok=False)
             assert failed.returncode != 0 and "discovery UDP port" in failed.stderr
         assert discover(udp) == []
+        mdns_discovery(root, tcp, udp)
         with server(root, tcp, udp, "--host", "127.0.0.1"):
             assert discover(udp) == []
         with server(root, tcp, udp, "--no-discovery"):
@@ -165,7 +191,7 @@ def main():
                 failed = run(str(isolated), "serve", "--root", root / "denied", "--no-elevate", ok=False)
                 assert failed.returncode != 0 and "firewall setup failed" in failed.stderr, failed
                 assert not (root / "denied").exists(), "permission failure must precede store/listener startup"
-    print("PASS: LAN discovery, multiple advertisements, malformed replies, startup overrides, URL clone/pull and MCP")
+    print("PASS: LAN discovery, multicast DNS, multiple advertisements, malformed replies, startup overrides, URL clone/pull and MCP")
 
 
 if __name__ == "__main__":
