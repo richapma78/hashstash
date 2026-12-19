@@ -28,6 +28,15 @@ long long LockTimes::first_retry(const std::string& target) const {
   return usual;
 }
 
+long long LockTimes::claim(const std::string& target) const {
+  long long usual = std::max(1, claim_seconds);
+  return is_layout_lock(target) ? std::min(usual, window(target)) : usual;
+}
+
+long long LockTimes::offer_grace(const std::string& target) const {
+  return is_layout_lock(target) ? first_retry(target) : 30;
+}
+
 long long lock_retest_seconds(const LockTimes& t, const LockRec& held, int ahead, int tries, long long jitter) {
   long long left = std::max(1LL, held.expires - now_seconds());
   if (ahead > 0) return left + std::max(0LL, jitter);
@@ -679,9 +688,6 @@ class SqlCoordination : public Coordination {
     st.bind(1, agent).bind(2, work).bind(3, kind).bind(4, data.dump()).bind(5, now_seconds()).run();
   }
 
-  // How long past the moment an agent was told to look again a lock handed to it still waits.
-  static constexpr long long kOfferGrace = 30;
-
   void hand_over(const std::string& target) {
     (void)target;
     std::vector<Request> waiting;
@@ -693,13 +699,14 @@ class SqlCoordination : public Coordination {
     for(auto& next:waiting) {
       if(!next.is_open()||lock_on(next.target)||conflicting_lock(next.target,next.name,next.requester))continue;
       long long now=now_seconds();
-      long long claim=lock_times().claim_seconds;
+      LockTimes times=lock_times();
+      long long claim=times.claim(next.target);
       // It waits for the agent at least until the moment the agent was told to
       // look again (wait_for_lock), and a little longer for the call to arrive.
       {
         Stmt told(s_.db(),"SELECT until FROM lock_wait WHERE request = ?");
         told.bind(1,next.id);
-        if(told.step())claim=std::max(claim,told.integer(0)+kOfferGrace-now);
+        if(told.step())claim=std::max(claim,told.integer(0)+times.offer_grace(next.target)-now);
       }
       Stmt up(s_.db(),"INSERT INTO lock(target,name,holder,acquired,expires,work) VALUES (?,?,?,?,?,?) "
         "ON CONFLICT(target) DO UPDATE SET name=excluded.name,holder=excluded.holder,"

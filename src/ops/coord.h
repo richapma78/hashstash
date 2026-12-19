@@ -113,6 +113,14 @@ struct LockTimes {
   long long window(const std::string& target) const;
   // The first check-back of the agent next in line behind a lock on target.
   long long first_retry(const std::string& target) const;
+  // How long a lock on target handed to a queued agent waits to be taken: the
+  // claim time, but for a layout lock no longer than its own short window - an
+  // agent that queued for a file's layout and went away must not hold it up
+  // for longer than a lock on it lasts.
+  long long claim(const std::string& target) const;
+  // How long past the moment an agent was told to look again a lock handed to
+  // it still waits (for the call to arrive).
+  long long offer_grace(const std::string& target) const;
 };
 
 // The lock on the order of the blocks of one file: who may move them

@@ -171,6 +171,12 @@ LockInfo acquire_lock(Repo& repo, const std::string& target, const std::string& 
 
 bool release_lock(Repo& repo, const std::string& target, bool force) {
   auto l = lock_on(repo, target);
+  // With a hub, this store may not have heard of it: a lock handed to this
+  // agent from the queue is the hub's news. Ask, so it can be let go.
+  if (!l && !repo.coordination_override() && coordinated_by_hub(repo)) {
+    current_locks(repo);
+    l = lock_on(repo, target);
+  }
   if (!l) return false;
   if (!force && l->holder != repo.agent())
     throw std::runtime_error(l->name + " is locked by " + l->holder + " (use --force to break it)");
@@ -548,7 +554,7 @@ LockWait queue_for_lock(Repo& repo, const std::string& target, const std::string
   w.tries = q.tries;
   // The times of where the locks are kept (the hub's, when there is one).
   long long period = q.times.window(target);
-  w.claim_seconds = std::max(1, q.times.claim_seconds);
+  w.claim_seconds = q.times.claim(target);
   w.held_seconds_left = lock_seconds_left(w.held);
   // Each one ahead has the claim time to take the lock, then one lock period.
   w.estimate_seconds = w.held_seconds_left + w.ahead * (period + w.claim_seconds);

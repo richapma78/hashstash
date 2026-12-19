@@ -564,6 +564,10 @@ apart (`wblock` and `wplace`), and are locked apart.
 * Its window is its own: `[locks] layout_seconds` (default 30), set beside
   `minutes`. The agent next in line behind one looks again after a quarter of that
   window (5 seconds at least), then twice as long each time.
+* Handed to a queued agent, it waits to be taken no longer than it lasts (the
+  shorter of `claim_seconds` and its window; and until the moment that agent was
+  told to look again), so an agent that queued and went away holds a file's layout
+  up for half a minute, not two.
 * Its holder releases it by hand the moment the order is right: `hs unlock
   layout:<file>` (`hs_unlock`), or `--done` (`done: true`) on the last move. It is
   never kept for a push; a commit releases one its agent forgot.

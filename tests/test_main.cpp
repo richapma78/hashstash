@@ -3480,6 +3480,19 @@ TEST(hub_lock_keys_and_queue) {
     hub_locks = svc.handle("demo", "locks", {});
     for (auto& l : hub_locks["locks"]) left_over = left_over || l["target"] == "layout:calc/ops.py";
     CHECK(!left_over);
+    // A lock the hub handed to an agent that no longer wants it: its store has
+    // not heard of it, and it can still let it go.
+    lock_layout(*a, "calc/ops.py");
+    CHECK(lock_layout(*b, "calc/ops.py").value("queued", false));
+    release_lock(*a, "layout:calc/ops.py");
+    hub_locks = svc.handle("demo", "locks", {});
+    bool offered = false;
+    for (auto& l : hub_locks["locks"])
+      offered = offered || (l["target"] == "layout:calc/ops.py" && l["holder"] == "agent-b" && l["acquired"] == 0 &&
+                            l["expires"].get<long long>() - now_seconds() <= 30);  // it waits no longer than the lock lasts
+    CHECK(offered);
+    CHECK(release_lock(*b, "layout:calc/ops.py"));
+    CHECK(svc.handle("demo", "locks", {})["locks"].empty());
     set_lock_transport_override(nullptr);
   }
   fs::remove_all(dir);
@@ -3868,6 +3881,8 @@ TEST(lock_wait_schedule) {
   t.layout_seconds = 120;
   CHECK(t.window("layout:a.py") == 120 && t.first_retry("layout:a.py") == 30);
   t = LockTimes{};
+  CHECK(t.claim("lineage") == 120 && t.claim("layout:a.py") == 30 && t.offer_grace("lineage") == 30 &&
+        t.offer_grace("layout:a.py") == 7);
   t.layout_seconds = 8;
   CHECK(t.window("layout:a.py") == 8 && t.first_retry("layout:a.py") == 5);
 
@@ -4087,6 +4102,10 @@ TEST(layout_lock_orders_the_movers) {
     // Released: it went to the one that waited, and the old key is dead.
     auto offer = lock_on(*a, "layout:shop.py");
     CHECK(offer && offer->holder == "b" && offer->acquired == 0);
+    // It waits to be taken about as long as a layout lock lasts, not the two minutes of a
+    // block: here until the moment b was last told to look again (28 seconds) and 7 more.
+    CHECK(lock_seconds_left(*offer) > 25 && lock_seconds_left(*offer) <= 35);
+    CHECK(wait2["next"].get<std::string>().find("for 30 seconds at least") != std::string::npos);
     try {
       move(*a, "shop.py:first", "shop.py:second", MoveLock{key, false});
       CHECK(false);
