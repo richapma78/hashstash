@@ -48,7 +48,9 @@ const char* kUsage = R"(hs - hashstash, version control for AI/SI agentic coding
 Project
   hs init [name]                      create a project store (.hs/) here
   hs migrate [--no-backup]            convert this project's store, made by an older hashstash, to
-                                      the current format (keeps a copy; history steps are not kept)
+                                      the current format: the project starts again from its current
+                                      state as a first commit (keeps a copy of the store as it was;
+                                      the commits and history of before are not carried over)
   hs import <path> [--prefix dir]     bring in existing code: split, index, graph
   hs render [--out dir] [--at ref] [--full]
                                       generate source files (default out: ./out); only files
@@ -369,7 +371,13 @@ int cmd_migrate(const Args& a) {
                    << b["namespace"].get<std::string>() << " rebuilt and checked"
                    << (b.value("uncommitted", false) ? " (has uncommitted changes)" : "") << "\n";
   }
-  std::cout << r["history_steps_dropped"] << " lifecycle steps were not carried over.\n" << r["note"].get<std::string>() << "\n";
+  std::cout << r["commits_before"] << " commits became " << r["commits"] << "; " << r["objects_removed"]
+            << " objects of the history of before were removed; " << r["history_steps_dropped"]
+            << " lifecycle steps were not carried over.\n";
+  if (r.contains("objects_missing"))
+    std::cout << "Note: " << r["objects_missing"] << " objects the current state names are not in this store (they were not before either).\n";
+  if (r.contains("shrink")) std::cout << r["shrink"].get<std::string>() << "\n";
+  std::cout << r["note"].get<std::string>() << "\n";
   return 0;
 }
 

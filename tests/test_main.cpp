@@ -1877,14 +1877,22 @@ static void as_format_4(const fs::path& root) {
 TEST(migrate_keeps_the_current_state) {
   fs::path dir = temp_dir("migrate");
   {
-    Hash work, head;
+    Hash work, head, head_state;
+    long long objects_before = 0;
     {
       auto r = Repo::init(dir / "p", "old");
       r->set_agent("someone");
       import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
       autolink_tests(*r);
       commit(*r, "import");
+      Namespace again = r->work_ns();  // a second commit, so there is a history to leave behind
+      auto second = replace_def(*r, again, resolve_name(*r, "add").qname, "def add(a, b):\n    return b + a\n", "", "second");
+      CHECK(second.ok);
+      commit_edits(*r, again, {&second});
+      commit(*r, "second");
+      mark_verified(*r);
       head = *r->head_commit();
+      head_state = load_commit(r->store(), head).ns;
       Namespace ns = r->work_ns();
       IndexRow mul = resolve_name(*r, "mul");
       auto e = replace_def(*r, ns, mul.qname, "def mul(a, b):\n    return b * a\n", "", "uncommitted at migration");
@@ -1893,6 +1901,7 @@ TEST(migrate_keeps_the_current_state) {
       add_note(*r, ns = r->work_ns(), mul.qname, 1, 1, "a note");
       r->set_work_ns(ns, "note", "note");
       work = r->work_ns_hash();
+      objects_before = (long long)r->store().object_kinds().size();
     }
     as_format_4(dir / "p");
     CHECK(stored_format(dir / "p/.hs/store.db") == 4);
@@ -1915,7 +1924,21 @@ TEST(migrate_keeps_the_current_state) {
     auto r = Repo::open(dir / "p");
     r->set_agent("someone");
     CHECK(r->work_ns_hash() == work);          // the working state, to the bit
-    CHECK(*r->head_commit() == head);          // commits are kept
+    // The project starts again: one first commit with the state of the old
+    // head, and nothing of the history before it.
+    Commit first = load_commit(r->store(), *r->head_commit());
+    CHECK(*r->head_commit() != head && first.ns == head_state && first.parents.empty());
+    CHECK(first.message.find("First commit of the row store") != std::string::npos);
+    CHECK(done["commits_before"] == 2 && done["commits"] == 1 && done["objects_removed"].get<long long>() > 0);
+    CHECK(!r->store().has(head));
+    CHECK((long long)r->store().object_kinds().size() < objects_before);
+    {
+      Stmt v(r->store().db(), "SELECT status FROM verification WHERE ns = ?");
+      v.bind(1, head_state);
+      CHECK(v.step() && v.text(0) == "passed");  // what was verified about the kept state is kept
+      Stmt n(r->store().db(), "SELECT count(*) FROM verification");
+      CHECK(n.step() && n.integer(0) == 1);
+    }
     CHECK(work_rows_check(*r).empty());
     CHECK(!r->store().ref("work/main"));
     CHECK(history(*r, 10).size() == 1 && history(*r, 10)[0].step == "migrate");  // no history carried over
@@ -1932,6 +1955,138 @@ TEST(migrate_keeps_the_current_state) {
     CHECK(e.ok);
     commit_edits(*r, ns, {&e});
     CHECK(migrate_project(dir / "p")["migrated"] == false);
+  }
+  fs::remove_all(dir);
+}
+
+// A hub and its clones are converted each on their own, and are in step
+// afterwards: a clone that was level with the hub is level, one that was
+// behind follows, one with commits it never pushed can push them.
+// A project that never had a commit converts to one that works: the state
+// with nothing in it, which such a branch's head stands for, is still stored.
+TEST(migrate_a_project_without_commits) {
+  fs::path dir = temp_dir("migratenew");
+  {
+    {
+      auto r = Repo::init(dir / "p", "new");
+      r->set_agent("someone");
+      import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+    }
+    as_format_4(dir / "p");
+    json done = migrate_project(dir / "p");
+    CHECK(done["migrated"] == true && done["commits"] == 0 && done["branches"][0]["uncommitted"] == true);
+    auto r = Repo::open(dir / "p");
+    r->set_agent("someone");
+    CHECK(!r->head_commit() && r->store().has(hash_namespace(Namespace{})));
+    CHECK(!commit_scope(*r, {"calc/ops.py"}).taken.empty());
+    CHECK(work_rows_check(*r).empty());
+    commit(*r, "first", false, {"calc/ops.py"});
+    CHECK(r->head_commit().has_value());
+    // A cleanup of what nothing refers to keeps that state too.
+    CleanupRequest all;
+    all.reason = "test";
+    json plan = cleanup_plan(*r, all);
+    cleanup_apply(*r, all, plan["confirm"]);
+    CHECK(r->store().has(hash_namespace(Namespace{})));
+  }
+  fs::remove_all(dir);
+}
+
+TEST(migrated_hub_and_clones_stay_in_step) {
+  fs::path dir = temp_dir("migratehub");
+  {
+    auto clone_of = [&](HubTransport& hub, const std::string& name) {
+      auto r = Repo::init(dir / name, "demo");
+      r->set_agent("agent-" + name);
+      set_remote(*r, "origin", "http://unused/demo");
+      pull(*r, hub);
+      return r;
+    };
+    auto change = [&](Repo& r, const std::string& name, const std::string& text, const std::string& why) {
+      Namespace ns = r.work_ns();
+      auto e = replace_def(r, ns, resolve_name(r, name).qname, text, "", why);
+      CHECK(e.ok);
+      commit_edits(r, ns, {&e});
+      commit(r, why);
+      mark_verified(r);
+    };
+    Hash old_hub_head;
+    {
+      auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+      HubService svc(*backend);
+      svc.handle("demo", "create", {});
+      InProcessHub hub(svc, "demo");
+      set_lock_transport_override(&hub);
+      auto a = Repo::init(dir / "a", "demo");
+      a->set_agent("agent-a");
+      set_remote(*a, "origin", "http://unused/demo");
+      import_path(*a, fs::path(HS_FIXTURES) / "sample_project");
+      autolink_tests(*a);
+      commit(*a, "import");
+      mark_verified(*a);
+      push(*a, hub);
+      auto behind = clone_of(hub, "behind");  // stays at the first commit
+      change(*a, "mul", "def mul(a, b):\n    return b * a\n", "second");
+      push(*a, hub);
+      old_hub_head = *a->head_commit();
+      auto level = clone_of(hub, "level");
+      auto ahead = clone_of(hub, "ahead");
+      change(*ahead, "add", "def add(a, b):\n    return b + a\n", "mine, one");
+      change(*ahead, "add", "def add(a, b):\n    return a + b + 0\n", "mine, two");
+      CHECK(*behind->head_commit() != old_hub_head && *level->head_commit() == old_hub_head);
+      set_lock_transport_override(nullptr);
+    }
+    for (const char* name : {"a", "behind", "level", "ahead", "hub/demo"}) {
+      as_format_4(dir / name);
+      MigrateOptions quiet;
+      quiet.backup = false;
+      CHECK(migrate_project(dir / name, quiet)["migrated"] == true);
+    }
+    {
+      auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+      HubService svc(*backend);
+      InProcessHub hub(svc, "demo");
+      set_lock_transport_override(&hub);
+      Hash hub_head = hub.call("refs", json::object())["branches"].value("main", "");
+      CHECK(!hub_head.empty() && hub_head != old_hub_head);
+
+      // Level with the hub before, level now: the same first commit, made twice.
+      auto level = Repo::open(dir / "level");
+      level->set_agent("agent-level");
+      CHECK(*level->head_commit() == hub_head && load_commit(level->store(), hub_head).parents.empty());
+      CHECK(pull(*level, hub)["result"] == "up to date");
+
+      // Behind before: it holds nothing of its own, so it follows the hub.
+      auto behind = Repo::open(dir / "behind");
+      behind->set_agent("agent-behind");
+      CHECK(*behind->head_commit() != hub_head);
+      auto followed = pull(*behind, hub);
+      CHECK(followed.value("result", "").find("fast-forward") == 0 && followed.contains("note"));
+      CHECK(*behind->head_commit() == hub_head && behind->work_ns_hash() == level->work_ns_hash());
+      CHECK(render_def(behind->store(), resolve_name(*behind, "mul").hash).find("b * a") != std::string::npos);
+      CHECK(work_rows_check(*behind).empty());
+
+      // Ahead before: its two commits are one, on the hub's first commit, and it pushes.
+      auto ahead = Repo::open(dir / "ahead");
+      ahead->set_agent("agent-ahead");
+      Commit mine = load_commit(ahead->store(), *ahead->head_commit());
+      CHECK(mine.parents == std::vector<Hash>{hub_head});
+      CHECK(mine.message.find("2 commits") == 0 && mine.message.find("mine, one") != std::string::npos &&
+            mine.message.find("mine, two") != std::string::npos);
+      CHECK(render_def(ahead->store(), resolve_name(*ahead, "add").hash).find("a + b + 0") != std::string::npos);
+      mark_verified(*ahead);
+      push(*ahead, hub);
+      CHECK(hub.call("refs", json::object())["branches"].value("main", "") == *ahead->head_commit());
+      CHECK(pull(*level, hub).value("result", "").find("fast-forward") == 0);
+      CHECK(level->work_ns_hash() == ahead->work_ns_hash());
+
+      // A clone that has commits of its own and is not on the hub's history is still refused.
+      auto a = Repo::open(dir / "a");
+      a->set_agent("agent-a");
+      change(*a, "mul", "def mul(a, b):\n    return a * b * 1\n", "after");
+      CHECK(throws([&] { pull(*a, hub); }));
+      set_lock_transport_override(nullptr);
+    }
   }
   fs::remove_all(dir);
 }

@@ -455,6 +455,7 @@ json pull(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
   s.transaction([&] {
     for (auto it = pending_commits.rbegin(); it != pending_commits.rend(); ++it) s.put(it->kind, it->body);
   });
+  const std::string seen = s.ref("remote/" + remote + "/" + branch).value_or("");  // the hub's head at the last sync
   s.set_ref("remote/" + remote + "/" + branch, theirs);
 
   // Integrate: fast-forward when possible.
@@ -468,7 +469,13 @@ json pull(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
     out["result"] = "ahead of the hub (push to share)";
     return out;
   }
-  if (!mine.empty() && !theirs_anc.count(mine))
+  // A branch that is where the hub's was at the last sync holds nothing of
+  // its own, so it follows the hub's wherever that went: also when the hub's
+  // history started again since (stores converted with hs migrate each make
+  // their first commit from where they stood, and a clone that was behind
+  // stood somewhere else than the hub).
+  bool restarted = !mine.empty() && !theirs_anc.count(mine) && mine == seen;
+  if (!mine.empty() && !theirs_anc.count(mine) && !restarted)
     throw std::runtime_error("your " + branch + " and the hub's have diverged; merging is not supported yet");
   bool on_branch = repo.branch() == branch;
   Hash old_ns = mine.empty() ? empty_namespace(s) : load_commit(s, mine).ns;
@@ -510,6 +517,7 @@ json pull(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
     }
   }
   out["result"] = "fast-forward to #" + short_hash(theirs);
+  if (restarted) out["note"] = "the hub's history started again since the last sync; this branch held nothing of its own";
   return out;
 }
 

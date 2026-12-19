@@ -39,6 +39,7 @@
 #include <nlohmann/json.hpp>
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "ops/repo.h"
@@ -62,6 +63,11 @@ nlohmann::json cleanup_plan(Repo& repo, const CleanupRequest& req);
 // Deletes what cleanup_plan(req) reports, if its token is still confirm and
 // repo.authority() lets repo.actor() do it. Returns the deletion record.
 nlohmann::json cleanup_apply(Repo& repo, const CleanupRequest& req, const std::string& confirm);
+
+// Every object the store's refs, branches' working rows and kept lifecycle
+// steps lead to: what a cleanup of unreachable objects keeps. A hash in it
+// need not be in the store (an object deleted earlier, or never fetched).
+std::unordered_set<Hash> retained_objects(Store& s);
 
 // Deletion records, newest first (after: only ids above it).
 nlohmann::json deletion_records(const Store& s, long long after = 0, int limit = 50);

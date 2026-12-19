@@ -151,9 +151,10 @@ Stored data has to keep working as hashstash changes:
   `hs migrate` (in the project) or `hshub migrate --root <data>` (a hub's projects,
   with the hub stopped) converts it, after copying it to
   `.hs/store.format<N>-backup-<date>.db`. Format 7 made the working state rows;
-  converting to it keeps objects, commits, branches, the working state (rebuilt from
-  the new rows and compared with the original before the format is recorded), locks,
-  work items, reviews and verification records, and does not carry over lifecycle
+  converting to it starts the project again from its current state as a first
+  commit (docs/WORKING-STATE.md, R4): it keeps branches, the working state (rebuilt
+  from the new rows and compared with the original before the format is recorded),
+  locks, work items and requests, and does not carry over commits, reviews or lifecycle
   history. Formats 5 and 6 are not used: an unpublished build once marked stores with
   them.
 * **If an object encoding ever has to change** in a way that changes hashes, the plan
@@ -859,7 +860,8 @@ A namespace without rules has no `git_ignore` key, so older hashes are unchanged
 Available now:
 hs init [name]                   create a project store in .hs/
 hs migrate [--no-backup]         convert a store made by an older hashstash to the current
-                                 format (keeps a copy; lifecycle history is not carried over)
+                                 format (keeps a copy; the project starts again from its
+                                 current state as a first commit)
 hs import <path> [--prefix dir]  bring in existing source code, index it, build the graphs
 hs ls [prefix]                   list definitions
 hs view <name>                   show a definition

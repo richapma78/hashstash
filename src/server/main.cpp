@@ -43,7 +43,8 @@ static const char* kUsage = R"(hshub - hashstash hub server
   hshub create  <project> [--root dir]
   hshub list    [--root dir]
   hshub migrate [project...] [--no-backup] [--root dir]  convert stores made by an older hshub to the current
-                                                         format (hub stopped; keeps a copy of each)
+                                                         format (hub stopped; keeps a copy of each). Each project
+                                                         starts again from its current state as a first commit
   hshub publish <project> [--branch main] [--background] [--root dir]
                                                          --background: at low CPU, disk and memory priority
   hshub user add <name> [--password p] [--root dir]      someone who can sign in to the pages

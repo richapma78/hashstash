@@ -64,6 +64,10 @@ struct Roots {
 
 Roots find_roots(Store& s) {
   Roots r;
+  // The state with nothing in it is the head state of a branch without
+  // commits (ops/repo.cpp): it is read by its hash, whatever names it.
+  r.namespaces.push_back(hash_namespace(Namespace{}));
+  r.current.insert(r.namespaces.back());
   for (auto& [name, value] : s.refs_with_prefix("")) {
     if (!looks_like_hash(value)) continue;
     std::string kind = s.kind_of(value);
@@ -310,6 +314,15 @@ json plan_json(Store& s, const Plan& plan, const CleanupRequest& req) {
 }
 
 }  // namespace
+
+std::unordered_set<Hash> retained_objects(Store& s) {
+  Roots roots = find_roots(s);
+  std::unordered_set<Hash> reach;
+  walk_commits(s, roots, reach);
+  Plan none;
+  close_over(s, scan_states(s, roots, false, none, reach), reach);
+  return reach;
+}
 
 json cleanup_plan(Repo& repo, const CleanupRequest& req) {
   Plan plan = make_plan(repo, req);

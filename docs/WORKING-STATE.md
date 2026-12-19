@@ -95,16 +95,35 @@ project, no extra server process, no per-file databases.
 
 ### R4. Migration
 * `hs migrate` (and `hshub migrate`) converts a store to the new format. It keeps
-  the current state: objects, commits, branches, the working state, locks, work
-  items, requests, reviews, verification records, configuration. It does not carry
-  over lifecycle history or rollback points. The old working-state copies they
-  referred to can then be removed with `hs cleanup`.
-* Commits are kept: they are what a hub and GitHub publishing sync by, and they are
-  not changed by this format.
+  the current state and nothing of before: the project goes in as new blocks with
+  a first commit (the owner, 2026-12-18). Branches, the working state (uncommitted
+  changes too), locks, work items, requests, configuration and the verification
+  results of the kept states stay. The commits of before, the reviews of them, the
+  push list, the lifecycle history and rollback points are not carried over, and
+  every object only they led to is removed from the store.
+* First commits. Each commit a ref names (a branch head, the hub's head as a clone
+  last saw it, the head last published) becomes one commit with the same state and
+  no parents. It is made from the old commit alone (its state, its time, its id),
+  so a hub and every clone of it make the same first commit, each on its own
+  machine, and are in step afterwards without exchanging anything.
+  * A clone that was level with the hub is level.
+  * A clone with commits it never pushed keeps them as one commit on top of the
+    hub's first commit, and pushes as before.
+  * A clone that was behind made its first commit from an older state than the
+    hub's. Its branch holds nothing of its own (it is where the hub's was at the
+    last sync), so `hs pull` moves it to the hub's head. This holds for any pull:
+    a branch that is where the hub's was at the last sync follows the hub's.
+  * A clone that had diverged from the hub before is still diverged.
+* Publishing to git is not by commit: each publish is a git commit of the rendered
+  tree on top of the last one. The first publish after converting adds one commit
+  to the git history that names the new first commit; the files do not change.
 * Migration is explicit. This build refuses to open an older store and names the
   command; it never converts one by being run. The store is copied to
   `.hs/store.format4-backup-<date>.db` first, and the migrated working state is
-  rebuilt from its rows and compared with the original before the format is marked.
+  rebuilt from its rows and compared with the original before the format is marked,
+  and again after the history of before is removed. Everything happens in one
+  transaction: a failure leaves the store as it was. The backup is the only place
+  the old history remains; deleting it is the owner's decision.
 * The new format is number 7. (An unpublished build once marked stores as 5 and 6;
   those numbers are not reused, and that build now refuses the store as newer.)
 
