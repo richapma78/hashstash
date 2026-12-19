@@ -12,6 +12,7 @@
 #include "ops/edit.h"
 #include "ops/history.h"
 #include "ops/import_render.h"
+#include "ops/layout.h"
 #include "ops/locks.h"
 #include "ops/publish.h"
 #include "ops/sync.h"
@@ -333,6 +334,22 @@ json McpServer::tool_list() {
            "hs_lock). Refused like hs_edit_def if the key or the original no longer holds.",
            {{"name", name}, {"key", lock_key_prop}, {"original", original_prop}, {"reason", reason}},
            {"name", "key", "original"}),
+      tool("hs_layout",
+           "The rows of a file in order: its definitions and the texts between them (comments, includes, blank "
+           "lines, the opening and closing lines of a class), each with the name hs_move takes: a definition's "
+           "name, or text:<id>.",
+           {{"file", prop("string", "File path")}}, {"file"}),
+      tool("hs_move",
+           "Move blocks within their file: definitions or texts, to before or after another row, or up or down by "
+           "a number of rows. Only where they stand is written, not their content, so you need no lock on them. "
+           "Blocks added by several agents at one place stand in an order nobody chose: this puts it right. "
+           "Several blocks end up next to each other in the order given. Past the first or last row of a class a "
+           "block leaves it. Refused while another agent holds the file or the class around the place.",
+           {{"blocks", str_array("Rows to move: definition names or text:<id> (from hs_layout)")},
+            {"before", prop("string", "Put them before this row")}, {"after", prop("string", "Put them after this row")},
+            {"up", prop("integer", "Move them up by this many rows")}, {"down", prop("integer", "Move them down by this many rows")},
+            {"reason", reason}},
+           {"blocks"}),
       tool("hs_tests", "Linked test cases of a definition, its suite hash, and suggested tests.", {{"name", name}}, {"name"}),
       tool("hs_link_tests", "Link test cases to a definition (many tests per definition).",
            {{"name", name}, {"tests", str_array("Test definitions")}}, {"name", "tests"}),
@@ -694,6 +711,17 @@ json McpServer::call_tool(const std::string& t, const json& a) {
     json out = outcome_json(o);
     note_waiting(r, out, held);
     return out;
+  }
+  if (t == "hs_layout") return layout_of(r, need_str(a, "file"));
+  if (t == "hs_move") {
+    LayoutMove m;
+    if (a.contains("blocks") && a["blocks"].is_array())
+      for (auto& b : a["blocks"]) m.blocks.push_back(b.get<std::string>());
+    m.before = a.value("before", "");
+    m.after = a.value("after", "");
+    m.up = a.value("up", 0);
+    m.down = a.value("down", 0);
+    return move_blocks(r, {m}, a.value("reason", ""));
   }
   if (t == "hs_tests") return tests_info(r, need_str(a, "name"));
   if (t == "hs_link_tests" || t == "hs_unlink_tests") {

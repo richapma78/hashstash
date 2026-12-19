@@ -175,6 +175,7 @@ Not verified yet: run hs verify before pushing.</span></pre>
 <ul>
   <li><code>hs new calc/ops.py</code> opens a section for a new top-level function. <code>hs new calc/ops.py:Calculator --after apply</code> adds a method after <code>apply</code>.</li>
   <li><code>hs rm calc/ops.py:Calculator.clear</code> deletes a definition.</li>
+  <li><code>hs layout calc/ops.py</code> lists the file's rows in order: its definitions and the texts between them. <code>hs move calc/ops.py:mul --before calc/ops.py:add</code> moves a block; only where it stands is written, so it needs no lock.</li>
   <li>Renaming is just an edit: change <code>def mul</code> to <code>def times</code>. The lineage stays the same, so tests, notes and history follow the function.</li>
 </ul>
 <div class="note">The <code>base=</code> hash records which version you started from. If someone else changed the function in the meantime,
@@ -478,7 +479,7 @@ Git needs credentials for the remote (Git Credential Manager handles this for Gi
 <div class="tablewrap"><table>
   <tr><th>Area</th><th>Tools</th></tr>
   <tr><td>Browse</td><td><code>hs_status</code> <code>hs_find</code> <code>hs_list</code> <code>hs_view</code> <code>hs_context</code> <code>hs_graph</code></td></tr>
-  <tr><td>Edit</td><td><code>hs_lock</code> <code>hs_unlock</code> <code>hs_locks</code> <code>hs_edit_def</code> <code>hs_add_def</code> <code>hs_delete_def</code></td></tr>
+  <tr><td>Edit</td><td><code>hs_lock</code> <code>hs_unlock</code> <code>hs_locks</code> <code>hs_edit_def</code> <code>hs_add_def</code> <code>hs_layout</code> <code>hs_move</code> <code>hs_delete_def</code></td></tr>
   <tr><td>Tests</td><td><code>hs_tests</code> <code>hs_test_summary</code> <code>hs_link_tests</code> <code>hs_unlink_tests</code> <code>hs_missing_tests</code> <code>hs_verify</code></td></tr>
   <tr><td>Context</td><td><code>hs_note</code> <code>hs_why</code></td></tr>
   <tr><td>History</td><td><code>hs_diff</code> <code>hs_commit</code> <code>hs_log</code> <code>hs_history</code> <code>hs_rollback</code> <code>hs_render</code></td></tr>

@@ -162,19 +162,19 @@ CREATE TABLE IF NOT EXISTS wfile (
   path TEXT NOT NULL,
   kind TEXT NOT NULL,           -- file | blob
   lang TEXT NOT NULL,
-  tail BLOB NOT NULL,
   hash TEXT NOT NULL,
   PRIMARY KEY (branch, path)
 ) WITHOUT ROWID;
--- A block's content: a definition (d) or a fragment (f), keyed by lineage id.
+-- A block's content. A definition (d: whatever the file's language splits it
+-- into), keyed by lineage id; a fragment of one (f); a text between blocks (t).
 CREATE TABLE IF NOT EXISTS wblock (
   branch TEXT NOT NULL,
   id TEXT NOT NULL,
-  type TEXT NOT NULL,           -- d | f
+  type TEXT NOT NULL,           -- d | f | t
   lang TEXT NOT NULL,
   kind TEXT NOT NULL,
   name TEXT NOT NULL,
-  tail BLOB NOT NULL,           -- d: its text after its last child (all of it without children)
+  text BLOB NOT NULL,           -- t: the text. d: its text when nothing is placed in it
   frag TEXT NOT NULL,           -- f: the fragment object
   norm TEXT NOT NULL,           -- d: norm and lines of its own text, valid for the text hashing to own
   lines INTEGER NOT NULL,
@@ -184,14 +184,14 @@ CREATE TABLE IF NOT EXISTS wblock (
   PRIMARY KEY (branch, id)
 ) WITHOUT ROWID;
 -- A block's place: its container (f:<path>, or the id of the definition it is
--- in), its order there (okey, then block), and the text before it.
+-- in) and its order there (okey, then block). The layout: moving a block writes
+-- this row and no content row.
 CREATE TABLE IF NOT EXISTS wplace (
   branch TEXT NOT NULL,
   block TEXT NOT NULL,
   file TEXT NOT NULL,
   container TEXT NOT NULL,
   okey TEXT NOT NULL,
-  pre BLOB NOT NULL,
   PRIMARY KEY (branch, block)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS wplace_file ON wplace(branch, file);

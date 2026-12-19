@@ -1236,6 +1236,7 @@ TEST(roundtrip_corpus) {
 
 // ---- the working state as rows (docs/WORKING-STATE.md) ----------------------
 #include "ops/index.h"
+#include "ops/layout.h"
 static void store_test_code(Repo& repo, const std::string& file, const std::string& code);
 
 TEST(order_keys) {
@@ -1407,6 +1408,397 @@ TEST(agents_write_their_own_rows) {
     commit_edits(*c, nc, {&ec});
     CHECK(c->work_ns().files.count("shop.py") && c->work_ns_hash() == a->work_ns_hash());
     CHECK(namespaces() == before);
+  }
+  fs::remove_all(dir);
+}
+
+// The content rows of the working state (id -> what the block is and holds)
+// and its placement rows (id -> where it stands).
+static std::map<std::string, std::string> rows_content(Repo& r) {
+  std::map<std::string, std::string> out;
+  Stmt st(r.store().db(), "SELECT id, type, lang, kind, name, text, frag FROM wblock WHERE branch = ?");
+  st.bind(1, r.branch());
+  while (st.step())
+    out[st.text(0)] = st.text(1) + "|" + st.text(2) + "|" + st.text(3) + "|" + st.text(4) + "|" + st.blob(5) + "|" + st.text(6);
+  return out;
+}
+static std::map<std::string, std::string> rows_place(Repo& r) {
+  std::map<std::string, std::string> out;
+  Stmt st(r.store().db(), "SELECT block, container, okey FROM wplace WHERE branch = ?");
+  st.bind(1, r.branch());
+  while (st.step()) out[st.text(0)] = st.text(1) + " " + st.text(2);
+  return out;
+}
+static size_t differing(const std::map<std::string, std::string>& x, const std::map<std::string, std::string>& y) {
+  size_t n = 0;
+  for (auto& [k, v] : x) n += !y.count(k) || y.at(k) != v;
+  for (auto& [k, v] : y) n += !x.count(k);
+  return n;
+}
+
+TEST(text_between_blocks_has_rows_of_its_own) {
+  fs::path dir = temp_dir("textrows");
+  {
+    auto a = Repo::init(dir, "rows");
+    store_test_code(*a, "shop.py", "import os\n\n\ndef first():\n    return 1\n\n\ndef second():\n    return 2\n");
+    commit(*a, "base");
+    auto b = Repo::open(dir);
+    auto c = Repo::open(dir);
+    a->set_agent("a"), b->set_agent("b"), c->set_agent("c");
+    // The text before the first definition and the text between the two are rows, each with a place.
+    auto content = rows_content(*a);
+    auto place = rows_place(*a);
+    size_t texts = 0, import_rows = 0;
+    for (auto& [id, v] : content) {
+      texts += v[0] == 't';
+      import_rows += v == "t||||import os\n\n\n|";
+      CHECK(place.count(id) == 1);
+    }
+    CHECK(content.size() == 4 && texts == 2 && import_rows == 1);
+
+    // Two agents add at the end from the same state. Both land, and nothing
+    // that was there is written again: not a definition, not a text, not a place.
+    Namespace nb = b->work_ns(), nc = c->work_ns();
+    auto eb = add_def(*b, nb, "shop.py", "", "", "def third():\n    return 3\n", "b appends");
+    auto ec = add_def(*c, nc, "shop.py", "", "", "def fourth():\n    return 4\n", "c appends");
+    CHECK(eb.ok && ec.ok);
+    commit_edits(*b, nb, {&eb});
+    commit_edits(*c, nc, {&ec});
+    auto content2 = rows_content(*a);
+    auto place2 = rows_place(*a);
+    for (auto& [id, v] : content) CHECK(content2.count(id) && content2.at(id) == v);
+    for (auto& [id, v] : place) CHECK(place2.count(id) && place2.at(id) == v);
+    CHECK(content2.size() == content.size() + 4);  // two definitions, and the text each brought with it
+    std::string text = stored_text(*a, "shop.py");
+    CHECK(text.find("def third():") != std::string::npos && text.find("def fourth():") != std::string::npos);
+    CHECK(text.find("def second():") < text.find("def third():") && text.find("def second():") < text.find("def fourth():"));
+    CHECK(work_rows_check(*a).empty());
+
+    // One text changed by two agents from the same state: the first is stored
+    // in that one row, the second is refused.
+    auto with_import = [&](Repo& r, Namespace& ns, const std::string& line) {
+      Namespace before = ns;
+      std::string now = render_entry(r.store(), ns.files.at("shop.py"));
+      now.replace(0, std::string("import os\n").size(), "import os\n" + line);
+      ns.files["shop.py"] = store_file(r.store(), "shop.py", now);
+      fix_lineage(r.store(), ns, &before);
+    };
+    Namespace na = a->work_ns();
+    nb = b->work_ns();
+    with_import(*a, na, "import sys\n");
+    with_import(*b, nb, "import re\n");
+    a->set_work_ns(na, "import", "a adds an import");
+    auto content3 = rows_content(*a);
+    CHECK(differing(content2, content3) == 1);
+    CHECK(differing(place2, rows_place(*a)) == 0);
+    bool refused = false;
+    try {
+      b->set_work_ns(nb, "import", "b adds another");
+    } catch (const WriteRefused& e) {
+      refused = e.reason == "original_changed";
+    }
+    CHECK(refused);
+    CHECK(stored_text(*c, "shop.py").find("import sys\n") != std::string::npos);
+    CHECK(stored_text(*c, "shop.py").find("import re\n") == std::string::npos);
+
+    // Text put in front of a text together with a new definition leaves the
+    // old text row as it is: a whole-file import that adds a function before
+    // the last one, twice from the same state.
+    auto with_function = [&](Repo& r, Namespace& ns, const std::string& code) {
+      Namespace before = ns;
+      std::string now = render_entry(r.store(), ns.files.at("shop.py"));
+      size_t at = now.find("def second():");
+      now.insert(at, code + "\n\n");
+      ns.files["shop.py"] = store_file(r.store(), "shop.py", now);
+      fix_lineage(r.store(), ns, &before);
+    };
+    na = a->work_ns();
+    nb = b->work_ns();
+    with_function(*a, na, "def a_made():\n    return 'a'\n");
+    with_function(*b, nb, "def b_made():\n    return 'b'\n");
+    a->set_work_ns(na, "import", "a adds a function");
+    b->set_work_ns(nb, "import", "b adds one at the same place");
+    text = stored_text(*c, "shop.py");
+    CHECK(text.find("def a_made():") != std::string::npos && text.find("def b_made():") != std::string::npos);
+    CHECK(text.find("def first():") < text.find("def a_made():") && text.find("def a_made():") < text.find("def second():"));
+    CHECK(text.find("def first():") < text.find("def b_made():") && text.find("def b_made():") < text.find("def second():"));
+    auto content4 = rows_content(*a);
+    for (auto& [id, v] : content3) CHECK(content4.count(id) && content4.at(id) == v);
+    CHECK(work_rows_check(*c).empty());
+    CHECK(a->work_ns_hash() == c->work_ns_hash());
+  }
+  fs::remove_all(dir);
+}
+
+TEST(moving_a_block_writes_only_its_place) {
+  fs::path dir = temp_dir("moverows");
+  {
+    auto a = Repo::init(dir, "rows");
+    const std::string cart = "class Cart:\n    def add(self, x):\n        return x\n\n    def total(self):\n        return 0\n";
+    store_test_code(*a, "shop.py", "import os\n\n\n" + cart + "\n\ndef first():\n    return 1\n\n\ndef second():\n    return 2\n");
+    commit(*a, "base");
+    auto b = Repo::open(dir);
+    a->set_agent("a"), b->set_agent("b");
+    auto content = rows_content(*a);
+    auto place = rows_place(*a);
+    const std::string first_id = resolve_name(*a, "shop.py:first").lineage;
+    const std::string second_id = resolve_name(*a, "shop.py:second").lineage;
+    const std::string total_id = resolve_name(*a, "shop.py:Cart.total").lineage;
+    const std::string cart_id = resolve_name(*a, "shop.py:Cart").lineage;
+    auto move = [&](Repo& r, std::vector<std::string> blocks, const std::string& before, const std::string& after,
+                    int up = 0, int down = 0) {
+      LayoutMove m;
+      m.blocks = std::move(blocks);
+      m.before = before;
+      m.after = after;
+      m.up = up;
+      m.down = down;
+      return move_blocks(r, {m}, "arranging");
+    };
+
+    // One definition before another: one placement row is written, and no content row.
+    json j = move(*a, {"shop.py:second"}, "shop.py:first", "");
+    CHECK(j.value("moved", false));
+    CHECK(rows_content(*a) == content);
+    auto place2 = rows_place(*a);
+    CHECK(differing(place, place2) == 1 && place2.at(second_id) != place.at(second_id));
+    std::string text = stored_text(*b, "shop.py");
+    CHECK(text.find("def second():") < text.find("def first():"));
+    CHECK(resolve_name(*b, "shop.py:second").lineage == second_id);
+    CHECK(work_rows_check(*a).empty());
+    CHECK(!move(*a, {"shop.py:second"}, "shop.py:first", "").value("moved", true));  // already there
+    bool recorded = false;
+    for (auto& h : history(*a, 5)) recorded = recorded || (h.step == "move" && h.agent == "a");
+    CHECK(recorded);
+
+    // The texts between the blocks are rows too: the blank lines that were
+    // between the two functions are moved back between them, by another agent.
+    json rows = layout_of(*b, "shop.py")["rows"];
+    std::string blank;
+    for (auto& r : rows)
+      if (r["type"] == "text" && r["depth"] == 0) blank = r["block"];
+    CHECK(starts_with(blank, "text:") && rows.back()["block"] == blank);
+    CHECK(move(*b, {blank}, "shop.py:first", "").value("moved", false));
+    CHECK(stored_text(*a, "shop.py") ==
+          "import os\n\n\n" + cart + "\n\ndef second():\n    return 2\n\n\ndef first():\n    return 1\n");
+    CHECK(rows_content(*a) == content);
+
+    // A block is moved while another agent changes its text: the place is the
+    // one's, the text the other's.
+    Namespace nb = b->work_ns();
+    auto eb = replace_def(*b, nb, "shop.py:first", "def first():\n    return 11\n", "", "b edits while a moves");
+    CHECK(eb.ok);
+    CHECK(move(*a, {"shop.py:first"}, "", "", 2).value("moved", false));  // up past the blank lines and second()
+    commit_edits(*b, nb, {&eb});
+    text = stored_text(*a, "shop.py");
+    CHECK(text.find("return 11") != std::string::npos && text.find("def first():") < text.find("def second():"));
+
+    // Another agent's lock on the block does not stop the move: its content
+    // is not touched. Its lock on the file does.
+    acquire_lock(*b, first_id, "shop.py:first");
+    CHECK(move(*a, {"shop.py:first"}, "", "shop.py:second").value("moved", false));
+    release_lock(*b, first_id);
+    acquire_lock(*b, "file:shop.py", "shop.py");
+    bool locked = false;
+    try {
+      move(*a, {"shop.py:first"}, "shop.py:second", "");
+    } catch (const LockedError&) {
+      locked = true;
+    }
+    CHECK(locked);
+    release_lock(*b, "file:shop.py");
+
+    // Down past the last row of its class a method leaves it: it stands after
+    // the class, and its qualified name follows. Not while someone holds the class.
+    acquire_lock(*b, cart_id, "shop.py:Cart");
+    CHECK(throws([&] { move(*a, {"shop.py:Cart.total"}, "", "", 0, 1); }));
+    release_lock(*b, cart_id);
+    auto before_out = rows_content(*a);
+    j = move(*a, {"shop.py:Cart.total"}, "", "", 0, 1);
+    CHECK(j.value("moved", false) && j["renamed"].size() == 1 && j["renamed"][0]["to"] == "shop.py:total");
+    CHECK(resolve_name(*a, "shop.py:total").lineage == total_id);
+    CHECK(rows_content(*a) == before_out);
+    text = stored_text(*b, "shop.py");
+    CHECK(text.find("class Cart:") < text.find("def total(self):") && text.find("def total(self):") < text.find("def second():"));
+    CHECK(text.find("def add(self, x):") < text.find("def total(self):"));
+    // And back in, by naming a row inside the class to stand after.
+    j = move(*a, {"shop.py:total"}, "", "shop.py:Cart.add");
+    CHECK(j["renamed"].size() == 1 && j["renamed"][0]["to"] == "shop.py:Cart.total");
+    // Not into itself, not next to itself, not to another file.
+    CHECK(throws([&] { move(*a, {"shop.py:Cart"}, "shop.py:Cart.add", ""); }));
+    CHECK(throws([&] { move(*a, {"shop.py:first"}, "shop.py:first", ""); }));
+    CHECK(work_rows_check(*a).empty());
+    CHECK(a->work_ns_hash() == b->work_ns_hash());
+
+    // A move is a step like any other: it can be rolled back, and committed.
+    long long before_move = history(*a, 1)[0].id;
+    CHECK(stored_text(*a, "shop.py").find("def second():") < stored_text(*a, "shop.py").find("def first():"));
+    CHECK(move(*a, {"shop.py:first"}, "shop.py:second", "").value("moved", false));
+    CHECK(stored_text(*a, "shop.py").find("def first():") < stored_text(*a, "shop.py").find("def second():"));
+    rollback(*a, before_move);
+    CHECK(stored_text(*a, "shop.py").find("def second():") < stored_text(*a, "shop.py").find("def first():"));
+    CHECK(work_rows_check(*a).empty());
+    text = stored_text(*a, "shop.py");
+    commit(*a, "arranged");
+    CHECK(stored_text(*b, "shop.py") == text);
+    CHECK(work_rows_check(*b).empty());
+  }
+  fs::remove_all(dir);
+}
+
+// Three agents on one store doing random work on one file: adding, changing
+// and deleting functions, whole-file imports that change the text between
+// them, moves, saves made from a state that is no longer the newest, and
+// rollbacks. After every step the rows must rebuild their file, every agent
+// must see the same state, and a save made from the newest state must store
+// exactly the text its writer made.
+TEST(rows_hold_under_random_work) {
+  fs::path dir = temp_dir("rowsfuzz");
+  {
+    const std::string f = "work.py";
+    std::vector<std::unique_ptr<Repo>> agents;
+    agents.push_back(Repo::init(dir, "rows"));
+    std::string start = "\"\"\"A module.\"\"\"\nimport os\n\n\n";
+    for (int i = 0; i < 5; ++i) start += "def f" + std::to_string(i) + "():\n    return " + std::to_string(i) + "\n\n\n";
+    start += "# the class\nclass Box:\n    def a(self):\n        return 1\n\n    def b(self):\n        return 2\n";
+    store_test_code(*agents[0], f, start);
+    commit(*agents[0], "base");
+    agents.push_back(Repo::open(dir));
+    agents.push_back(Repo::open(dir));
+    for (size_t i = 0; i < agents.size(); ++i) agents[i]->set_agent("agent" + std::to_string(i));
+    unsigned seed = 20261218;
+    if (const char* e = std::getenv("HS_TEST_SEED")) seed = (unsigned)std::strtoul(e, nullptr, 10);  // other runs of it
+    auto rnd = [&](size_t n) {
+      seed = seed * 1103515245u + 12345u;
+      return (size_t)((seed >> 8) & 0xffffff) % n;
+    };
+    auto functions = [&](Repo& r) {  // top-level functions, as the index has them
+      std::vector<std::string> out;
+      for (auto& d : list_defs(r, f))
+        if (d.parent.empty() && d.kind == "function") out.push_back(d.qname);
+      return out;
+    };
+    auto text_of = [&](Repo& r, const Namespace& ns) { return render_entry(r.store(), ns.files.at(f)); };
+    auto sorted_lines = [](const std::string& t) {
+      auto l = split_lines(t);
+      std::sort(l.begin(), l.end());
+      return l;
+    };
+    std::map<long long, std::string> at_step;
+    int made = 0, moves = 0, stale = 0, rollbacks = 0;
+    for (int round = 0; round < 260; ++round) {
+      Repo& r = *agents[rnd(agents.size())];
+      size_t op = rnd(8);
+      auto fns = functions(r);
+      std::string n = std::to_string(++made);
+      bool failed = false;
+      try {
+        if (op == 0 || fns.size() < 3) {  // a function after a random one, or at the end
+          Namespace ns = r.work_ns();
+          std::string after = fns.empty() || rnd(2) ? "" : fns[rnd(fns.size())].substr(f.size() + 1);
+          auto e = add_def(r, ns, f, "", after, "def g" + n + "():\n    return " + n + "\n", "add");
+          CHECK(e.ok);
+          commit_edits(r, ns, {&e});
+          CHECK(stored_text(r, f) == text_of(r, ns));
+        } else if (op == 1) {  // a method
+          Namespace ns = r.work_ns();
+          if (ns.lineage.count(f + ":Box")) {
+            auto e = add_def(r, ns, f, "Box", "", "def m" + n + "(self):\n    return " + n + "\n", "add");
+            CHECK(e.ok);
+            commit_edits(r, ns, {&e});
+            CHECK(stored_text(r, f) == text_of(r, ns));
+          }
+        } else if (op == 2) {  // a function's text
+          Namespace ns = r.work_ns();
+          std::string q = fns[rnd(fns.size())];
+          std::string name = q.substr(f.size() + 1);
+          auto e = replace_def(r, ns, q, "def " + name + "():\n    x = " + n + "\n    return x\n", "", "edit");
+          CHECK(e.ok);
+          commit_edits(r, ns, {&e});
+          CHECK(stored_text(r, f) == text_of(r, ns));
+        } else if (op == 3) {  // a function goes
+          Namespace ns = r.work_ns();
+          auto e = delete_def(r, ns, fns[rnd(fns.size())]);
+          CHECK(e.ok);
+          commit_edits(r, ns, {&e});
+          CHECK(stored_text(r, f) == text_of(r, ns));
+        } else if (op == 4) {  // a whole-file import: a comment line in front of a function, or one removed
+          Namespace ns = r.work_ns(), before = ns;
+          std::string now = text_of(r, ns);
+          size_t note = now.find("# note ");
+          if (note != std::string::npos && rnd(3) == 0) {
+            now.erase(note, now.find('\n', note) + 1 - note);
+          } else {
+            std::string name = fns[rnd(fns.size())].substr(f.size() + 1);
+            size_t at = now.find("def " + name + "():");
+            if (at != std::string::npos && (at == 0 || now[at - 1] == '\n')) now.insert(at, "# note " + n + "\n");
+          }
+          ns.files[f] = store_file(r.store(), f, now);
+          fix_lineage(r.store(), ns, &before);
+          r.set_work_ns(ns, "import", "glue");
+          CHECK(stored_text(r, f) == now);
+        } else if (op == 5 || op == 6) {  // a top-level row, or two, moved next to another
+          json rows = layout_of(r, f)["rows"];
+          std::vector<std::string> top;
+          for (auto& row : rows)
+            if (row["depth"] == 0) top.push_back(row["block"]);
+          LayoutMove m;
+          size_t i = rnd(top.size()), j = rnd(top.size());
+          if (i != j) {
+            m.blocks.push_back(top[i]);
+            size_t k = rnd(top.size());
+            if (op == 6 && k != i && k != j) m.blocks.push_back(top[k]);
+            (rnd(2) ? m.before : m.after) = top[j];
+            std::string before = stored_text(r, f);
+            auto content = rows_content(r);
+            move_blocks(r, {m}, "arrange");
+            CHECK(rows_content(r) == content);
+            CHECK(sorted_lines(stored_text(r, f)) == sorted_lines(before));
+            ++moves;
+          }
+        } else {  // two agents from one state: one adds, one edits another function; both land
+          Repo& o = *agents[(rnd(2) + 1 + (&r == agents[0].get() ? 0 : &r == agents[1].get() ? 1 : 2)) % agents.size()];
+          Namespace nr = r.work_ns(), no = o.work_ns();
+          std::string q = fns[rnd(fns.size())];
+          auto er = add_def(r, nr, f, "", "", "def s" + n + "():\n    return " + n + "\n", "add");
+          auto eo = replace_def(o, no, q, "def " + q.substr(f.size() + 1) + "():\n    return 's" + n + "'\n", "", "edit");
+          CHECK(er.ok && eo.ok);
+          if (rnd(2)) {
+            commit_edits(r, nr, {&er});
+            commit_edits(o, no, {&eo});
+          } else {
+            commit_edits(o, no, {&eo});
+            commit_edits(r, nr, {&er});
+          }
+          std::string text = stored_text(r, f);
+          CHECK(text.find("def s" + n + "():") != std::string::npos && text.find("return 's" + n + "'") != std::string::npos);
+          ++stale;
+        }
+      } catch (std::exception& e) {
+        failed = true;
+        std::cerr << "round " << round << " op " << op << ": " << e.what() << "\n";
+      }
+      CHECK(!failed);
+      for (auto& a : agents) {
+        auto wrong = work_rows_check(*a);
+        if (!wrong.empty()) std::cerr << "round " << round << " op " << op << ": " << wrong[0] << "\n";
+        CHECK(wrong.empty());
+      }
+      CHECK(agents[0]->work_ns_hash() == agents[1]->work_ns_hash() && agents[1]->work_ns_hash() == agents[2]->work_ns_hash());
+      at_step[history(r, 1)[0].id] = stored_text(r, f);
+      if (round % 20 == 19) {  // back to a recorded step: its text, to the byte
+        auto it = at_step.begin();
+        std::advance(it, rnd(at_step.size()));
+        if (history_entry(r, it->first)) {
+          rollback(r, it->first);
+          CHECK(stored_text(r, f) == it->second);
+          CHECK(work_rows_check(r).empty());
+          at_step[history(r, 1)[0].id] = stored_text(r, f);
+          ++rollbacks;
+        }
+      }
+    }
+    CHECK(moves > 20 && stale > 10 && rollbacks > 5);
   }
   fs::remove_all(dir);
 }

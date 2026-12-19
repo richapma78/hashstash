@@ -165,7 +165,8 @@ json migrate_project(const fs::path& root, const MigrateOptions& opt) {
       Hash head_ns;
       if (auto h = s.ref("branch/" + branch); h && !h->empty() && s.has(*h)) head_ns = load_commit(s, *h).ns;
       b["files"] = count(s, "SELECT count(*) FROM wfile WHERE branch = ?", branch);
-      b["blocks"] = count(s, "SELECT count(*) FROM wblock WHERE branch = ?", branch);
+      b["blocks"] = count(s, "SELECT count(*) FROM wblock WHERE branch = ? AND type <> 't'", branch);
+      b["texts"] = count(s, "SELECT count(*) FROM wblock WHERE branch = ? AND type = 't'", branch);
       b["namespace"] = short_hash(value);
       b["uncommitted"] = head_ns.empty() ? !work.files.empty() : head_ns != value;
       branches.push_back(b);

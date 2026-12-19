@@ -1,11 +1,18 @@
 #pragma once
 // The working state as rows (docs/WORKING-STATE.md).
 //
-// A branch's uncommitted state is not one object. It is rows: wfile (a file),
-// wblock (a definition's or fragment's content), wplace (where a block is: its
-// container, its order key, the text before it), wtest, wattach, wignore. A
-// save writes the rows of what it changed and nothing else, so agents changing
-// different definitions never wait for, refuse or overwrite each other.
+// A branch's uncommitted state is not one object. It is rows:
+//   wblock  content: one row per block. A block is a definition (whatever the
+//           file's language splits it into: a function, a class, a scene
+//           node, a resource section), a fragment of a large definition, or a
+//           text between blocks (comments, includes, blank lines, the opening
+//           and closing lines of a class).
+//   wplace  layout: one row per block, saying where it is: its container (a
+//           file, or the definition it is inside) and an order key.
+//   wfile, wtest, wattach, wignore: files, test links, notes, ignore rules.
+// A save writes the rows of what it changed and nothing else, so agents
+// changing different blocks never wait for, refuse or overwrite each other.
+// Moving a block writes its placement row and no content row.
 //
 // The rest of hashstash works on namespaces and trees (core/model.h), and
 // keeps doing so: work_rows_load builds a Namespace from the rows, and a save
@@ -14,6 +21,7 @@
 // checked to still hold the base's value. Then every touched file's tree is
 // rebuilt from its rows and stored, so the file's hash, the names in it and
 // the index follow the rows, whoever else wrote to that file meanwhile.
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -61,6 +69,7 @@ struct WorkSaved {
   long long gen = 0;
   long long step = 0;              // its history id (0: nothing changed)
   std::vector<std::string> files;  // paths whose rows changed
+  std::vector<std::pair<std::string, std::string>> renamed;  // a move: qualified names it changed, before and after
   // Where the time went, in milliseconds: working out what changed (before
   // the write lock), the row writes, and the index update (both under it).
   long long plan_ms = 0, write_ms = 0, index_ms = 0;
@@ -71,6 +80,49 @@ struct WorkSaved {
 // Throws WriteRefused (ops/locks.h, reason original_changed) when a row the
 // save changes was changed by someone else since base was read.
 WorkSaved work_rows_save(Repo& repo, const Namespace* base, const Namespace& result, const WorkSaveOptions& opt);
+
+// ------------------------------------------------------------ layout
+
+// One row of a file's layout.
+struct LayoutRow {
+  std::string id;         // the row's id: what a move names
+  char type = 'd';        // d definition, t text, f fragment
+  std::string container;  // the id of the definition it is in; "" at the top of the file
+  int depth = 0;
+  std::string kind, name, qname;  // of a definition
+  std::string text;       // a text's or fragment's text; a definition's when nothing is placed in it
+  size_t holds = 0;       // rows placed in it
+};
+// A file's rows in file order, each definition followed by what is in it.
+std::vector<LayoutRow> work_rows_layout(Repo& repo, const std::string& file);
+
+// Moves blocks within their file. They end up next to each other, in the
+// order given.
+struct WorkMove {
+  std::vector<std::string> blocks;  // row ids
+  enum Where { Before, After, Up, Down } where = Before;
+  std::string anchor;  // Before, After: the row they go next to, in whatever container it is
+  int steps = 1;       // Up, Down: how many rows to pass. Past the first or last row of a definition the
+                       // blocks leave it: they go before or after it, one level up
+};
+// What a move is about to do with one block, for whoever decides if it may.
+struct MoveFacts {
+  std::string file, id, name;  // name: a definition's qualified name
+  char type = 'd';
+  std::string from, to;            // the definitions it leaves and enters (row ids); "": the top of the file
+  std::string from_name, to_name;  // their qualified names, or the file's path
+};
+// Asked inside the move's transaction; either throws to refuse the whole move.
+struct MoveGuard {
+  std::function<void(const MoveFacts&)> block;  // about every block, before anything is written
+  // about every definition whose qualified name the move changes (it left its
+  // container, or passed one of the same name): its id, the name before and after
+  std::function<void(const std::string& id, const std::string& was, const std::string& now)> renamed;
+};
+// Applies the moves in one transaction: only placement rows are written (the
+// trees, names and index of the file follow from them).
+WorkSaved work_rows_move(Repo& repo, const std::vector<WorkMove>& moves, const WorkSaveOptions& opt,
+                         const MoveGuard& guard = {});
 
 // ------------------------------------------------------------ history
 

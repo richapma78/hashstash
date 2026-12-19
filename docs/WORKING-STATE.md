@@ -23,6 +23,23 @@ SQLite itself was not the bottleneck (WAL mode: readers never wait, a writer wai
 only for another write, measured at 34 ms median) and stays: one SQLite file per
 project, no extra server process, no per-file databases.
 
+## Words
+
+* **Block**: a row of a file. There are three kinds.
+  * A **definition**: a named piece of the file, as the file's language splits it.
+    It is not always a function: a class, a struct, a namespace, a method, a Godot
+    scene node or a resource section are definitions too, and a definition can hold
+    other definitions (a class its methods). The rows do not know what a kind
+    means; they store a name, a kind and what is inside. A language whose blocks
+    are elements or objects (HTML, JavaScript object literals) needs only a
+    splitter that names them: nothing in the storage is about functions.
+  * A **text**: what stands between definitions. Imports, includes, comments, blank
+    lines, the opening and closing lines of a class.
+  * A **fragment**: a piece of a very large definition, stored apart.
+* **Layout**: where each block stands: in which container (the file, or a
+  definition) and at which position there. It is kept apart from what the block
+  holds.
+
 ## Requirements
 
 ### R1. Region locks are the only thing agents wait on
@@ -34,22 +51,35 @@ project, no extra server process, no per-file databases.
   or file). The refusal names the target and says to lock it again.
 * Two agents adding a block at the same place both succeed. Their order is whatever
   the store decided, the same for every reader. Neither can depend on the other.
-* Editing a definition and arranging it (adding next to it, moving it) are separate
+* Editing a block and arranging it (adding next to it, moving it) are separate
   rows and do not collide.
+* A text between definitions is a block like any other: a row of its own with a
+  place of its own. Two agents adding text at the same place both succeed, in an
+  order the store decides, exactly as for definitions. Adding next to a text never
+  rewrites that text.
+* The order agents get by adding at one place is nobody's choice. Any agent can
+  put it right afterwards by moving blocks (R9); that needs no lock on the blocks.
 
 ### R2. Storage
 * The working state is rows in the project's one SQLite file:
-  * `wblock`: content. One row per definition or fragment, keyed by its lineage id.
-  * `wplace`: layout. One row per block: its container (a file, or the definition it
-    is inside), an order key, and the text that stands before it there.
-  * `wfile`: one row per file: kind, language, the text after its last block (for a
-    file with no definitions, all of its text is that), and for a blob its hash.
+  * `wblock`: content. One row per block. A definition is keyed by its lineage id
+    and holds its text when nothing is placed inside it; a text holds its text
+    and has an id made for the row; a fragment names its fragment object.
+  * `wplace`: layout. One row per block: its container (a file, or the definition
+    it is inside) and an order key. Nothing else: no content is in this table.
+  * `wfile`: one row per file: kind, language, and for a blob its hash.
   * `wtest`, `wattach`, `wignore`: test links, notes and git-ignore rules, one row
     per link, definition and pattern.
 * Order inside a container is `ORDER BY okey, block`. Order keys are strings; a new
   key can always be made between two others, so inserting writes no other row.
-* Module-level text belongs to the placement of the block that follows it, so
-  inserting a block between two others leaves both untouched.
+* The text between two blocks is a block between them, with its own order key, so
+  inserting next to it leaves it and both neighbours untouched. Texts that follow
+  each other read as one text; how a text is divided into rows never shows in a
+  file's tree or hash.
+* A definition with something placed inside it (a class) has no text of its own:
+  its opening line, the lines between its members and its closing line are text
+  rows placed inside it, so two agents can change the header and a member, or add
+  two members, without meeting in one row.
 * Versions (file, namespace and commit objects, named by hash) are built from the
   rows: a touched file's tree when it is saved, a namespace when something needs one
   (verify, commit, render, push). No save stores a copy of the whole project.
@@ -113,13 +143,39 @@ project, no extra server process, no per-file databases.
 * Tests with several agents saving to one store at once: different definitions in
   one file, in one class, adding at the same place, a real conflict on one
   definition, and edit against move.
+* Tests that read the rows: adding at one place writes no row that was there; two
+  agents changing one text, the second refused; a move changes one placement row
+  and no content row, with another agent's lock on the moved block, against its
+  lock on the file or the class, out of a class and back, rolled back.
 * Every existing test keeps passing.
 * Every file of the existing stores is converted to rows and rebuilt byte for byte.
+
+### R9. Layout moves
+* `hs layout <file>` (MCP `hs_layout`) lists a file's rows in order, each with the
+  name a move takes: a definition's name, or `text:<id>`.
+* `hs move <block>... --before <block> | --after <block> | --up[=n] | --down[=n]`
+  (MCP `hs_move`) moves blocks within their file. Several blocks end up next to
+  each other in the order given. Up or down past the first or last row of a
+  definition takes the block out of it, one level up; a row inside another
+  definition is reached by naming it with before or after.
+* A move writes placement rows and no content row. Trees, hashes, qualified names
+  and the index of the file follow from the rows, as after any save.
+* A move needs no lock on what it moves and takes none: a block can be moved while
+  another agent edits it, and both hold. It is refused while another agent holds
+  the file, or a definition the block leaves or enters (that agent has its whole
+  text out), or when it would change the qualified name of a definition another
+  agent holds (a method leaving its class).
+* A move does not change bytes: a block moved to another depth keeps its
+  indentation. It is a step in the history like any other and can be rolled back.
 
 ### Later (agreed, not in this change)
 * Prolly-tree layout for namespaces, for faster push, pull and diff.
 * Hub-to-hub: a machine's hub pushing the day's commits to an upstream hub, with
   lock requests forwarded to the upstream as they are made.
+* Splitters for more languages. The published source splits Python, C/C++,
+  GDScript and Godot scenes and resources. A template engine for HTML and
+  JavaScript was started on an earlier line of work and never landed; see the note
+  at the end of this file.
 
 ## Design
 
@@ -132,8 +188,8 @@ the rows: the state the writer read (the base) and the state it produced.
 2. The writer changes the namespace with the existing edit code (parse, split,
    rebuild the file's tree), all outside any transaction.
 3. `Repo::set_work_ns()` works out what changed between base and result, per block:
-   content, placement, text before it, added, removed, moved; per file; per test
-   link, note and ignore rule. Then, in one write transaction:
+   content, placement, added, removed, moved; per file; per test link, note and
+   ignore rule. Then, in one write transaction:
    * each change is applied to its row, after checking that the row still holds the
      base's value (or already holds the new one);
    * each touched file's tree is rebuilt from its rows and stored, which also gives
@@ -147,13 +203,41 @@ A namespace that did not come from `work_ns()` has no base (a pull, a rollback, 
 hub following a push). Saving it replaces the working state: the base is what the
 rows hold now.
 
-### A block's own text
-A definition's parts are text, child definitions and fragments in order. In rows:
-each child's placement carries the text before it, and the block carries the text
-after its last child (`tail`). A definition without children is one row whose tail
-is its text. `norm` and `lines` describe a definition's own text; they are stored
-with a hash of the text they were computed for and recomputed only when the rows
-give a different text (two agents adding methods to one class).
+### A definition's own text
+A definition's parts are text, child definitions and fragments in order. In rows: a
+definition with nothing inside it is one row holding its text; one with children
+holds none, and each stretch of text between its children is a text row placed in
+it. `norm` and `lines` describe a definition's own text; they are stored with a
+hash of the text they were computed for and recomputed only when the rows give a
+different text (two agents adding methods to one class).
+
+### Texts in a save
+A namespace has no ids for texts, and several text rows that follow each other
+read as one text. So when a save is applied, inside its transaction:
+
+1. The texts of the base are found among the rows of the container: each between
+   the same neighbouring definitions it had in the base, as a run of text rows that
+   reads the same. One that is not there any more was changed by someone else.
+2. Between two definitions that both states have in the same order, the texts of
+   the base are paired with the texts of the result: equal ones first, the rest in
+   order. An unpaired text of the result is new (a new row); an unpaired one of the
+   base is deleted; a pair with different text is that row changed.
+3. A changed text whose row is no longer as it was refuses the save (someone else
+   changed that same text), unless the rows already read as the result does.
+4. Where the result added definitions and its text only grew at the front or the
+   back, the old text row is left alone and the addition is a new row. So adding
+   at one place, even through a whole-file import, never rewrites a row another
+   agent may be adding next to.
+
+New rows and moved blocks are then given order keys as a run: right after the row
+before them that stays, as the rows have it now.
+
+### Moving
+`work_rows_move` works on the rows directly, not through two namespaces: it reads
+the container's rows in its transaction, makes order keys for the moved blocks at
+their new place and writes their `wplace` rows. Then the file's tree is rebuilt
+from the rows, as in a save. A text can only be moved this way: it has no identity
+outside the rows.
 
 ### Order keys
 Lowercase strings compared bytewise. `between(a, b)` returns a key strictly between
@@ -176,3 +260,63 @@ until someone saves.
   were cleaned up.
 * Four agents edited four functions of one file on a hub, 160 edits in 5 seconds
   with a fifth reading throughout: none refused, none lost.
+
+## Note: templates for more languages (not built)
+
+What a block is comes from the file's language, and the rows take whatever the
+splitter names. Today there are four splitters, each written in C++. The owner
+wants templates instead: a description per language of what becomes a block,
+with HTML elements and JavaScript objects among them, and with the template
+also carrying the project's guidance on good practice.
+
+What was found (2026-12-18), by compiling the template engine left over from an
+earlier line of work (tree-sitter queries in a JSON file per language; never
+landed, not in the hub store) and running it on sample files:
+
+* It splits. A 60-line HTML page gave 38 blocks, six deep: every element was a
+  block, `span`, `b` and `br` included. That is too fine to lock or to read by.
+  A `<script>` body became a JavaScript block holding functions, classes,
+  methods and top-level declarations. An object literal was one block; only its
+  shorthand methods became blocks inside it.
+* None of the 38 blocks was a range of whole lines. Import and render work on
+  bytes and would carry them. Editing does not: `build_text`, `clean_text`,
+  `add_def` and `delete_def` in src/ops/edit.cpp work by line and by leading
+  indentation, and the contract in src/lang/lang.h says ranges are whole lines.
+* Repeated blocks with no name of their own (`li`, `li~2`) are named by
+  position, so adding one renames those after it.
+* Nested functions: the Python and C++ splitters leave a function inside a
+  function as text of the outer one. Only classes and namespaces hold blocks.
+* Size: `[size] warn_lines` (60) warns on import, on an edit and in verify;
+  `max_lines` (0 = off) refuses an edit and fails verify. Lines counted are a
+  definition's own non-blank lines, without what it holds. Nothing else is
+  limited.
+
+What is proposed, for the owner to accept or change:
+
+1. A template says which elements open a block, and nothing else does. For
+   HTML: the page's parts (`head`, `body`, `header`, `nav`, `main`, `section`,
+   `article`, `aside`, `footer`, `form`, `table`, `template`, `dialog`, `svg`),
+   `script` and `style`, and any element with an `id`. A block is named by its
+   id when it has one (`section#prices`), so adding a sibling renames nothing.
+   Everything else is text of the block around it.
+2. An element is a block only when it starts and ends on lines of its own.
+   Otherwise it stays text. This keeps the whole-line contract, so editing
+   works as it does now and no second edit path is needed.
+3. Blocks nest as methods do in a class: the opening and closing tag lines of
+   a block that holds blocks are text rows, like a class header.
+4. A `<script>` body is split by the JavaScript template: functions, classes,
+   methods and top-level declarations. In an object literal, a property whose
+   value is a function, a method or another object literal is a block inside
+   it; plain values are text.
+5. Nested functions stay text of the outer function in every language, as
+   now. A function that has grown too long is what the size warning is for.
+6. A template carries guidance as well: rules of the form "this pattern, this
+   message, this suggested other way". They warn and never refuse, on import,
+   on an edit and in verify, as the size warning does. A project can add,
+   change or switch off rules in its config, and can set a rule to refuse.
+   First rules for HTML: an inline handler attribute (`onclick="..."`) and
+   code in a `<script>` in the middle of the markup, each with the suggestion
+   to bind in one script section or file (`addEventListener`); an inline
+   `style` attribute, with the suggestion of a class.
+7. Size limits can be set per kind in a template (a method, an element, a
+   script), with the project's `[size]` values as the default.

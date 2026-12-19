@@ -72,19 +72,27 @@ the store's SQLite file, and a save writes only the rows of what it changed
 
 | Table | One row per | Holds |
 |-------|-------------|-------|
-| `wblock` | definition or fragment, keyed by lineage id | its content: language, kind, name, and its text after its last child (all of its text when it has none) |
-| `wplace` | block | its place: the container (a file, or the definition it is in), an order key, and the text before it there |
-| `wfile` | file | kind, language, the text after its last block; a blob's hash |
+| `wblock` | block: a definition (keyed by lineage id), a text between definitions, or a fragment | its content: language, kind, name; its text (a definition's when nothing is placed inside it) |
+| `wplace` | block | its place and nothing else: the container (a file, or the definition it is in) and an order key |
+| `wfile` | file | kind, language; a blob's hash |
 | `wtest`, `wattach`, `wignore` | test link, definition with notes, ignore rule | as in a namespace |
 | `wowner` | uncommitted target | the agent that last wrote it (section 7a) |
 | `wstep`, `wchange` | lifecycle step; value it changed | history (section 5c) |
 
-* **Content and layout are separate.** Editing a function writes its `wblock` row.
-  Adding one writes a new block and a new placement and touches no neighbour: the
-  text between definitions belongs to the placement of the block after it, and order
+* **A block is what the language makes it.** A definition is a named piece of a
+  file as its language adapter splits it: a function, but also a class, a struct, a
+  scene node or a resource section. The rows store its name, its kind and what is
+  inside it, and know nothing else about it.
+* **Text between definitions is a block too.** Imports, comments, blank lines and
+  the opening and closing lines of a class are text rows, each with a place of its
+  own. Two agents adding text at one place both succeed, like two adding functions.
+* **Content and layout are separate.** Editing a block writes its `wblock` row.
+  Adding one writes a new block and a new placement and touches no neighbour: order
   keys are strings between which another can always be made. Moving one writes its
-  placement. So agents changing, adding and arranging different definitions of one
-  file, or of one class, write different rows.
+  placement and no content (`hs move`, `hs_move`; `hs layout` lists a file's rows),
+  needs no lock on the block, and is how an agent puts right an order that several
+  agents adding at one place left behind. So agents changing, adding and arranging
+  different blocks of one file, or of one class, write different rows.
 * **A save is a difference.** `Repo::work_ns()` builds a `Namespace` from the rows and
   remembers the state it was read as. The edit code works on namespaces and trees as
   everywhere else. `Repo::set_work_ns()` works out what differs between the state read
@@ -862,6 +870,9 @@ hs edit <name>...                lock and open definitions in a scratch file (ea
 hs new <file>[:<Class>]          add a section for new code
 hs update [-m reason]            store edits from the scratch file
 hs rm <name>                     delete a definition
+hs layout <file>                 the file's rows in order: definitions and the texts between them
+hs move <block>... --before <block> | --after <block> | --up[=n] | --down[=n]
+                                 move blocks within their file: only their place is written
 hs status                        uncommitted changes, held locks, open edits
 hs diff [name] [--from r --to r] per-definition diff
 hs commit -m <msg> [name...]     description required; takes the agent's own changes, or the named ones
@@ -945,7 +956,7 @@ The same tool set is served by `hs mcp` (stdio, local project) and by `hshub`
 
 `hs_status`, `hs_find`, `hs_list`, `hs_view`, `hs_context`, `hs_graph`, `hs_lock`,
 `hs_unlock`, `hs_locks`, `hs_work`, `hs_request`, `hs_requests`,
-`hs_request_respond`, `hs_inbox`, `hs_use_key`, `hs_edit_def`, `hs_add_def`, `hs_delete_def`, `hs_tests`,
+`hs_request_respond`, `hs_inbox`, `hs_use_key`, `hs_edit_def`, `hs_add_def`, `hs_delete_def`, `hs_layout`, `hs_move`, `hs_tests`,
 `hs_link_tests`, `hs_unlink_tests`, `hs_missing_tests`, `hs_note`, `hs_why`, `hs_diff`,
 `hs_verify`, `hs_commit`, `hs_show`, `hs_review`, `hs_reviews`, `hs_test_summary`,
 `hs_log`, `hs_history`, `hs_rollback`, `hs_render`, `hs_remotes`, `hs_pull`,

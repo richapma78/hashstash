@@ -125,6 +125,19 @@ In each case the earlier change is not written over the newer text; the writer m
 
 Import is for bringing external source into a store. Ordinary edits do not modify rendered files and import them back. C++ definitions, module glue, changed dependencies and affected callers are indexed incrementally. Rendering preserves timestamps for unchanged files, so normal build tools rebuild only what their dependency graph requires. A full reindex or render is an explicit repair operation.
 
+### Arranging a file
+
+A file is rows: its definitions, and the texts between them (imports, comments, blank lines, the opening and closing lines of a class). What a row holds and where it stands are stored apart. When several agents add at the same place, each addition lands and the order among them is the store's, not anyone's choice; none of them could depend on the others. An agent that wants another order moves the rows afterwards:
+
+```
+hs layout calc/ops.py                                   # the rows in order; texts are named text:<id>
+hs move calc/ops.py:mul --before calc/ops.py:add        # one definition
+hs move calc/ops.py:mul text:T47e71863af436ef8 --before calc/ops.py:add   # a definition and the blank lines after it
+hs move calc/ops.py:Calculator.clear --up=2             # up two rows; past the first row of its class it leaves the class
+```
+
+`hs_layout {file}` and `hs_move {blocks, before | after | up | down}` are the same over MCP. A move writes only where the blocks stand, never their text, so it needs no checkout of the blocks and takes none: a block can be moved while someone else edits it. It is refused while another agent holds the file or the class around the place, or when it would rename a definition another agent holds. It does not change bytes, so a block moved to another depth keeps its indentation. It is a history step and can be rolled back.
+
 ### What a commit takes
 
 One store can hold several agents' uncommitted changes at once: agents on one machine sharing a local store, or agents working on the hub's project directly. A commit never takes another agent's unfinished work.

@@ -15,6 +15,7 @@
 #include "ops/edit.h"
 #include "ops/history.h"
 #include "ops/import_render.h"
+#include "ops/layout.h"
 #include "ops/locks.h"
 #include "ops/publish.h"
 #include "ops/sync.h"
@@ -70,6 +71,12 @@ Edit (code lives in the store; edits happen in scratch files)
                                       header) and if the definition is still as it was opened
   hs rm <name>                        delete a definition
   hs rm --file <path>...              delete whole files (or every file under a folder)
+  hs layout <file>                    the file's rows in order: definitions, and the texts between
+                                      them (text:<id>)
+  hs move <block>... --before <block> | --after <block> | --up[=n] | --down[=n]  [-m reason]
+                                      move blocks within their file; only where they stand is
+                                      written, not their content, so no lock on them is needed.
+                                      Past the first or last row of a class a block leaves it
 
 Review and history
   hs diff [name] [--from ref] [--to ref] [--stat]
@@ -185,7 +192,7 @@ struct Args {
 };
 
 const std::vector<std::string> kValueOpts = {"--as", "--prefix", "--out", "--at", "--from", "--to",
-                                             "-m", "-n", "--after", "--depth", "--kind", "--source", "--port",
+                                             "-m", "-n", "--after", "--before", "--depth", "--kind", "--source", "--port",
                                              "--title", "--priority", "--link", "--need", "--test-file",
                                              "--test-code", "--reason", "--resolves", "--wait", "--scope",
                                              "--hours", "--retest-in", "--for", "--lock", "--agent", "--project",
@@ -358,7 +365,7 @@ int cmd_migrate(const Args& a) {
   for (auto& b : r["branches"]) {
     std::cout << "  " << b["branch"].get<std::string>() << ": ";
     if (b.contains("note")) std::cout << b["note"].get<std::string>() << "\n";
-    else std::cout << b["files"] << " files, " << b["blocks"] << " definitions as rows; working state #"
+    else std::cout << b["files"] << " files, " << b["blocks"] << " definitions and " << b["texts"] << " texts between them as rows; working state #"
                    << b["namespace"].get<std::string>() << " rebuilt and checked"
                    << (b.value("uncommitted", false) ? " (has uncommitted changes)" : "") << "\n";
   }
@@ -1229,6 +1236,38 @@ int cmd_publish(Repo& repo, const Args& a) {
   return 0;
 }
 
+int cmd_layout(Repo& repo, const Args& a) {
+  need(a, 2, "layout <file>");
+  json j = layout_of(repo, a.pos[1]);
+  if (g_json) out_json(j);
+  else std::cout << layout_text(j);
+  return 0;
+}
+
+int cmd_move(Repo& repo, const Args& a) {
+  need(a, 2, "move <block>... --before <block> | --after <block> | --up[=n] | --down[=n]");
+  LayoutMove m;
+  m.blocks.assign(a.pos.begin() + 1, a.pos.end());
+  m.before = a.get("--before");
+  m.after = a.get("--after");
+  auto count = [&](const char* k) { return a.has(k) ? std::max(1, std::atoi(a.get(k).c_str())) : 0; };
+  m.up = count("--up");
+  m.down = count("--down");
+  json j = move_blocks(repo, {m}, a.get("-m"));
+  if (g_json) {
+    out_json(j);
+    return 0;
+  }
+  if (!j.value("moved", false)) {
+    std::cout << "Nothing moved: " << j.value("note", "") << "\n";
+    return 0;
+  }
+  std::cout << "Moved in " << j["file"].get<std::string>() << " (history @" << j.value("step", 0LL) << ")\n";
+  for (auto& r : j["renamed"])
+    std::cout << "  " << r["from"].get<std::string>() << " is now " << r["to"].get<std::string>() << "\n";
+  return 0;
+}
+
 int cmd_gitignore(Repo& repo, const Args& a) {
   std::string sub = a.pos.size() > 1 ? a.pos[1] : "list";
   if (sub == "add") {
@@ -1578,6 +1617,8 @@ int main(int argc, char** argv) {
     if (cmd == "new") return cmd_new(*repo, a);
     if (cmd == "update") return cmd_update(*repo, a);
     if (cmd == "rm") return cmd_rm(*repo, a);
+    if (cmd == "layout") return cmd_layout(*repo, a);
+    if (cmd == "move") return cmd_move(*repo, a);
     if (cmd == "diff") return cmd_diff(*repo, a);
     if (cmd == "commit") return cmd_commit(*repo, a);
     if (cmd == "log") return cmd_log(*repo, a);
