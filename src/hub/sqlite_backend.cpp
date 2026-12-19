@@ -7,6 +7,7 @@
 
 #include "hub/backend.h"
 #include "hub/service.h"
+#include "ops/locks.h"
 #include "ops/cleanup.h"
 #include "ops/repo.h"
 #include "ops/review.h"
@@ -127,7 +128,7 @@ class SqliteProject : public ProjectStore {
     std::lock_guard<std::mutex> g(times_mu_);
     if (!times_read_ || changed != times_changed_ || size != times_size_) {
       Config c = Repo::read_config(repo_->hs_dir());
-      times_ = LockTimes{c.lock_minutes, c.lock_claim_seconds};
+      times_ = lock_times_of(c);
       times_changed_ = changed, times_size_ = size, times_read_ = true;
     }
     return times_;

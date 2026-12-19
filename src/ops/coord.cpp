@@ -2,7 +2,9 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -13,6 +15,84 @@
 namespace hs {
 
 using json = nlohmann::json;
+
+long long LockTimes::window(const std::string& target) const {
+  if (is_layout_lock(target)) return std::max(5, layout_seconds);
+  return 60LL * std::max(1, minutes);
+}
+
+long long LockTimes::first_retry(const std::string& target) const {
+  long long usual = std::max(1, retry_seconds);
+  // A layout lock is held for moments: a quarter of its window, at least 5 seconds.
+  if (is_layout_lock(target)) return std::min(usual, std::max(5LL, window(target) / 4));
+  return usual;
+}
+
+long long lock_retest_seconds(const LockTimes& t, const LockRec& held, int ahead, int tries, long long jitter) {
+  long long left = std::max(1LL, held.expires - now_seconds());
+  if (ahead > 0) return left + std::max(0LL, jitter);
+  long long step = t.first_retry(held.target) << std::clamp(tries - 1, 0, 20);
+  return std::max(1LL, std::min(step, left));
+}
+
+long long lock_retest_jitter(const LockTimes& t, const LockRec& held) {
+  static thread_local std::mt19937 rng{std::random_device{}()};
+  long long most = std::clamp(t.window(held.target) / 10, 5LL, 30LL);
+  return 1 + (long long)(rng() % (unsigned long long)most);
+}
+
+json LockQueue::to_json() const {
+  return {{"request", request.to_json()}, {"ahead", ahead}, {"tries", tries}, {"held", held.to_json()},
+          {"retest_in", retest_in},
+          {"times", {{"minutes", times.minutes}, {"claim_seconds", times.claim_seconds},
+                     {"layout_seconds", times.layout_seconds}, {"retry_seconds", times.retry_seconds}}}};
+}
+
+LockQueue LockQueue::from_json(const json& j) {
+  LockQueue q;
+  q.request = Request::from_json(j.at("request"));
+  q.ahead = j.value("ahead", 0);
+  q.tries = j.value("tries", 0);
+  q.held = LockRec::from_json(j.at("held"));
+  q.retest_in = j.value("retest_in", 0LL);
+  json t = j.value("times", json::object());
+  q.times.minutes = t.value("minutes", q.times.minutes);
+  q.times.claim_seconds = t.value("claim_seconds", q.times.claim_seconds);
+  q.times.layout_seconds = t.value("layout_seconds", q.times.layout_seconds);
+  q.times.retry_seconds = t.value("retry_seconds", q.times.retry_seconds);
+  return q;
+}
+
+// The requests in front of mine for the same region, or one that overlaps it:
+// the queue is served highest priority first, then oldest, the order of all.
+static int requests_ahead(const std::vector<Request>& all, const Request& mine) {
+  int ahead = 0;
+  for (auto& o : all) {
+    if (o.id == mine.id) break;
+    if (!o.is_open() || o.requester == mine.requester) continue;
+    if (o.target == mine.target || checkout_names_overlap(o.name, mine.name)) ++ahead;
+  }
+  return ahead;
+}
+
+LockQueue Coordination::wait_for_lock(const Request& in) {
+  LockQueue q;
+  Request r = in;
+  r.kind = "lock";
+  q.request = add_request(r);
+  q.ahead = requests_ahead(requests(RequestFilter{}), q.request);
+  bool found = false;
+  for (auto& l : locks())
+    if (l.holder != r.requester && (l.target == r.target || checkout_names_overlap(l.name, r.name))) {
+      q.held = l, found = true;
+      break;
+    }
+  if (!found) throw std::runtime_error(r.name + " is not locked: lock it and make the change yourself");
+  q.times = lock_times();
+  q.tries = q.ahead == 0 ? 1 : 0;
+  q.retest_in = lock_retest_seconds(q.times, q.held, q.ahead, q.tries, lock_retest_jitter(q.times, q.held));
+  return q;
+}
 
 std::vector<Event> Coordination::events_wait(const std::string& agent, long long after, int limit, int wait_seconds) {
   auto until = std::chrono::steady_clock::now() + std::chrono::seconds(wait_seconds);
@@ -164,6 +244,8 @@ class SqlCoordination : public Coordination {
     LockTimes t = times_ ? times_() : LockTimes{};
     if (t.minutes <= 0) t.minutes = LockTimes{}.minutes;
     if (t.claim_seconds <= 0) t.claim_seconds = LockTimes{}.claim_seconds;
+    if (t.layout_seconds <= 0) t.layout_seconds = LockTimes{}.layout_seconds;
+    if (t.retry_seconds <= 0) t.retry_seconds = LockTimes{}.retry_seconds;
     return t;
   }
 
@@ -190,7 +272,8 @@ class SqlCoordination : public Coordination {
       // its holder already has keeps the end it was given: nothing extends
       // it. One handed over from the queue and not yet taken (acquired = 0)
       // is taken by this, and its window starts now.
-      long long until = now + 60LL * lock_times().minutes;
+      // The window is that of what is locked: a file's layout has a short one.
+      long long until = now + lock_times().window(l.target);
       if (auto cur = lock_on(l.target); cur && cur->holder == l.holder && cur->acquired != 0) until = cur->expires;
       Stmt up(s_.db(),
               "INSERT INTO lock(target, name, holder, acquired, expires, work) VALUES (?, ?, ?, ?, ?, ?) "
@@ -344,6 +427,41 @@ class SqlCoordination : public Coordination {
       emit(r.holder, r.holder_work, "request_new", news);
     });
     return r;
+  }
+
+  LockQueue wait_for_lock(const Request& in) override {
+    LockQueue q;
+    s_.transaction([&] {
+      Request r = in;
+      r.kind = "lock";
+      q.request = add_request(r);  // throws when nothing is in the way
+      auto held = conflicting_lock(q.request.target, q.request.name, q.request.requester);
+      if (!held) throw std::runtime_error(q.request.name + " is not locked: lock it and make the change yourself");
+      q.held = *held;
+      q.ahead = requests_ahead(requests(RequestFilter{}), q.request);
+      q.times = lock_times();
+      long long now = now_seconds();
+      // The hold in the way: a lock taken again later, or by someone else, is another.
+      std::string hold = held->target + "\n" + held->holder + "\n" + std::to_string(held->acquired);
+      {
+        Stmt gone(s_.db(), "DELETE FROM lock_wait WHERE request NOT IN "
+                           "(SELECT id FROM request WHERE status IN ('open','accepted'))");
+        gone.run();
+      }
+      if (q.ahead == 0) {
+        q.tries = 1;
+        Stmt was(s_.db(), "SELECT hold, tries FROM lock_wait WHERE request = ?");
+        was.bind(1, q.request.id);
+        if (was.step() && was.text(0) == hold && was.integer(1) > 0)
+          q.tries = (int)std::min(was.integer(1) + 1, 30LL);
+      }
+      q.retest_in = lock_retest_seconds(q.times, q.held, q.ahead, q.tries, lock_retest_jitter(q.times, q.held));
+      Stmt up(s_.db(), "INSERT INTO lock_wait(request, hold, tries, asked, until) VALUES (?, ?, ?, ?, ?) "
+                       "ON CONFLICT(request) DO UPDATE SET hold = excluded.hold, tries = excluded.tries, "
+                       "asked = excluded.asked, until = excluded.until");
+      up.bind(1, q.request.id).bind(2, hold).bind(3, (long long)q.tries).bind(4, now).bind(5, now + q.retest_in).run();
+    });
+    return q;
   }
 
   std::optional<Request> request(long long id) override {
@@ -561,6 +679,9 @@ class SqlCoordination : public Coordination {
     st.bind(1, agent).bind(2, work).bind(3, kind).bind(4, data.dump()).bind(5, now_seconds()).run();
   }
 
+  // How long past the moment an agent was told to look again a lock handed to it still waits.
+  static constexpr long long kOfferGrace = 30;
+
   void hand_over(const std::string& target) {
     (void)target;
     std::vector<Request> waiting;
@@ -573,6 +694,13 @@ class SqlCoordination : public Coordination {
       if(!next.is_open()||lock_on(next.target)||conflicting_lock(next.target,next.name,next.requester))continue;
       long long now=now_seconds();
       long long claim=lock_times().claim_seconds;
+      // It waits for the agent at least until the moment the agent was told to
+      // look again (wait_for_lock), and a little longer for the call to arrive.
+      {
+        Stmt told(s_.db(),"SELECT until FROM lock_wait WHERE request = ?");
+        told.bind(1,next.id);
+        if(told.step())claim=std::max(claim,told.integer(0)+kOfferGrace-now);
+      }
       Stmt up(s_.db(),"INSERT INTO lock(target,name,holder,acquired,expires,work) VALUES (?,?,?,?,?,?) "
         "ON CONFLICT(target) DO UPDATE SET name=excluded.name,holder=excluded.holder,"
         "acquired=excluded.acquired,expires=excluded.expires,work=excluded.work,origin=''");
@@ -645,6 +773,8 @@ class HubCoordination : public Coordination {
       json r = call("lock_times", {});
       t.minutes = r.value("minutes", t.minutes);
       t.claim_seconds = r.value("claim_seconds", t.claim_seconds);
+      t.layout_seconds = r.value("layout_seconds", t.layout_seconds);
+      t.retry_seconds = r.value("retry_seconds", t.retry_seconds);
     } catch (std::exception&) {
       // a hub that does not say (an older one), or one that can't be reached: the usual times
     }
@@ -664,6 +794,17 @@ class HubCoordination : public Coordination {
   }
   Request add_request(const Request& r) override {
     return Request::from_json(call("add_request", {{"request", r.to_json()}})["request"]);
+  }
+  LockQueue wait_for_lock(const Request& r) override {
+    json res;
+    try {
+      res = call("wait_for_lock", {{"request", r.to_json()}});
+    } catch (std::exception& e) {
+      // A hub from before this call: the queue as it keeps it, and the first step.
+      if (std::string(e.what()).find("unknown coordination call") == std::string::npos) throw;
+      return Coordination::wait_for_lock(r);
+    }
+    return LockQueue::from_json(res);
   }
   std::optional<Request> request(long long id) override {
     json r = call("request", {{"id", id}});
@@ -725,7 +866,15 @@ class HubCoordination : public Coordination {
 }  // namespace
 
 std::unique_ptr<Coordination> sql_coordination(Store& s, int lock_minutes, int claim_seconds) {
-  return std::make_unique<SqlCoordination>(s, [=] { return LockTimes{lock_minutes, claim_seconds}; });
+  return std::make_unique<SqlCoordination>(s, [=] {
+    LockTimes t;
+    t.minutes = lock_minutes, t.claim_seconds = claim_seconds;
+    return t;
+  });
+}
+
+std::unique_ptr<Coordination> sql_coordination(Store& s, const LockTimes& times) {
+  return std::make_unique<SqlCoordination>(s, [=] { return times; });
 }
 
 std::unique_ptr<Coordination> sql_coordination(Store& s, std::function<LockTimes()> times) {
@@ -748,8 +897,10 @@ json coord_dispatch(Coordination& c, const json& q) {
   }
   if (m == "lock_times") {
     LockTimes t = c.lock_times();
-    return {{"minutes", t.minutes}, {"claim_seconds", t.claim_seconds}};
+    return {{"minutes", t.minutes}, {"claim_seconds", t.claim_seconds}, {"layout_seconds", t.layout_seconds},
+            {"retry_seconds", t.retry_seconds}};
   }
+  if (m == "wait_for_lock") return c.wait_for_lock(Request::from_json(q.at("request"))).to_json();
   if (m == "locks") {
     json out = json::array();
     for (auto& l : c.locks()) out.push_back(l.to_json());

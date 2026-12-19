@@ -33,7 +33,7 @@ std::shared_ptr<Coordination> coordination(Repo& repo) {
     HubTransport& t = *owned;
     return hub_coordination(t, std::move(owned));
   }
-  return sql_coordination(repo.store(), repo.config().lock_minutes, repo.config().lock_claim_seconds);
+  return sql_coordination(repo.store(), lock_times_of(repo.config()));
 }
 
 nlohmann::json apply_access_key(Repo& repo) {

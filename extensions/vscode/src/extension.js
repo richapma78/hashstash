@@ -255,7 +255,7 @@ async function activate(context) {
     const result=await c.client.call('hs_editor_checkout',{file:s.file,target:s.region.target,action});
     await refresh(c);
     if(action==='queue')vscode.window.showInformationMessage('Queued for '+s.region.label+
-      (result.wait?': position '+result.wait.position+', at most '+result.wait.estimated_wait_seconds+' seconds (a checkout is never extended).':'.')+
+      (result.wait?': position '+result.wait.position+'. Look again in '+result.wait.retest_in_seconds+' seconds; at most '+result.wait.estimated_wait_seconds+' seconds in all (a checkout is never extended).':'.')+
       ' The Checkouts view shows your position.');
     return result;
   }
@@ -282,11 +282,16 @@ async function activate(context) {
     if(!c)throw new Error('Connect a Hashstash store first');
     return c.client.call('hs_layout',{file});
   }
-  // Moving writes only where blocks stand, never their text, so it needs no checkout.
+  // Moving writes only where blocks stand, never their text, so it needs no checkout of the
+  // blocks. Each move is made under the layout lock of its file: the store takes it for the
+  // one call and lets it go. While another agent is arranging the file (or has it whole)
+  // nothing moves, and the store puts this editor in the queue.
   async function move(blocks,where,c=requireLocal()) {
     if(c.type!=='local')throw new Error('Connect the local store to arrange a file');
     const result=await c.client.call('hs_move',{blocks,...where,reason:'Arrange the file in VS Code'});
     await refresh(c,true);
+    if(result.queued)vscode.window.showWarningMessage('Not moved: the layout of '+(result.file||'this file')+' is locked by '+
+      result.locked_by+'. You are in the queue (position '+result.position+'); try again in about '+result.retest_in_seconds+' seconds.');
     return result;
   }
   async function reveal(c,file,row) {

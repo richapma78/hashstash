@@ -58,7 +58,8 @@ project, no extra server process, no per-file databases.
   order the store decides, exactly as for definitions. Adding next to a text never
   rewrites that text.
 * The order agents get by adding at one place is nobody's choice. Any agent can
-  put it right afterwards by moving blocks (R9); that needs no lock on the blocks.
+  put it right afterwards by moving blocks (R9); that needs no lock on the blocks,
+  only the short lock on the file's layout.
 
 ### R2. Storage
 * The working state is rows in the project's one SQLite file:
@@ -180,10 +181,18 @@ project, no extra server process, no per-file databases.
 * A move writes placement rows and no content row. Trees, hashes, qualified names
   and the index of the file follow from the rows, as after any save.
 * A move needs no lock on what it moves and takes none: a block can be moved while
-  another agent edits it, and both hold. It is refused while another agent holds
-  the file, or a definition the block leaves or enters (that agent has its whole
-  text out), or when it would change the qualified name of a definition another
-  agent holds (a method leaving its class).
+  another agent edits it, and both hold. It is refused while another agent holds a
+  definition the block leaves or enters (that agent has its whole text out), or
+  when it would change the qualified name of a definition another agent holds (a
+  method leaving its class).
+* The layout of a file has a lock of its own, `layout:<file>` (added 2026-12-19 at
+  the owner's request): only its holder moves rows in that file. It works like the
+  locks on blocks (key, fixed time, queue, handing on) with a short time of its own
+  (`[locks] layout_seconds`, 60), and its holder releases it when the order is
+  right instead of letting it run out. A single move takes it for the call and
+  releases it. It is per file, never the project. It and a lock on the whole file
+  exclude each other. While another agent holds it a mover is queued and nothing
+  moves.
 * A move does not change bytes: a block moved to another depth keeps its
   indentation. It is a step in the history like any other and can be rolled back.
 

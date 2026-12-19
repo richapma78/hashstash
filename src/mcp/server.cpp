@@ -49,7 +49,9 @@ static const char* kInstructions =
     "commit only the definitions or files you consider final; the rest of yours stays uncommitted. "
     "Many agents share this code: hs_work start the feature or bug you are "
     "on first (locks and requests show it). If hs_lock finds a definition locked, you are put in the "
-    "queue for it and told how long to wait: run the command it gives (hs delay --retest-in <seconds> ...) "
+    "queue for it and told when to look again - soon if you are next in line, since a holder lets go as "
+    "soon as its change is in (the wait doubles each time you ask and it is still held); when the lock has "
+    "run its time if others are ahead of you. Run the command it gives (hs delay --retest-in <seconds> ...) "
     "in your shell; it returns when the time is up, or sooner once the lock is handed to you (it takes "
     "the lock for you then), then lock again immediately. Or pass need to hs_lock (or hs_request) so the "
     "holder makes your change before committing. A lock lasts a fixed time from the moment it is taken "
@@ -59,7 +61,10 @@ static const char* kInstructions =
     "nobody is waiting, otherwise from the back of the queue - and merge your change into the text you "
     "are given then; never write your old version over it. A lock handed to you from the queue while no "
     "delay is watching for it must be taken (hs_lock) within the time you are told, or it passes to the "
-    "next agent. Keep locks short: lock only what you are about "
+    "next agent. The order of a file's blocks has a lock of its own, 'layout:<path>': hs_move takes it "
+    "for one move and releases it; for several moves lock it with hs_lock, move, and release it yourself "
+    "(hs_unlock, or done on the last move) the moment the order is right - it lasts about a minute and "
+    "others arranging that file wait for it. Keep locks short: lock only what you are about "
     "to change, write it, verify, commit, push. hs_commit refuses "
     "while others' requests are open on what you changed: hs_request_respond accept (adds their "
     "tests), make the change, hs_verify, then hs_commit with resolves. hs_inbox tells you when "
@@ -171,6 +176,7 @@ json blocked(Repo& r, const LockedError& e, const json& a) {
 // need, the need goes to the holder; without, the agent joins the queue and is
 // told how long to wait and the delay command to run.
 json lock_for_write(Repo& r, const json& a, const std::string& asked) {
+  if (is_layout_lock(asked)) return lock_layout(r, asked);  // the order of a file's blocks (ops/layout.h)
   bool file = starts_with(asked, "file:");
   std::string target, name;
   if (file) {
@@ -240,7 +246,7 @@ json lock_for_write(Repo& r, const json& a, const std::string& asked) {
 }
 
 json lock_row(const LockInfo& l) {
-  return {{"name", l.name}, {"holder", l.holder}, {"work", l.work}, {"until", format_time(l.expires)},
+  return {{"name", lock_shown(l.target, l.name)}, {"holder", l.holder}, {"work", l.work}, {"until", format_time(l.expires)},
           {"expires_in_seconds", lock_seconds_left(l)}, {"waiting", l.waiting}};
 }
 
@@ -333,17 +339,22 @@ json McpServer::tool_list() {
            "After that you lock it again - at once while nobody is waiting, otherwise (waiting > 0) from the back "
            "of the queue, since the lock went to the next agent - and merge your change into "
            "the original you are given then (recent_changes says how it got there). A whole file is locked as "
-           "'file:<path>'. If another agent holds it, you are put in the queue for the lock and told how long to "
-           "wait at most, from what is left on the lock and how many requests are ahead of yours: run the "
-           "command given (hs delay --retest-in <seconds> ...) in your shell; it returns when the time is up, or "
-           "sooner once the lock is handed to you (the delay takes it for you, and its time starts then), then "
-           "call hs_lock again immediately for its key and the text. Or pass need: it is logged to the "
-           "holder as a change request they must implement before committing it, and you carry on with other "
-           "work.",
-           {{"names", str_array("Definitions to lock ('file:<path>' for a whole file)")}, {"need", need_prop},
+           "'file:<path>'. The order of a file's blocks is locked as 'layout:<path>': you get its key and the "
+           "layout as it is, only you can move rows in that file (hs_move) while you hold it, it lasts a much "
+           "shorter time, and you release it yourself (hs_unlock, or done on the last move) the moment the order "
+           "is right. If another agent holds what you ask for, you are put in the queue for the lock and told "
+           "when to look again: soon when you are next in line (the holder lets go as soon as its change is in; "
+           "the wait doubles each time you ask and it is still held), when the lock has run its time when others "
+           "are ahead of you. Run the command given (hs delay --retest-in <seconds> ...) in your shell; it returns "
+           "when the time is up, or sooner once the lock is handed to you (the delay takes it for you, and its "
+           "time starts then), then call hs_lock again immediately for its key and the text. Or pass need: it is "
+           "logged to the holder as a change request they must implement before committing it, and you carry on "
+           "with other work.",
+           {{"names", str_array("Definitions to lock ('file:<path>' for a whole file, 'layout:<path>' for the order of its blocks)")},
+            {"need", need_prop},
             {"test_file", need_test_file}, {"test_code", need_test_code}},
            {"names"}),
-      tool("hs_unlock", "Release locks.", {{"names", str_array("Definitions to unlock")}, {"all", prop("boolean", "Release all checkouts held by this agent")}, {"force", prop("boolean", "Break another agent's lock")}}),
+      tool("hs_unlock", "Release locks. A layout lock ('layout:<path>') is released this way as soon as the order is right.", {{"names", str_array("Definitions to unlock ('file:<path>', 'layout:<path>')")}, {"all", prop("boolean", "Release all checkouts held by this agent")}, {"force", prop("boolean", "Break another agent's lock")}}),
       tool("hs_locks", "List active locks, with the seconds left on each (a lock's end is fixed when it is taken) and how many agents are waiting for it."),
       tool("hs_edit_def",
            "Replace a definition's code. You must hold its lock: send the lock's key, the original text you based "
@@ -371,13 +382,20 @@ json McpServer::tool_list() {
            {{"file", prop("string", "File path")}}, {"file"}),
       tool("hs_move",
            "Move blocks within their file: definitions or texts, to before or after another row, or up or down by "
-           "a number of rows. Only where they stand is written, not their content, so you need no lock on them. "
-           "Blocks added by several agents at one place stand in an order nobody chose: this puts it right. "
-           "Several blocks end up next to each other in the order given. Past the first or last row of a class a "
-           "block leaves it. Refused while another agent holds the file or the class around the place.",
+           "a number of rows. Only where they stand is written, not their content, so you need no lock on the "
+           "blocks. Blocks added by several agents at one place stand in an order nobody chose: this puts it "
+           "right. Several blocks end up next to each other in the order given. Past the first or last row of a "
+           "class a block leaves it. Every move is made under the layout lock of its file, so two agents never "
+           "rearrange one file at once. One move: just call this - the lock is taken for the call and released. "
+           "Several moves: hs_lock 'layout:<path>' first, pass its key with each move and done: true with the last "
+           "(or hs_unlock it) - release it yourself, do not let it run out. If another agent holds the layout (or "
+           "the whole file) you are queued and told when to look again; nothing is moved. Refused while another "
+           "agent holds the class around the place.",
            {{"blocks", str_array("Rows to move: definition names or text:<id> (from hs_layout)")},
             {"before", prop("string", "Put them before this row")}, {"after", prop("string", "Put them after this row")},
             {"up", prop("integer", "Move them up by this many rows")}, {"down", prop("integer", "Move them down by this many rows")},
+            {"key", prop("string", "The key of your layout lock on the file (hs_lock 'layout:<path>'), when you hold one")},
+            {"done", prop("boolean", "Release your layout lock after this move: the order is as you want it")},
             {"reason", reason}},
            {"blocks"}),
       tool("hs_tests", "Linked test cases of a definition, its suite hash, and suggested tests.", {{"name", name}}, {"name"}),
@@ -658,7 +676,9 @@ json McpServer::call_tool(const std::string& t, const json& a) {
     std::vector<std::string> targets;
     for (auto& n : str_list(a, "names")) {
       std::string target = n, shown = n;
-      if (!starts_with(n, "file:")) {
+      if (is_layout_lock(n)) {
+        target = shown = layout_lock_target(layout_path(n));
+      } else if (!starts_with(n, "file:")) {
         IndexRow row = resolve_name(r, n);
         target = row.lineage, shown = row.qname;
       }
@@ -790,7 +810,7 @@ json McpServer::call_tool(const std::string& t, const json& a) {
     m.after = a.value("after", "");
     m.up = a.value("up", 0);
     m.down = a.value("down", 0);
-    return move_blocks(r, {m}, a.value("reason", ""));
+    return move_blocks(r, {m}, a.value("reason", ""), MoveLock{a.value("key", ""), a.value("done", false)});
   }
   if (t == "hs_tests") return tests_info(r, need_str(a, "name"));
   if (t == "hs_link_tests" || t == "hs_unlink_tests") {

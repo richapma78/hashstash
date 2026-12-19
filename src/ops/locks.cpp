@@ -19,7 +19,7 @@ void set_remote_unlock_hook(RemoteUnlockHook hook) { g_unlock_hook = hook; }
 
 // This store as the authority on locks (a project without a hub).
 static std::unique_ptr<Coordination> local_coordination(Repo& repo) {
-  return sql_coordination(repo.store(), repo.config().lock_minutes, repo.config().lock_claim_seconds);
+  return sql_coordination(repo.store(), lock_times_of(repo.config()));
 }
 void set_remote_lock_hook(RemoteLockHook hook) { g_hook = hook; }
 
@@ -74,7 +74,11 @@ std::string delay_command(Repo& repo, long long seconds, const std::string& lock
 // What "hs delay" is given to find the lock again: a file lock by its target,
 // anything else by the name it was locked as.
 static std::string lock_spec(const std::string& target, const std::string& name) {
-  return starts_with(target, "file:") ? target : name;
+  return starts_with(target, "file:") || is_layout_lock(target) ? target : name;
+}
+
+std::string lock_shown(const std::string& target, const std::string& name) {
+  return is_layout_lock(target) ? target : name;
 }
 
 static std::string agents(int n) { return std::to_string(n) + (n == 1 ? " other agent is" : " other agents are"); }
@@ -82,6 +86,18 @@ static std::string agents(int n) { return std::to_string(n) + (n == 1 ? " other 
 std::string lock_terms(Repo& repo, const LockInfo& l) {
   std::string left = std::to_string(lock_seconds_left(l));
   bool hub = !repo.coordination_override() && coordinated_by_hub(repo);
+  if (is_layout_lock(l.target)) {
+    // The order of a file's blocks: short, and let go by hand.
+    std::string file = layout_lock_file(l.target);
+    return "You hold the layout lock on " + file + " for " + left + " more seconds (until " + format_time(l.expires) +
+           "): until then only you can move its blocks. Others can still edit the blocks and add new ones. That "
+           "time is fixed and short: nothing renews or extends it. Make your moves now (hs_move, or hs move), and "
+           "release the lock the moment the order is right: hs_unlock {names: [\"" + l.target + "\"]} (hs unlock " +
+           l.target + "), or done with your last move. Do not leave it to run out: " +
+           (l.waiting > 0 ? agents(l.waiting) + " waiting for it, and it goes to the first of them when you let go."
+                          : "whoever wants to arrange this file next waits for it.") +
+           (hub ? " The new order reaches the hub with your next push." : "");
+  }
   std::string o = "You hold this lock for " + left + " more seconds (until " + format_time(l.expires) + "). That "
                   "time is fixed: nothing renews or extends it, and when it is up the lock ends and this key stops "
                   "working. Write your change within that time, with this key and the original text, then " +
@@ -104,10 +120,16 @@ static std::string held_text(const LockInfo& b) {
          (b.expires ? " (until " + format_time(b.expires) + ")" : "");
 }
 
+// How soon someone who found the lock taken looks again, before the queue has
+// said: the first step of its schedule, never past the end of the lock.
+static long long first_look(const LockInfo& b, const LockTimes& t = {}) {
+  return std::max(1LL, std::min(t.first_retry(b.target), lock_seconds_left(b)));
+}
+
 static std::string locked_message(const std::string& name, const LockInfo& b) {
-  return name + " is " + held_text(b) + ". Wait for it: run `" + delay_command(lock_seconds_left(b)) +
-         "` (it returns when the time is up), then try again immediately. Locking it (hs_lock, or hs lock on "
-         "the command line) puts you in the queue for the lock and tells you how long to wait.";
+  return name + " is " + held_text(b) + ". Its holder lets it go as soon as its change is in, so look again soon: "
+         "run `" + delay_command(first_look(b)) + "`, then try again immediately. Locking it (hs_lock, or hs lock "
+         "on the command line) puts you in the queue for the lock and tells you when to look again.";
 }
 
 LockedError::LockedError(const std::string& n, const LockInfo& h)
@@ -118,7 +140,8 @@ static LockedError locked_error(const std::string& name, const LockInfo& b) { re
 LockInfo acquire_lock(Repo& repo, const std::string& target, const std::string& name, std::string* hub_head) {
   std::string work = current_work_id(repo);
   long long now = now_seconds();
-  LockInfo info{target, name, repo.agent(), work, now, now + 60LL * repo.config().lock_minutes};
+  // The end given here is this store's reckoning; the one that counts is the authority's (below).
+  LockInfo info{target, name, repo.agent(), work, now, now + lock_times_of(repo.config()).window(target)};
   LockRec want{target, name, info.holder, work, now, info.expires};
   if (auto* c = repo.coordination_override()) {
     if (auto b = c->acquire(want)) throw locked_error(name, from_rec(*b));
@@ -301,6 +324,9 @@ Unpushed unpushed_work(Repo& repo) {
 }
 // Does the lock cover any of it?
 bool covers_unpushed(const Unpushed& u, const LockInfo& l) {
+  // A layout lock is for the moments of rearranging: it never waits for a
+  // push, and a commit lets go of one its agent forgot.
+  if (is_layout_lock(l.target)) return false;
   if (!u.known) return true;
   if (starts_with(l.target, "file:")) {
     std::string path = l.target.substr(5);
@@ -430,12 +456,15 @@ LockInfo require_lock_key(Repo& repo, const std::string& target, const std::stri
     return *mine;
   }
   if (theirs) {
-    long long left = lock_seconds_left(*theirs);
-    throw WriteRefused("locked", left,
+    // Not the whole of what is left on it: the holder lets go when its change
+    // is in. Locking again queues the agent, and the queue says when to look next.
+    long long soon = first_look(*theirs, coordination(repo)->lock_times());
+    throw WriteRefused("locked", soon,
                        "Not stored: " + name + " is " + held_text(*theirs) + ", and the key you sent is not the key "
-                       "of that lock. Run `" + delay_command(repo, left, lock_spec(target, name)) + "` in your shell: "
-                       "it returns when that time is up (sooner if the lock becomes free). Then " + relock_text(name) +
-                       merge_guide());
+                       "of that lock. Now " + relock_text(name) + " While it is still held, that call puts you in "
+                       "the queue and tells you when to look again (the first time in about " + std::to_string(soon) +
+                       " seconds: `" + delay_command(repo, soon, lock_spec(target, name)) + "` waits that long, and "
+                       "returns sooner if the lock becomes free)." + merge_guide());
   }
   if (!mine)
     throw WriteRefused("not_locked", 0,
@@ -455,16 +484,29 @@ std::string LockWait::instructions(const std::string& retry) const {
                   (ahead == 0 ? std::string("nobody is ahead of you")
                               : std::to_string(ahead) + (ahead == 1 ? " request is" : " requests are") +
                                     " ahead of yours") +
-                  "). A lock is never extended, so you wait at most " +
-                  std::to_string(estimate_seconds) + " seconds. Run `" + command +
-                  "` in your shell now: it returns when the time is up, or sooner once the lock is handed to you" +
-                  (watches ? " - it takes the lock for you then, so your turn cannot pass while it runs" : "") +
-                  ". Then " + retry + " immediately: a lock handed to you while no delay is watching for it must be "
-                  "taken within " + std::to_string(claim_seconds) +
-                  " seconds, or it passes to the next in the queue and you start again at the back.";
-  if (retest_in < estimate_seconds)
-    o += " One delay is at most " + std::to_string(retest_in) + " seconds; you keep your place in the queue, and "
-         "trying again tells you how much longer to wait.";
+                  "). ";
+  if (ahead == 0) {
+    o += "You are next, and the holder lets the lock go as soon as its change is in, which is usually well before "
+         "its time is up. So look again in " + std::to_string(told) + " seconds";
+    o += tries > 1 ? " (you have now asked " + std::to_string(tries) + " times while this lock was held: the wait "
+                     "doubles each time, and is never past the end of the lock)"
+                   : " (if it is still held then and you are still next, the wait after that is twice as long, and "
+                     "so on, never past the end of the lock)";
+  } else {
+    o += "Those ahead of you have their turn first, so look again when the lock in the way has run its time: in " +
+         std::to_string(told) + " seconds (a few of them picked at random, so that waiting agents do not all ask "
+         "at the same moment)";
+  }
+  o += ". A lock is never extended, so you wait at most " + std::to_string(estimate_seconds) +
+       " seconds in all. Run `" + command + "` in your shell now: it returns when the time is up, or sooner once "
+       "the lock is handed to you" +
+       (watches ? " - it takes the lock for you then, so your turn cannot pass while it runs" : "") + ". Then " +
+       retry + " immediately. You keep your place in the queue meanwhile, and a lock handed to you waits for you "
+       "until the moment you were told to look again, and for " + std::to_string(claim_seconds) +
+       " seconds at least; after that it passes to the next in the queue and you start again at the back.";
+  if (retest_in < told)
+    o += " One delay is at most " + std::to_string(retest_in) + " seconds; trying again tells you how much longer "
+         "to wait.";
   return o;
 }
 
@@ -479,6 +521,7 @@ nlohmann::json LockWait::to_json() const {
           {"request", request},
           {"position", position},
           {"ahead", ahead},
+          {"asked", tries},
           {"estimated_wait_seconds", estimate_seconds},
           {"retest_in_seconds", retest_in},
           {"run", command}};
@@ -492,39 +535,31 @@ LockWait queue_for_lock(Repo& repo, const std::string& target, const std::string
   r.name = name;
   r.requester = repo.agent();
   r.requester_work = current_work_id(repo);
-  Request mine = c->add_request(r);  // one per agent and target: asking again keeps the place
+  // One per agent and target: asking again keeps the place. Where the locks
+  // are kept counts the asking and says when to look again.
+  LockQueue q = c->wait_for_lock(r);
 
   LockWait w;
-  w.name = name;
-  w.held = held;
-  w.request = mine.id;
-  // The queue is served highest priority first, then oldest: the order
-  // requests() returns. Everyone else's open request on this region, or on one
-  // that overlaps it, that comes before this agent's is ahead of it.
-  RequestFilter everyone;
-  for (auto& o : c->requests(everyone)) {
-    if (o.id == mine.id) break;
-    if (!o.is_open() || o.requester == mine.requester) continue;
-    if (o.target == target || checkout_names_overlap(o.name, name)) ++w.ahead;
-  }
+  w.name = lock_shown(target, name);
+  w.held = q.held.target.empty() ? held : from_rec(q.held);  // as it is now
+  w.request = q.request.id;
+  w.ahead = q.ahead;
   w.position = w.ahead + 1;
+  w.tries = q.tries;
   // The times of where the locks are kept (the hub's, when there is one).
-  LockTimes times = c->lock_times();
-  long long period = 60LL * std::max(1, times.minutes);
-  w.claim_seconds = std::max(1, times.claim_seconds);
-  w.held_seconds_left = lock_seconds_left(held);
+  long long period = q.times.window(target);
+  w.claim_seconds = std::max(1, q.times.claim_seconds);
+  w.held_seconds_left = lock_seconds_left(w.held);
   // Each one ahead has the claim time to take the lock, then one lock period.
   w.estimate_seconds = w.held_seconds_left + w.ahead * (period + w.claim_seconds);
-  long long longest = repo.config().lock_max_delay > 0 ? repo.config().lock_max_delay : period;
-  w.command = delay_command(repo, 1, lock_spec(target, name));
-  // A delay that watches the lock takes it when it is handed over. One that
-  // can't (the hub's own workspace is not on the agent's machine) must end in
-  // time for the agent to take it.
-  w.watches = w.command.find(" --lock ") != std::string::npos;
-  bool watches = w.watches;
-  if (!watches) longest = std::min(longest, std::max(1LL, w.claim_seconds / 2));
-  w.retest_in = std::clamp(w.estimate_seconds, 1LL, longest);
+  w.told = std::max(1LL, q.retest_in);
+  long long longest = repo.config().lock_max_delay > 0 ? repo.config().lock_max_delay : std::max(period, w.told);
+  w.retest_in = std::clamp(w.told, 1LL, longest);
   w.command = delay_command(repo, w.retest_in, lock_spec(target, name));
+  // A delay that watches the lock takes it when it is handed over. One that
+  // can't (the hub's own workspace is not on the agent's machine) relies on
+  // the lock waiting for the agent until the moment it was told to look again.
+  w.watches = w.command.find(" --lock ") != std::string::npos;
   return w;
 }
 

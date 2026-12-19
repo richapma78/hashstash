@@ -1701,6 +1701,13 @@ std::vector<LayoutRow> work_rows_layout(Repo& repo, const std::string& file) {
   return out;
 }
 
+std::string work_row_file(Repo& repo, const std::string& id) {
+  repo.work_ns_hash();  // a branch without rows gets them
+  Stmt st(repo.store().db(), "SELECT file FROM wplace WHERE branch = ? AND block = ? AND container <> ?");
+  st.bind(1, repo.branch()).bind(2, id).bind(3, std::string(kAside));
+  return st.step() ? st.text(0) : std::string();
+}
+
 WorkSaved work_rows_move(Repo& repo, const std::vector<WorkMove>& moves, const WorkSaveOptions& opt,
                          const MoveGuard& guard) {
   Store& s = repo.store();

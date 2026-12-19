@@ -107,13 +107,15 @@ A checkout lasts a fixed time from the moment it is taken: `[locks] minutes` (de
 
 A checkout runs out at the time its holder was told when taking it, and then goes to the first agent in the queue. The holder is told when someone queues (`hs_inbox`, and in the answer of its next lock or write), and has until then to write, verify, commit and push. A holder that needs more time locks again: at once while nobody is waiting, otherwise from the back of the queue.
 
-An agent that finds a checkout taken is put in the queue and told its position, the longest it can wait (what is left on the lock, plus one lock period and claim time for each request ahead), and a command to run:
+An agent that finds a checkout taken is put in the queue and told its position, the longest it can wait (what is left on the lock, plus one lock period and claim time for each request ahead), when to look again, and a command to run:
 
 ```
-hs delay --retest-in 240 --lock "calc/ops.py:add" --agent "<agent>" --project "<store>"
+hs delay --retest-in 30 --lock "calc/ops.py:add" --agent "<agent>" --project "<store>"
 ```
 
-`hs delay` returns when the time is up, or sooner once the lock has been handed to the agent or is free, and says to try again immediately. A lock handed over while the delay is watching is taken for the agent there and then, and its time starts; locking it again gives its key and the text. Without `--lock` the delay only waits, and a lock handed over from the queue must then be taken (lock it again) within `[locks] claim_seconds` (default 120); otherwise it passes to the next in the queue, so an agent that queued and went away does not hold the others up. One delay is at most `[locks] max_delay` seconds (default 240); the agent keeps its place and is told the rest when it tries again. Passing `need` when locking logs the change to the holder instead and gives up the place in the queue.
+When to look again depends on the place in the queue. The agent next in line looks again after 30 seconds (`[locks] retry_seconds`), since a holder lets go as soon as its change is in; if the checkout is still held and it is still next, after 1 minute, then 2 minutes, and so on, never past the end of the lock. An agent further back looks again when the lock in the way has run its time, plus a few seconds picked at random, so that waiting agents do not all ask at once. A checkout handed to an agent waits for it until the moment it was told to look again.
+
+`hs delay` returns when the time is up, or sooner once the lock has been handed to the agent or is free, and says to try again immediately. A lock handed over while the delay is watching is taken for the agent there and then, and its time starts; locking it again gives its key and the text. Without `--lock` the delay only waits, and a lock handed over from the queue must then be taken (lock it again) by the moment the agent was told to look again, and within `[locks] claim_seconds` (default 120) at least; otherwise it passes to the next in the queue, so an agent that queued and went away does not hold the others up. One delay is at most `[locks] max_delay` seconds (default 240); the agent keeps its place and is told the rest when it tries again. Passing `need` when locking logs the change to the holder instead and gives up the place in the queue.
 
 ### When a write is refused
 
@@ -138,7 +140,18 @@ hs move calc/ops.py:mul text:T47e71863af436ef8 --before calc/ops.py:add   # a de
 hs move calc/ops.py:Calculator.clear --up=2             # up two rows; past the first row of its class it leaves the class
 ```
 
-`hs_layout {file}` and `hs_move {blocks, before | after | up | down}` are the same over MCP. A move writes only where the blocks stand, never their text, so it needs no checkout of the blocks and takes none: a block can be moved while someone else edits it. It is refused while another agent holds the file or the class around the place, or when it would rename a definition another agent holds. It does not change bytes, so a block moved to another depth keeps its indentation. It is a history step and can be rolled back.
+`hs_layout {file}` and `hs_move {blocks, before | after | up | down, key, done}` are the same over MCP. A move writes only where the blocks stand, never their text, so it needs no checkout of the blocks and takes none: a block can be moved while someone else edits it. It is refused while another agent holds the class around the place, or when it would rename a definition another agent holds.
+
+Moves are made under the **layout lock** of their file, `layout:<file>`, so two agents never rearrange one file at once. It is per file, lasts 60 seconds (`[locks] layout_seconds`), and is released by its holder as soon as the order is right:
+
+```
+hs move calc/ops.py:mul --before calc/ops.py:add        # one move: the lock is taken for the call and released
+hs lock layout:calc/ops.py                              # several moves: take it; prints its key and the layout
+hs move calc/ops.py:mul --before calc/ops.py:add --key <key>
+hs move calc/ops.py:sub --down --key <key> --done       # the last one releases it (or: hs unlock layout:calc/ops.py)
+```
+
+While another agent holds the layout (or the whole file), a move changes nothing: the mover is put in the queue and told when to look again, as for any checkout (exit 5). Holding the layout does not stop anyone from editing the blocks or adding new ones. It does not change bytes, so a block moved to another depth keeps its indentation. It is a history step and can be rolled back.
 
 ### What a commit takes
 

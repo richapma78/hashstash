@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "ops/locks.h"
 #include "ops/review.h"
 #include "ops/tests.h"
 
@@ -32,7 +33,7 @@ std::optional<WorkspaceConnection> Workspace::connect(const std::string& agent) 
   c.repo = Repo::open(native_->root());
   c.repo->set_agent(agent);
   const Config& cfg = c.repo->config();
-  c.coord = sql_coordination(c.repo->store(), cfg.lock_minutes, cfg.lock_claim_seconds);
+  c.coord = sql_coordination(c.repo->store(), lock_times_of(cfg));
   c.repo->set_coordination_override(c.coord.get());
   return c;
 }

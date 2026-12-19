@@ -344,6 +344,16 @@ CREATE TABLE IF NOT EXISTS request (
   context TEXT NOT NULL DEFAULT '{}'  -- JSON: what any agent needs to act on it (see Request)
 );
 CREATE INDEX IF NOT EXISTS request_target ON request(target, status);
+-- A queued agent's last answer: how often it has asked as the next in line
+-- behind the same hold (which sets how soon it looks again), and when it was
+-- told to look again (a lock handed to it waits at least until then).
+CREATE TABLE IF NOT EXISTS lock_wait (
+  request INTEGER PRIMARY KEY,
+  hold TEXT NOT NULL,            -- the lock in the way: target, holder, when it was taken
+  tries INTEGER NOT NULL,
+  asked INTEGER NOT NULL,
+  until INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS event (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   agent TEXT NOT NULL,           -- recipient

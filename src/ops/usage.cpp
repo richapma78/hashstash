@@ -36,8 +36,13 @@ Edit (code lives in the store; edits happen in scratch files)
   hs layout <file>                    the file's rows in order: definitions, and the texts between
                                       them (text:<id>)
   hs move <block>... --before <block> | --after <block> | --up[=n] | --down[=n]  [-m reason]
-                                      move blocks within their file; only where they stand is
+          [--key <key>] [--done]      move blocks within their file; only where they stand is
                                       written, not their content, so no lock on them is needed.
+                                      Each move is made under the layout lock of its file: taken
+                                      for the one call and released, or - for several moves -
+                                      taken first with hs lock layout:<file> (--key is its key,
+                                      --done releases it after the last move). While another agent
+                                      holds it you are queued and told when to look again (exit 5).
                                       Past the first or last row of a class a block leaves it
 
 Review and history
@@ -100,9 +105,16 @@ Locks and work items (many agents on one codebase)
                                       what you are working on: locks and requests carry it
   hs work [status] | list [--all] | done [id] | abandon [id]
   hs lock <name>... | hs unlock <name>... [--force] | hs locks
-                                      lock prints each lock's key and how long it lasts. If someone
-                                      else holds it you are put in the queue for it and told how
-                                      long to wait and the delay to run (exit 5); with --need the
+                                      lock prints each lock's key and how long it lasts. A name can
+                                      be layout:<file>: the order of that file's blocks (hs move),
+                                      held for [locks] layout_seconds (60) and released by hand as
+                                      soon as the order is right. If someone else holds what you
+                                      ask for you are put in the queue for it and told when to
+                                      look again and the delay to run (exit 5): after 30 seconds
+                                      when you are next in line, then twice as long each time you
+                                      ask again, never past the end of the lock; when the lock has
+                                      run its time, plus a few random seconds, when others are
+                                      ahead of you. With --need the
                                       change is logged to the holder instead (exit 4). A lock lasts
                                       a fixed time ([locks] minutes) and is never renewed: commit
                                       before it runs out, or lock it again (from the back of the

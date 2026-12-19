@@ -95,6 +95,8 @@ struct LayoutRow {
 };
 // A file's rows in file order, each definition followed by what is in it.
 std::vector<LayoutRow> work_rows_layout(Repo& repo, const std::string& file);
+// The file a row stands in; "" when the working state has no such row.
+std::string work_row_file(Repo& repo, const std::string& id);
 
 // Moves blocks within their file. They end up next to each other, in the
 // order given.

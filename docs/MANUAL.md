@@ -141,7 +141,8 @@ Content and layout being separate has a second use. Several agents that add bloc
 at the same spot all succeed, and the order between them is simply the order the
 store gives. If someone wants a different order, moving a block writes only its
 place (`hs layout <file>` lists a file's blocks; `hs move` moves them). A move needs
-no lock on the block and changes no code.
+no lock on the block and changes no code. It is made under the file's **layout
+lock** (below), so two agents never rearrange the same file at the same moment.
 
 ### The index
 
@@ -167,10 +168,54 @@ To change a block, an agent first takes its **lock**.
   key is still the key of the writer's lock and the stored text is still the text it
   started from. So nobody ever writes an old version over a newer one.
 * If the block is locked by someone else, the agent is put in a **queue** and told
-  how long to wait. When its turn comes it is given the lock and the text as the
+  when to look again. When its turn comes it is given the lock and the text as the
   previous holder left it.
 * With a hub, the hub decides every lock, and its setting for how long locks last is
   the one that counts.
+
+#### When a waiting agent looks again
+
+A waiting agent is not told to sit out the whole lock, because holders usually
+finish early, and waiting agents are not all told the same moment, so they do not
+all ask at once.
+
+| Place in the queue | Told to look again |
+|---|---|
+| Next in line | After 30 seconds. If the lock is still held and the agent is still next, after 1 minute, then 2 minutes, and so on: twice as long each time, never past the end of the lock |
+| Further back | When the lock in the way has run its time, plus a few seconds picked at random |
+
+A lock handed to an agent waits for it until the moment it was told to look again
+(and two minutes at least), so following the instruction never loses a turn. An
+agent with a shell runs the `hs delay` command it is given, which returns early
+and takes the lock the moment it is handed over.
+
+#### The layout lock
+
+The order of the blocks in a file has a lock of its own, one per file:
+`layout:<file>`. It works like a block lock (a key, a fixed time, a queue, handing
+on), with these differences:
+
+* While an agent holds it, only that agent can move blocks in that file. Everyone
+  can still edit the blocks themselves and add new ones, and other files are not
+  affected.
+* It lasts **60 seconds** unless the project says otherwise (`layout_seconds`).
+* Its holder **releases it as soon as the order is right** (`hs unlock
+  layout:<file>`, or `--done` on the last move) and does not leave it to run out.
+  A commit releases one that was forgotten.
+* A single `hs move` needs no preparation: the lock is taken for that one call and
+  released. For several moves in a row, take it first with `hs lock layout:<file>`.
+* An agent that has the whole file locked has its layout too, and the other way
+  round: the two cannot be held by different agents at once.
+
+The times are set in one place, `.hs/config.toml` (the hub's copy of the project
+when there is a hub):
+
+```toml
+[locks]
+minutes = 5          # a lock on a block or a file
+layout_seconds = 60  # a lock on the order of a file's blocks
+retry_seconds = 30   # the first look-again of the agent next in line
+```
 
 Instead of waiting, an agent can leave a **request** on a block someone else holds:
 "while you are in there, I need this", with a test that shows what is needed. The
@@ -385,7 +430,7 @@ The pattern for an upgrade is always the same:
 Nothing updates by itself. A check only reports, and an update happens when a
 person or an agent runs the install command.
 
-A version is two parts: the release (`0.2.0`) and a build stamp (the date and time
+A version is two parts: the release (`0.2.1`) and a build stamp (the date and time
 it was built), so two builds of the same release can be told apart.
 
 The store has a **format number** of its own (7 at the time of writing). A program

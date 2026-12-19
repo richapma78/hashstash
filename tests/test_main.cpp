@@ -1598,15 +1598,19 @@ TEST(moving_a_block_writes_only_its_place) {
     acquire_lock(*b, first_id, "shop.py:first");
     CHECK(move(*a, {"shop.py:first"}, "", "shop.py:second").value("moved", false));
     release_lock(*b, first_id);
+    // (Whoever has the whole file has its layout: the mover is queued, and nothing moves.)
     acquire_lock(*b, "file:shop.py", "shop.py");
-    bool locked = false;
-    try {
-      move(*a, {"shop.py:first"}, "shop.py:second", "");
-    } catch (const LockedError&) {
-      locked = true;
-    }
-    CHECK(locked);
+    std::string before_wait = stored_text(*a, "shop.py");
+    json waits = move(*a, {"shop.py:first"}, "shop.py:second", "");
+    CHECK(waits.value("queued", false) && !waits.value("moved", true) && waits["locked_by"] == "b");
+    CHECK(waits["name"] == "layout:shop.py" && waits["position"] == 1);
+    CHECK(stored_text(*a, "shop.py") == before_wait);
     release_lock(*b, "file:shop.py");
+    // The layout was handed to the waiting mover; a move takes it, and lets it go after.
+    CHECK(lock_on(*a, "layout:shop.py") && lock_on(*a, "layout:shop.py")->holder == "a");
+    CHECK(move(*a, {"shop.py:first"}, "shop.py:second", "").value("moved", false));
+    CHECK(!lock_on(*a, "layout:shop.py"));
+    CHECK(move(*a, {"shop.py:first"}, "", "shop.py:second").value("moved", false));
 
     // Down past the last row of its class a method leaves it: it stands after
     // the class, and its qualified name follows. Not while someone holds the class.
@@ -3145,6 +3149,8 @@ void age_lock(Repo& r, const std::string& target, int seconds) {
   Stmt st(r.store().db(), "UPDATE lock SET acquired = acquired - ? WHERE target = ?");
   st.bind(1, (long long)seconds).bind(2, target).run();
 }
+// A lock as queue_for_lock is given it.
+LockInfo from_offer(const LockInfo& l) { return l; }
 void expire_lock(Repo& r, const std::string& target) {
   Stmt st(r.store().db(), "UPDATE lock SET expires = 1 WHERE target = ?");
   st.bind(1, target).run();
@@ -3244,15 +3250,16 @@ TEST(locked_by_another_agent_queues_and_delays) {
     r->set_agent("bob");
     LockInfo bobs = acquire_lock(*r, row.lineage, row.qname);
 
-    // A write under someone else's lock: told to wait out what is left on it.
+    // A write under someone else's lock: told to lock again, which queues, and
+    // to look again soon - not to sit out what is left on the lock.
     r->set_agent("alice");
     auto write = tool_call(mcp, "hs_edit_def", {{"name", "two"}, {"key", lock_key(bobs)}, {"original", two}, {"code", "def two():\n    return 3\n"}, {"reason", "x"}});
-    CHECK(write.error && write.says("locked by bob") && write.says("hs delay --retest-in ") && write.says("returns when that time is up"));
+    CHECK(write.error && write.says("locked by bob") && write.says("hs delay --retest-in 30 ") && write.says("puts you in the queue"));
     try {
       require_lock_key(*r, row.lineage, row.qname, lock_key(bobs));
       CHECK(false);
     } catch (WriteRefused& e) {
-      CHECK(e.reason == "locked" && e.wait_seconds > 290 && e.wait_seconds <= 300);
+      CHECK(e.reason == "locked" && e.wait_seconds == 30);
     }
     CHECK(render_def(r->store(), row.hash) == two);
 
@@ -3262,14 +3269,16 @@ TEST(locked_by_another_agent_queues_and_delays) {
     CHECK(first.value[0]["locked_by"] == "bob" && first.value[0]["position"] == 1 && first.value[0]["ahead"] == 0);
     long long left = first.value[0]["lock_expires_in_seconds"];
     CHECK(left > 290 && left <= 300);
-    // One delay is at most [locks] max_delay: 240 seconds unless set otherwise.
-    CHECK(first.value[0]["estimated_wait_seconds"] == left && first.value[0]["retest_in_seconds"] == 240);
-    CHECK(first.value[0]["run"].get<std::string>().rfind("hs delay --retest-in 240 --lock \"calc.py:two\" --agent \"alice\" --project \"", 0) == 0);
+    // Next in line: it looks again after [locks] retry_seconds, not when the lock ends.
+    CHECK(first.value[0]["estimated_wait_seconds"] == left && first.value[0]["retest_in_seconds"] == 30);
+    CHECK(first.value[0]["asked"] == 1);
+    CHECK(first.value[0]["run"].get<std::string>().rfind("hs delay --retest-in 30 --lock \"calc.py:two\" --agent \"alice\" --project \"", 0) == 0);
     std::string next = first.value[0]["next"];
     CHECK(next.find("You are in the queue for the lock: position 1") != std::string::npos);
     CHECK(next.find("call hs_lock for two again immediately") != std::string::npos);
     CHECK(next.find("A lock is never extended, so you wait at most") != std::string::npos);
     CHECK(next.find("it takes the lock for you then") != std::string::npos);
+    CHECK(next.find("look again in 30 seconds") != std::string::npos && next.find("twice as long") != std::string::npos);
 
     // The next agent waits for the lock and for the one ahead of it.
     r->set_agent("carol");
@@ -3277,7 +3286,11 @@ TEST(locked_by_another_agent_queues_and_delays) {
     CHECK(second.value[0]["position"] == 2 && second.value[0]["ahead"] == 1);
     long long left2 = second.value[0]["lock_expires_in_seconds"];
     CHECK(second.value[0]["estimated_wait_seconds"] == left2 + 300 + 120);
+    // Further back: when the lock has run its time and a little more, which is
+    // over the longest single delay here ([locks] max_delay, 240 seconds).
+    CHECK(second.value[0]["asked"] == 0);
     CHECK(second.value[0]["retest_in_seconds"] == 240 && second.value[0]["run"].get<std::string>().rfind("hs delay --retest-in 240 ", 0) == 0);
+    CHECK(second.value[0]["next"].get<std::string>().find("when the lock in the way has run its time") != std::string::npos);
     CHECK(second.value[0]["next"].get<std::string>().find("1 request is ahead of yours") != std::string::npos);
 
     // Trying again keeps the place and tells the holder nothing new.
@@ -3286,6 +3299,8 @@ TEST(locked_by_another_agent_queues_and_delays) {
     r->set_agent("alice");
     auto retry = tool_call(mcp, "hs_lock", {{"names", {"two"}}});
     CHECK(retry.value[0]["request"] == first.value[0]["request"] && retry.value[0]["position"] == 1);
+    // Still held, still next: the wait is twice as long.
+    CHECK(retry.value[0]["asked"] == 2 && retry.value[0]["retest_in_seconds"] == 60);
     r->set_agent("bob");
     CHECK(told == 2 && inbox(*r, true).empty());
 
@@ -3311,9 +3326,9 @@ TEST(lock_wait_is_capped_by_max_delay) {
   {
     auto r = Repo::init(dir, "delay");
     CHECK(r->config().lock_minutes == 5 && r->config().lock_max_delay == 240);
-    write_file(r->hs_dir() / "config.toml", read_file(r->hs_dir() / "config.toml") + "\n[locks]\nminutes = 1\nmax_delay = 30\n");
+    write_file(r->hs_dir() / "config.toml", read_file(r->hs_dir() / "config.toml") + "\n[locks]\nminutes = 1\nmax_delay = 20\n");
     r = Repo::open(r->root());
-    CHECK(r->config().lock_minutes == 1 && r->config().lock_max_delay == 30);
+    CHECK(r->config().lock_minutes == 1 && r->config().lock_max_delay == 20);
     store_test_code(*r, "a.py", "def f():\n    return 1\n");
     IndexRow row = resolve_name(*r, "f");
     r->set_agent("holder");
@@ -3323,8 +3338,9 @@ TEST(lock_wait_is_capped_by_max_delay) {
     r->set_agent("waiter");
     LockWait wait = queue_for_lock(*r, row.lineage, row.qname, held);
     CHECK(wait.position == 1 && wait.estimate_seconds == wait.held_seconds_left);
-    CHECK(wait.retest_in == 30 && wait.command.rfind("hs delay --retest-in 30 --lock \"a.py:f\" --agent \"waiter\"", 0) == 0);
-    CHECK(wait.instructions("try again").find("One delay is at most 30 seconds") != std::string::npos);
+    CHECK(wait.told == 30 && wait.retest_in == 20);
+    CHECK(wait.command.rfind("hs delay --retest-in 20 --lock \"a.py:f\" --agent \"waiter\"", 0) == 0);
+    CHECK(wait.instructions("try again").find("One delay is at most 20 seconds") != std::string::npos);
     // The lease runs out while the waiter is in the queue: it is handed the lock.
     expire_lock(*r, row.lineage);
     LockInfo got = acquire_lock(*r, row.lineage, row.qname);
@@ -3415,7 +3431,9 @@ TEST(hub_lock_keys_and_queue) {
     }
     LockWait wait = queue_for_lock(*b, mul.lineage, mul.qname, held);
     CHECK(wait.position == 1 && wait.ahead == 0 && wait.estimate_seconds == wait.held_seconds_left);
-    CHECK(wait.retest_in == std::min(wait.held_seconds_left, 240LL) && wait.watches);
+    CHECK(wait.retest_in == 30 && wait.tries == 1 && wait.watches);  // the hub keeps the count
+    wait = queue_for_lock(*b, mul.lineage, mul.qname, held);
+    CHECK(wait.retest_in == 60 && wait.tries == 2 && wait.position == 1);
 
     // A releases: the hub hands the lock to B. A's key is dead, though A's store has not heard.
     release_lock(*a, mul.lineage);
@@ -3438,6 +3456,30 @@ TEST(hub_lock_keys_and_queue) {
       CHECK(e.reason == "not_locked");
     }
     CHECK(!lock_on(*b, mul.lineage).has_value());
+
+    // The layout of a file is locked on the hub like anything else, for the
+    // hub's short time: the other store's move waits, then goes through.
+    json order = lock_layout(*a, "calc/ops.py");
+    CHECK(order["locked"] == "layout:calc/ops.py" && order["expires_in_seconds"].get<long long>() <= 60 &&
+          order["expires_in_seconds"].get<long long>() > 50);
+    bool on_hub = false;
+    json hub_locks = svc.handle("demo", "locks", {});
+    for (auto& l : hub_locks["locks"])
+      on_hub = on_hub || (l["target"] == "layout:calc/ops.py" && l["holder"] == "agent-a");
+    CHECK(on_hub);
+    LayoutMove up;
+    up.blocks = {"calc/ops.py:mul"};
+    up.before = "calc/ops.py:add";
+    json waits = move_blocks(*b, {up}, "b arranges");
+    CHECK(waits.value("queued", false) && waits["locked_by"] == "agent-a" && waits["retest_in_seconds"] == 15);
+    json moved = move_blocks(*a, {up}, "a arranges", MoveLock{order["key"].get<std::string>(), true});
+    CHECK(moved.value("moved", false) && moved["layout_lock"]["released"] == true);
+    moved = move_blocks(*b, {up}, "b arranges");  // handed to b by the hub: taken for the call, and let go
+    CHECK(moved.value("moved", false) && moved["layout_lock"]["released"] == true);
+    bool left_over = false;
+    hub_locks = svc.handle("demo", "locks", {});
+    for (auto& l : hub_locks["locks"]) left_over = left_over || l["target"] == "layout:calc/ops.py";
+    CHECK(!left_over);
     set_lock_transport_override(nullptr);
   }
   fs::remove_all(dir);
@@ -3738,7 +3780,7 @@ TEST(handed_over_lock_must_be_taken) {
     LockInfo held = acquire_lock(*r, row.lineage, row.qname);
     r->set_agent("gone");
     LockWait first = queue_for_lock(*r, row.lineage, row.qname, held);
-    CHECK(first.claim_seconds == 120 && first.instructions("lock it again").find("must be taken within 120 seconds") != std::string::npos);
+    CHECK(first.claim_seconds == 120 && first.instructions("lock it again").find("for 120 seconds at least") != std::string::npos);
     r->set_agent("waiting");
     LockWait second = queue_for_lock(*r, row.lineage, row.qname, held);
     CHECK(second.position == 2 && second.estimate_seconds == second.held_seconds_left + 300 + 120);
@@ -3791,6 +3833,356 @@ TEST(handed_over_lock_must_be_taken) {
     int queued = 0;
     for (auto& q : coordination(*r)->requests(mine)) queued += q.kind == "lock" && q.is_open();
     CHECK(queued == 0);
+  }
+  fs::remove_all(dir);
+}
+
+// ---- when a waiting agent looks again -------------------------------------------
+
+TEST(lock_wait_schedule) {
+  // The schedule by itself.
+  LockTimes t;
+  LockRec held{"lineage", "a.py:f", "holder", "", now_seconds(), now_seconds() + 300};
+  CHECK(lock_retest_seconds(t, held, 0, 1, 0) == 30 && lock_retest_seconds(t, held, 0, 2, 0) == 60);
+  CHECK(lock_retest_seconds(t, held, 0, 3, 0) == 120 && lock_retest_seconds(t, held, 0, 4, 0) == 240);
+  long long capped = lock_retest_seconds(t, held, 0, 5, 0);  // never past the end of the lock
+  CHECK(capped > 290 && capped <= 300 && lock_retest_seconds(t, held, 0, 30, 0) == capped);
+  long long back = lock_retest_seconds(t, held, 2, 0, 7);  // further back: what is left, and the random part
+  CHECK(back > 297 && back <= 307);
+  for (int i = 0; i < 200; ++i) {
+    long long j = lock_retest_jitter(t, held);
+    CHECK(j >= 1 && j <= 30);
+  }
+  t.retry_seconds = 10;
+  CHECK(lock_retest_seconds(t, held, 0, 1, 0) == 10 && lock_retest_seconds(t, held, 0, 3, 0) == 40);
+  // A layout lock: a short window, and a short first look.
+  t = LockTimes{};
+  CHECK(t.window("layout:a.py") == 60 && t.window("lineage") == 300 && t.window("file:a.py") == 300);
+  CHECK(t.first_retry("layout:a.py") == 15 && t.first_retry("lineage") == 30);
+  LockRec order{"layout:a.py", "a.py#layout", "holder", "", now_seconds(), now_seconds() + 60};
+  CHECK(lock_retest_seconds(t, order, 0, 1, 0) == 15 && lock_retest_seconds(t, order, 0, 2, 0) == 30);
+  CHECK(lock_retest_seconds(t, order, 0, 3, 0) == 60);
+  for (int i = 0; i < 100; ++i) CHECK(lock_retest_jitter(t, order) >= 1 && lock_retest_jitter(t, order) <= 6);
+  t.layout_seconds = 8;
+  CHECK(t.window("layout:a.py") == 8 && t.first_retry("layout:a.py") == 5);
+
+  fs::path dir = temp_dir("lock_schedule");
+  {
+    auto r = Repo::init(dir, "schedule");
+    write_file(r->hs_dir() / "config.toml", read_file(r->hs_dir() / "config.toml") + "\n[locks]\nmax_delay = 1000\n");
+    r = Repo::open(r->root());
+    store_test_code(*r, "a.py", "def f():\n    return 1\n");
+    IndexRow row = resolve_name(*r, "f");
+    r->set_agent("holder");
+    LockInfo lock = acquire_lock(*r, row.lineage, row.qname);
+
+    // Next in line: 30 seconds, then twice as long each time it asks, never past the end.
+    r->set_agent("next");
+    LockWait w = queue_for_lock(*r, row.lineage, row.qname, lock);
+    CHECK(w.position == 1 && w.tries == 1 && w.retest_in == 30 && w.told == 30);
+    w = queue_for_lock(*r, row.lineage, row.qname, lock);
+    CHECK(w.tries == 2 && w.retest_in == 60);
+    CHECK(w.instructions("try again").find("you have now asked 2 times") != std::string::npos);
+    w = queue_for_lock(*r, row.lineage, row.qname, lock);
+    CHECK(w.tries == 3 && w.retest_in == 120);
+    w = queue_for_lock(*r, row.lineage, row.qname, lock);
+    CHECK(w.tries == 4 && w.retest_in == 240);
+    w = queue_for_lock(*r, row.lineage, row.qname, lock);
+    CHECK(w.tries == 5 && w.retest_in == w.held_seconds_left && w.retest_in > 290);
+
+    // Further back: what is left on the lock, plus 1 to 30 seconds. Asking again does not shorten it.
+    r->set_agent("back");
+    for (int i = 0; i < 3; ++i) {
+      LockWait b = queue_for_lock(*r, row.lineage, row.qname, lock);
+      CHECK(b.position == 2 && b.ahead == 1 && b.tries == 0);
+      CHECK(b.retest_in > b.held_seconds_left && b.retest_in <= b.held_seconds_left + 30);
+      CHECK(b.instructions("try again").find("picked at random") != std::string::npos);
+    }
+
+    // The holder lets go: the lock waits for the next in line until the moment
+    // it was told to look again (it had been told to wait almost the whole lock).
+    r->set_agent("holder");
+    release_lock(*r, row.lineage);
+    auto offer = lock_on(*r, row.lineage);
+    CHECK(offer && offer->holder == "next" && offer->acquired == 0);
+    CHECK(lock_seconds_left(*offer) > 290 && lock_seconds_left(*offer) <= 331);
+    // The one behind is now next, behind another hold: it starts at the first step.
+    r->set_agent("back");
+    LockWait b = queue_for_lock(*r, row.lineage, row.qname, from_offer(*offer));
+    CHECK(b.position == 1 && b.tries == 1 && b.retest_in == 30);
+    b = queue_for_lock(*r, row.lineage, row.qname, from_offer(*offer));
+    CHECK(b.tries == 2 && b.retest_in == 60);
+    // The offer is taken: a new hold in the way, so the count starts again.
+    r->set_agent("next");
+    LockInfo taken = acquire_lock(*r, row.lineage, row.qname);
+    CHECK(taken.holder == "next" && taken.acquired != 0);
+    r->set_agent("back");
+    b = queue_for_lock(*r, row.lineage, row.qname, taken);
+    CHECK(b.tries == 1 && b.retest_in == 30);
+    // Nothing is kept for requests that are over.
+    r->set_agent("next");
+    release_lock(*r, row.lineage);
+    r->set_agent("back");
+    acquire_lock(*r, row.lineage, row.qname);
+    r->set_agent("third");
+    queue_for_lock(*r, row.lineage, row.qname, *lock_on(*r, row.lineage));
+    Stmt kept(r->store().db(), "SELECT count(*) FROM lock_wait");
+    CHECK(kept.step() && kept.integer(0) == 1);
+  }
+  fs::remove_all(dir);
+}
+
+// A hub from before wait_for_lock: the queue as it keeps it, and the first step every time.
+TEST(lock_wait_without_a_count) {
+  fs::path dir = temp_dir("lock_oldhub");
+  {
+    auto r = Repo::init(dir, "old");
+    store_test_code(*r, "a.py", "def f():\n    return 1\n");
+    IndexRow row = resolve_name(*r, "f");
+    struct Plain : Coordination {
+      std::unique_ptr<Coordination> in;
+      std::vector<LockRec> locks() override { return in->locks(); }
+      std::optional<LockRec> acquire(const LockRec& l) override { return in->acquire(l); }
+      bool release(const std::string& t, const std::string& h, bool f) override { return in->release(t, h, f); }
+      void sync_locks(const std::string& h, const std::vector<LockRec>& k) override { in->sync_locks(h, k); }
+      LockTimes lock_times() override { return in->lock_times(); }
+      WorkItem put_work(const WorkItem& w) override { return in->put_work(w); }
+      std::optional<WorkItem> work(const std::string& id) override { return in->work(id); }
+      std::vector<WorkItem> works(bool c) override { return in->works(c); }
+      Request add_request(const Request& q) override { return in->add_request(q); }
+      std::optional<Request> request(long long id) override { return in->request(id); }
+      std::vector<Request> requests(const RequestFilter& f) override { return in->requests(f); }
+      Request update_request(long long id, const std::string& a, const std::string& b, const std::string& c,
+                             const std::string& d) override { return in->update_request(id, a, b, c, d); }
+      int land(const std::vector<std::string>& c, const std::string& v = "") override { return in->land(c, v); }
+      std::vector<Event> events(const std::string& a, long long after, int limit) override { return in->events(a, after, limit); }
+      long long last_event() override { return in->last_event(); }
+      Subscription subscribe(const std::string& a, const std::string& u) override { return in->subscribe(a, u); }
+      bool unsubscribe(const std::string& a, const std::string& u) override { return in->unsubscribe(a, u); }
+      std::vector<Subscription> subscriptions() override { return in->subscriptions(); }
+      void set_subscription_cursor(long long id, long long after) override { in->set_subscription_cursor(id, after); }
+    } plain;
+    plain.in = sql_coordination(r->store(), LockTimes{});
+    CHECK(!plain.acquire(LockRec{row.lineage, row.qname, "holder", "", 0, 0}));
+    Request q;
+    q.kind = "lock", q.target = row.lineage, q.name = row.qname, q.requester = "next";
+    LockQueue one = plain.wait_for_lock(q), again = plain.wait_for_lock(q);
+    CHECK(one.ahead == 0 && one.tries == 1 && one.retest_in == 30 && one.held.holder == "holder");
+    CHECK(again.request.id == one.request.id && again.tries == 1 && again.retest_in == 30);
+    q.requester = "back";
+    LockQueue far = plain.wait_for_lock(q);
+    CHECK(far.ahead == 1 && far.tries == 0 && far.retest_in > 290 && far.retest_in <= 330);
+    // The form it travels in.
+    LockQueue round = LockQueue::from_json(far.to_json());
+    CHECK(round.ahead == 1 && round.retest_in == far.retest_in && round.held.holder == "holder" &&
+          round.times.layout_seconds == 60 && round.request.id == far.request.id);
+    json served = coord_dispatch(*plain.in, {{"method", "wait_for_lock"}, {"request", q.to_json()}});
+    CHECK(served["ahead"] == 1 && served["held"]["holder"] == "holder");
+    json times = coord_dispatch(*plain.in, {{"method", "lock_times"}});
+    CHECK(times["layout_seconds"] == 60 && times["retry_seconds"] == 30 && times["minutes"] == 5);
+    q.requester = "nobody", q.target = "free", q.name = "a.py:free";
+    CHECK(throws([&] { plain.wait_for_lock(q); }));
+  }
+  fs::remove_all(dir);
+}
+
+// ---- the layout lock: the order of one file's blocks ------------------------------
+
+TEST(layout_lock_orders_the_movers) {
+  fs::path dir = temp_dir("layout_lock");
+  {
+    auto a = Repo::init(dir, "layout");
+    CHECK(a->config().lock_layout_seconds == 60 && a->config().lock_retry_seconds == 30);
+    CHECK(read_file(a->hs_dir() / "config.toml").find("layout_seconds = 60") != std::string::npos);
+    store_test_code(*a, "shop.py", "def first():\n    return 1\n\n\ndef second():\n    return 2\n\n\ndef third():\n    return 3\n");
+    store_test_code(*a, "other.py", "def one():\n    return 1\n\n\ndef two():\n    return 2\n");
+    commit(*a, "base");
+    auto b = Repo::open(dir);
+    a->set_agent("a"), b->set_agent("b");
+    auto move = [&](Repo& r, const std::string& block, const std::string& before, const MoveLock& lock = {}) {
+      LayoutMove m;
+      m.blocks = {block};
+      m.before = before;
+      return move_blocks(r, {m}, "arranging", lock);
+    };
+    auto order = [&](Repo& r) {
+      std::string text = stored_text(r, "shop.py");
+      std::vector<std::pair<size_t, std::string>> at = {{text.find("def first"), "1"}, {text.find("def second"), "2"},
+                                                        {text.find("def third"), "3"}};
+      std::sort(at.begin(), at.end());
+      return at[0].second + at[1].second + at[2].second;
+    };
+    CHECK(order(*a) == "123");
+
+    // One move without a lock: the layout lock is taken for the call and let go.
+    json j = move(*a, "shop.py:second", "shop.py:first");
+    CHECK(j.value("moved", false) && order(*a) == "213");
+    CHECK(j["layout_lock"]["name"] == "layout:shop.py" && j["layout_lock"]["released"] == true &&
+          j["layout_lock"]["held"] == false);
+    CHECK(list_locks(*a).empty());
+
+    // Taken for several moves: a key, the short window, and the layout as it is.
+    json mine = lock_layout(*a, "layout:shop.py");
+    CHECK(mine["locked"] == "layout:shop.py" && mine["file"] == "shop.py" && mine["layout"].size() >= 3);
+    CHECK(mine["expires_in_seconds"].get<long long>() > 50 && mine["expires_in_seconds"].get<long long>() <= 60);
+    std::string key = mine["key"];
+    CHECK(mine["next"].get<std::string>().find("release the lock the moment the order is right") != std::string::npos);
+    CHECK(lock_layout(*a, "shop.py")["key"] == key);  // again: the same hold, the same end
+    auto held = lock_on(*a, "layout:shop.py");
+    CHECK(held && held->holder == "a" && held->name == "shop.py#layout" && lock_shown(held->target, held->name) == "layout:shop.py");
+
+    // Another agent's move in that file: queued, told to look again soon, nothing moved.
+    json wait = move(*b, "shop.py:third", "shop.py:second");
+    CHECK(wait.value("queued", false) && !wait.value("moved", true) && order(*b) == "213");
+    CHECK(wait["locked_by"] == "a" && wait["position"] == 1 && wait["name"] == "layout:shop.py");
+    CHECK(wait["retest_in_seconds"] == 15 && wait["asked"] == 1);
+    CHECK(wait["run"].get<std::string>().find("--lock \"layout:shop.py\"") != std::string::npos);
+    CHECK(wait["next"].get<std::string>().rfind("Not moved. layout:shop.py is locked by a", 0) == 0);
+    CHECK(move(*b, "shop.py:third", "shop.py:second")["retest_in_seconds"] == 30);  // asked again: twice as long
+    CHECK(lock_turn(*b, "layout:shop.py", "shop.py#layout") == LockTurn::waiting);
+    // Its lock, too: queued the same way.
+    json wait2 = lock_layout(*b, "shop.py");
+    CHECK(wait2.value("queued", false) && wait2["request"] == wait["request"]);
+    // The whole file is not to be had while its layout is held, and the other way round.
+    try {
+      acquire_lock(*b, "file:shop.py", "shop.py");
+      CHECK(false);
+    } catch (LockedError& e) {
+      CHECK(e.held.target == "layout:shop.py");
+    }
+    // Content is another matter: b locks and changes a block of that file meanwhile.
+    IndexRow third = resolve_name(*b, "shop.py:third");
+    LockInfo on_third = acquire_lock(*b, third.lineage, third.qname);
+    Namespace nb = b->work_ns();
+    EditOutcome eb = replace_def(*b, nb, "shop.py:third", "def third():\n    return 33\n", "", "b edits while a holds the layout");
+    CHECK(eb.ok);
+    commit_edits(*b, nb, {&eb});
+    release_lock(*b, third.lineage);
+    (void)on_third;
+    // And the layout of another file is free.
+    LayoutMove elsewhere;
+    elsewhere.blocks = {"other.py:two"};
+    elsewhere.before = "other.py:one";
+    CHECK(move_blocks(*b, {elsewhere}, "").value("moved", false));
+
+    // The holder moves under its key, and keeps the lock until it says it is done.
+    j = move(*a, "shop.py:third", "shop.py:second", MoveLock{key, false});
+    CHECK(j.value("moved", false) && order(*a) == "321" && stored_text(*a, "shop.py").find("return 33") != std::string::npos);
+    CHECK(j["layout_lock"]["held"] == true && j["layout_lock"]["waiting"] == 1);
+    CHECK(j["layout_lock"]["note"].get<std::string>().find("Release it the moment the order is right") != std::string::npos);
+    // A key that is not the key of this hold is refused.
+    try {
+      move(*a, "shop.py:first", "shop.py:third", MoveLock{"lk_notthekey", false});
+      CHECK(false);
+    } catch (WriteRefused& e) {
+      CHECK(e.reason == "stale_key" && order(*a) == "321");
+    }
+    j = move(*a, "shop.py:first", "shop.py:third", MoveLock{key, true});
+    CHECK(j.value("moved", false) && order(*a) == "132" && j["layout_lock"]["released"] == true);
+    // Released: it went to the one that waited, and the old key is dead.
+    auto offer = lock_on(*a, "layout:shop.py");
+    CHECK(offer && offer->holder == "b" && offer->acquired == 0);
+    try {
+      move(*a, "shop.py:first", "shop.py:second", MoveLock{key, false});
+      CHECK(false);
+    } catch (WriteRefused& e) {
+      CHECK(e.reason == "not_locked");
+    }
+    // a, without a key, waits its turn behind b now.
+    CHECK(move(*a, "shop.py:third", "shop.py:first").value("queued", false));
+    // b's move takes what it was handed, moves, and lets go: on to a.
+    j = move(*b, "shop.py:second", "shop.py:third");
+    CHECK(j.value("moved", false) && order(*b) == "123" && j["layout_lock"]["released"] == true);
+    CHECK(lock_on(*a, "layout:shop.py") && lock_on(*a, "layout:shop.py")->holder == "a");
+    CHECK(move(*a, "shop.py:third", "shop.py:first").value("moved", false) && order(*a) == "312");
+    CHECK(list_locks(*a).empty());
+
+    // A move that fails does not leave its lock behind.
+    CHECK(throws([&] { move(*a, "shop.py:nothing", "shop.py:first"); }));
+    LayoutMove bad;
+    bad.blocks = {"shop.py:first"};
+    CHECK(throws([&] { move_blocks(*a, {bad}, ""); }) && list_locks(*a).empty());
+
+    // Whoever has the whole file has its layout with it: no second lock, and it is not let go.
+    LockInfo whole = acquire_lock(*a, "file:shop.py", "shop.py");
+    j = move(*a, "shop.py:first", "shop.py:third");
+    CHECK(j.value("moved", false) && j["layout_lock"]["held"] == true && !lock_on(*a, "layout:shop.py"));
+    CHECK(move(*a, "shop.py:first", "shop.py:second", MoveLock{lock_key(whole), true})["layout_lock"]["held"] == true);
+    CHECK(lock_on(*a, "file:shop.py").has_value());
+    release_lock(*a, "file:shop.py");
+
+    // A layout lock its agent forgot goes with the commit; it runs out by itself otherwise.
+    lock_layout(*a, "shop.py");
+    CHECK(lock_on(*a, "layout:shop.py").has_value());
+    commit(*a, "arranged");
+    CHECK(!lock_on(*a, "layout:shop.py"));
+    lock_layout(*a, "shop.py");
+    expire_lock(*a, "layout:shop.py");
+    CHECK(!lock_on(*a, "layout:shop.py") && move(*b, "shop.py:first", "shop.py:third").value("moved", false));
+
+    // Not a file, or not one split into blocks: no lock.
+    CHECK(throws([&] { lock_layout(*a, "nowhere.py"); }));
+    CHECK(layout_path("layout:pkg\\mod.py") == "pkg/mod.py");
+
+    // Its own time, set where the other lock times are.
+    write_file(a->hs_dir() / "config.toml", read_file(a->hs_dir() / "config.toml") + "\n[locks]\nlayout_seconds = 20\nretry_seconds = 8\n");
+    auto c = Repo::open(dir);
+    c->set_agent("c");
+    CHECK(c->config().lock_layout_seconds == 20 && coordination(*c)->lock_times().layout_seconds == 20);
+    json quick = lock_layout(*c, "shop.py");
+    CHECK(quick["expires_in_seconds"].get<long long>() > 15 && quick["expires_in_seconds"].get<long long>() <= 20);
+    IndexRow first = resolve_name(*c, "shop.py:first");
+    CHECK(lock_seconds_left(acquire_lock(*c, first.lineage, first.qname)) > 290);  // blocks keep theirs
+    auto d = Repo::open(dir);
+    d->set_agent("d");
+    CHECK(move(*d, "shop.py:first", "shop.py:third")["retest_in_seconds"] == 5);
+    try {
+      acquire_lock(*d, first.lineage, first.qname);
+      CHECK(false);
+    } catch (LockedError& e) {
+      CHECK(queue_for_lock(*d, first.lineage, first.qname, e.held).retest_in == 8);
+    }
+  }
+  fs::remove_all(dir);
+}
+
+TEST(layout_lock_through_the_tools) {
+  fs::path dir = temp_dir("layout_tools");
+  {
+    auto r = Repo::init(dir, "tools");
+    store_test_code(*r, "shop.py", "def first():\n    return 1\n\n\ndef second():\n    return 2\n");
+    commit(*r, "base");
+    McpServer mcp(*r);
+    r->set_agent("alice");
+    auto got = tool_call(mcp, "hs_lock", {{"names", {"layout:shop.py"}}});
+    CHECK(!got.error && got.value[0]["locked"] == "layout:shop.py" && got.value[0]["layout"].is_array());
+    std::string key = got.value[0]["key"];
+    auto locks = tool_call(mcp, "hs_locks", json::object());
+    CHECK(!locks.error && locks.text.find("layout:shop.py") != std::string::npos);
+
+    r->set_agent("bob");
+    auto blocked = tool_call(mcp, "hs_move", {{"blocks", {"second"}}, {"before", "first"}});
+    CHECK(!blocked.error && blocked.value["queued"] == true && blocked.value["moved"] == false);
+    CHECK(blocked.value["next"].get<std::string>().find("Then make the move again (with done") != std::string::npos);
+    auto asked = tool_call(mcp, "hs_lock", {{"names", {"layout:shop.py"}}});
+    CHECK(!asked.error && asked.value[0]["queued"] == true && asked.value[0]["locked_by"] == "alice");
+
+    r->set_agent("alice");
+    auto moved = tool_call(mcp, "hs_move", {{"blocks", {"second"}}, {"before", "first"}, {"key", key}});
+    CHECK(!moved.error && moved.value["moved"] == true && moved.value["layout_lock"]["held"] == true);
+    auto stale = tool_call(mcp, "hs_move", {{"blocks", {"first"}}, {"before", "second"}, {"key", "lk_old"}});
+    CHECK(stale.error && stale.says("not the key of the layout lock"));
+    auto done = tool_call(mcp, "hs_move", {{"blocks", {"first"}}, {"before", "second"}, {"key", key}, {"done", true}});
+    CHECK(!done.error && done.value["layout_lock"]["released"] == true);
+    // Released by hand, too.
+    r->set_agent("bob");
+    auto bobs = tool_call(mcp, "hs_lock", {{"names", {"layout:shop.py"}}});
+    CHECK(!bobs.error && bobs.value[0]["locked"] == "layout:shop.py");
+    auto freed = tool_call(mcp, "hs_unlock", {{"names", {"layout:shop.py"}}});
+    CHECK(!freed.error && freed.value[0]["was_locked"] == true && !lock_on(*r, "layout:shop.py"));
+    // The tools say so.
+    std::string tools = mcp.handle({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/list"}})["result"].dump();
+    CHECK(tools.find("layout:<path>") != std::string::npos && tools.find("Release your layout lock after this move") != std::string::npos);
   }
   fs::remove_all(dir);
 }

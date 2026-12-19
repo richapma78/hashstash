@@ -1,5 +1,8 @@
 #pragma once
-// Hard, leased locks on definitions (by lineage id) or fragments (by crumb id).
+// Hard, leased locks on definitions (by lineage id), fragments (by crumb id),
+// whole files ("file:<path>") and the order of a file's blocks
+// ("layout:<path>", ops/layout.h: a much shorter time, [locks] layout_seconds,
+// and its holder lets it go as soon as the order is right).
 // A lock blocks every other agent from changing the target until it is
 // released or its time is up. It lasts a fixed time from the moment it is
 // taken ([locks] minutes where the locks are kept: the hub's setting for the
@@ -22,10 +25,12 @@
 // is from an earlier hold, or the text changed meanwhile - is refused with a
 // WriteRefused that tells the agent what to do next: lock again, take the text
 // as it is then, and merge its change into it. An agent that finds a lock
-// taken is queued for it and told how long to wait (queue_for_lock); it waits
-// by running "hs delay --retest-in <seconds>", which returns when the time is
-// up, or sooner once the lock is handed to the agent - the delay takes it for
-// the agent then, so its turn can't pass while it waits - and then tries again.
+// taken is queued for it and told when to look again (queue_for_lock): soon
+// and then at growing intervals when it is next in line, when the lock in the
+// way has run its time when it is further back. It waits by running
+// "hs delay --retest-in <seconds>", which returns when the time is up, or
+// sooner once the lock is handed to the agent - the delay takes it for the
+// agent then, so its turn can't pass while it waits - and then tries again.
 #include <nlohmann/json.hpp>
 
 #include <optional>
@@ -33,9 +38,18 @@
 #include <string>
 #include <vector>
 
+#include "ops/coord.h"
 #include "ops/repo.h"
 
 namespace hs {
+
+// [locks] of a project's settings, as the times of where its locks are kept.
+inline LockTimes lock_times_of(const Config& c) {
+  LockTimes t;
+  t.minutes = c.lock_minutes, t.claim_seconds = c.lock_claim_seconds;
+  t.layout_seconds = c.lock_layout_seconds, t.retry_seconds = c.lock_retry_seconds;
+  return t;
+}
 
 struct LockInfo {
   std::string target;  // lineage id or fragment id
@@ -109,6 +123,9 @@ inline constexpr const char* kReleaseOnPush = "(push)";
 // access key on a hub with keys).
 std::string lock_key(const LockInfo& l);
 long long lock_seconds_left(const LockInfo& l);  // 0 once it has run out
+// What a lock is called to an agent, and what it gives hs lock / hs_lock to
+// name it: "layout:<file>" and "file:<path>" for those, else the definition's name.
+std::string lock_shown(const std::string& target, const std::string& name);
 
 // What the holder is told when it gets a lock: how long it lasts, that the
 // time is fixed, that the change must be made and written within it, and who
@@ -139,7 +156,7 @@ LockTurn lock_turn(Repo& repo, const std::string& target, const std::string& nam
 // to get a key and text it can write with.
 struct WriteRefused : std::runtime_error {
   std::string reason;          // locked | not_locked | stale_key | original_changed
-  long long wait_seconds = 0;  // locked: what is left on the other agent's lock
+  long long wait_seconds = 0;  // locked: how soon to look again (the first step of the queue's schedule)
   WriteRefused(std::string reason, long long wait_seconds, const std::string& message);
 };
 
@@ -155,9 +172,11 @@ struct LockWait {
   long long request = 0;           // its place in the queue: the lock request's id
   int position = 1;                // 1 = next to get the lock
   int ahead = 0;                   // requests in front of it
+  int tries = 0;                   // next in line: times it has asked behind this same hold (1 = the first)
   long long held_seconds_left = 0; // on the lock in the way
   long long estimate_seconds = 0;  // held_seconds_left + one lock period for each request ahead
-  long long retest_in = 0;         // how long to wait before trying again
+  long long retest_in = 0;         // how long to wait before trying again (see below)
+  long long told = 0;              // what the schedule gave, before the longest single delay capped it
   long long claim_seconds = 0;     // how long it has to take the lock once it is handed over
   bool watches = false;            // the delay looks at the lock, and takes it when it is handed over
   std::string command;             // delay_command(repo, retest_in, what it waits for)
@@ -166,13 +185,23 @@ struct LockWait {
   nlohmann::json to_json() const;
 };
 // Queues the current agent for the lock on target (asking again keeps its
-// place) and works out how long to wait at most: what is left on the lock in
-// the way - a lock is never extended - plus one lock period for every request
-// in front (and the time each of them has to take it). One delay is never
-// longer than [locks] max_delay seconds (default 240: a shell tool call does
-// not run much longer); the agent tries again and is given the rest. A lock
-// handed to the agent must be taken (claim_seconds) or it passes on: a delay
-// that watches the lock takes it; one that can't is kept to half that time.
+// place) and says when to look again. That is not the whole of what is left on
+// the lock in the way, since a holder lets go when its change is in:
+//   next in line   after [locks] retry_seconds (30; a quarter of the window
+//                  for a layout lock), then twice as long each time it asks
+//                  again while the same hold is in its way - 30 s, 1 min,
+//                  2 min ... - and never past the end of that lock
+//   further back   when the lock in the way has run its time, plus a few
+//                  seconds picked at random, so waiting agents do not all ask
+//                  at the same moment
+// The count is kept where the locks are (Coordination::wait_for_lock). Also
+// worked out: the longest the wait can be in all - what is left on the lock, a
+// lock is never extended, plus one lock period for every request in front and
+// the time each has to take it. One delay is never longer than [locks]
+// max_delay seconds (default 240: a shell tool call does not run much longer);
+// the agent tries again and is given the rest. A lock handed to the agent
+// waits for it until the moment it was told to look again, and claim_seconds
+// at least; after that it passes on. A delay that watches the lock takes it.
 // Throws if the lock was released meanwhile: take it instead.
 LockWait queue_for_lock(Repo& repo, const std::string& target, const std::string& name, const LockInfo& held);
 

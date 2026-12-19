@@ -41,6 +41,8 @@ max_lines  = 0    # refuse longer definitions (0 = never refuse)
 minutes = 5       # how long a lock lasts once taken: a fixed time, never renewed. With a hub, the hub's setting for the project is the one that counts
 # max_delay = 240 # seconds: the longest single "hs delay" a waiting agent is told to run
 # claim_seconds = 120 # a lock handed to a queued agent passes on unless the agent takes it within this time
+layout_seconds = 60 # how long a lock on the order of a file's blocks lasts (hs lock layout:<file>, hs move). Release it when the order is right
+# retry_seconds = 30 # how soon the agent next in line for a lock looks again: this, then twice as long each time it asks, never past the end of the lock
 
 [tests]
 require = "warn"  # every function/method needs linked test cases: off | warn | block
@@ -178,6 +180,8 @@ Config Repo::parse_config(const std::string& text) {
     else if (key == "locks.minutes") num(config_.lock_minutes);
     else if (key == "locks.max_delay") num(config_.lock_max_delay);
     else if (key == "locks.claim_seconds") num(config_.lock_claim_seconds);
+    else if (key == "locks.layout_seconds") num(config_.lock_layout_seconds);
+    else if (key == "locks.retry_seconds") num(config_.lock_retry_seconds);
     else if (key == "tests.require") config_.tests_require = unquote(val);
     else if (key == "work.requests") config_.requests_on_commit = unquote(val);
     else if (key == "tests.python") config_.test_command_python = unquote(val);

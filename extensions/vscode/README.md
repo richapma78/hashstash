@@ -13,7 +13,7 @@ Browse and edit code directly in a local Hashstash store, with read-only browsin
 
 ## Arranging a file
 
-A file is a list of rows: its definitions and the texts between them. **Hashstash: Show File Layout** lists them in order; pick a row to go to it or to move it up, down, before or after another row. **Move Block Up** and **Move Block Down** move the region under the cursor. A move writes only where a block stands, never its text, so it needs no checkout.
+A file is a list of rows: its definitions and the texts between them. **Hashstash: Show File Layout** lists them in order; pick a row to go to it or to move it up, down, before or after another row. **Move Block Up** and **Move Block Down** move the region under the cursor. A move writes only where a block stands, never its text, so it needs no checkout. Each move is made under the file's short layout lock, which the store takes and releases by itself; while another agent is arranging the same file nothing moves, and a message says who holds the layout and when to try again.
 
 ## Help, versions and the file manager
 

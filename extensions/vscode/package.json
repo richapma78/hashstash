@@ -2,7 +2,7 @@
   "name": "hashstash-store",
   "displayName": "Hashstash",
   "description": "Browse, edit, compare and coordinate stored code directly in Hashstash.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "hashstash",
   "license": "SEE LICENSE IN LICENSE",
   "engines": {

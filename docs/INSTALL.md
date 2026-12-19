@@ -176,7 +176,7 @@ clients/
   hs-macos-universal            hs-macos-universal.json
   hshub-macos-universal         hshub-macos-universal.json
   hs-linux-x64                  hs-linux-x64.json
-  hashstash-0.2.0-macos-universal.pkg
+  hashstash-0.2.1-macos-universal.pkg
 ```
 
 Each program is named `<program>-<platform>` (`windows-x64`, `macos-arm64`,

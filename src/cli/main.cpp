@@ -63,7 +63,7 @@ const std::vector<std::string> kValueOpts = {"--as", "--prefix", "--out", "--at"
                                              "--title", "--priority", "--link", "--need", "--test-file",
                                              "--test-code", "--reason", "--resolves", "--wait", "--scope",
                                              "--hours", "--retest-in", "--for", "--lock", "--agent", "--project",
-                                             "--wait-ms", "--discovery-port", "--path", "--confirm", "--hub", "--export"};
+                                             "--wait-ms", "--discovery-port", "--path", "--confirm", "--hub", "--export", "--key"};
 
 Args parse(int argc, char** argv) {
   Args a;
@@ -114,6 +114,7 @@ int cmd_delay(const Args& a) {
       repo = Repo::open(a.has("--project") ? from_utf8(a.get("--project")) : fs::current_path());
       if (a.has("--agent")) repo->set_agent(a.get("--agent"));
       if (starts_with(lock, "file:")) target = lock, name = lock.substr(5);
+      else if (is_layout_lock(lock)) target = layout_lock_target(layout_path(lock)), name = layout_lock_name(layout_path(lock));
       else {
         IndexRow row = resolve_name(*repo, lock);
         target = row.lineage, name = row.qname;
@@ -892,6 +893,30 @@ int cmd_lock(Repo& repo, const Args& a, bool lock) {
   json taken = json::array();
   std::string terms;
   for (size_t i = 1; i < a.pos.size(); ++i) {
+    if (is_layout_lock(a.pos[i])) {
+      // The order of a file's blocks (ops/layout.h).
+      std::string file = layout_path(a.pos[i]), target = layout_lock_target(file);
+      if (!lock) {
+        bool ok = release_lock(repo, target, a.has("--force"));
+        std::cout << (ok ? "Unlocked " : "Was not locked: ") << target << "\n";
+        continue;
+      }
+      json j = lock_layout(repo, file);
+      if (j.value("queued", false)) {
+        if (g_json) return out_json(j), 5;
+        std::cout << j["next"].get<std::string>() << "\n";
+        return 5;
+      }
+      terms = j["next"].get<std::string>();
+      if (g_json) {
+        taken.push_back(j);
+        continue;
+      }
+      std::cout << "Locked " << target << " for " << j["expires_in_seconds"] << " seconds (until "
+                << j["until"].get<std::string>() << "). Key: " << j["key"].get<std::string>() << "\n"
+                << layout_text({{"file", file}, {"rows", j["layout"]}});
+      continue;
+    }
     IndexRow r = resolve_name(repo, a.pos[i]);
     if (lock) {
       LockInfo l;
@@ -920,12 +945,12 @@ int cmd_locks(Repo& repo, const Args&) {
   if (g_json) {
     json j = json::array();
     for (auto& l : locks)
-      j.push_back({{"name", l.name}, {"holder", l.holder}, {"work", l.work}, {"until", format_time(l.expires)},
+      j.push_back({{"name", lock_shown(l.target, l.name)}, {"holder", l.holder}, {"work", l.work}, {"until", format_time(l.expires)},
                    {"expires_in_seconds", lock_seconds_left(l)}, {"waiting", l.waiting}});
     return out_json(j), 0;
   }
   for (auto& l : locks)
-    std::cout << l.name << "  " << l.holder << (l.work.empty() ? "" : " for " + l.work) << "  until "
+    std::cout << lock_shown(l.target, l.name) << "  " << l.holder << (l.work.empty() ? "" : " for " + l.work) << "  until "
               << format_time(l.expires) << " (" << lock_seconds_left(l) << " seconds left"
               << (l.waiting ? ", " + std::to_string(l.waiting) + " waiting" : "") << ")\n";
   if (locks.empty()) std::cout << "No locks.\n";
@@ -1229,7 +1254,7 @@ int cmd_layout(Repo& repo, const Args& a) {
 }
 
 int cmd_move(Repo& repo, const Args& a) {
-  need(a, 2, "move <block>... --before <block> | --after <block> | --up[=n] | --down[=n]");
+  need(a, 2, "move <block>... --before <block> | --after <block> | --up[=n] | --down[=n] [--key <key>] [--done]");
   LayoutMove m;
   m.blocks.assign(a.pos.begin() + 1, a.pos.end());
   m.before = a.get("--before");
@@ -1237,18 +1262,31 @@ int cmd_move(Repo& repo, const Args& a) {
   auto count = [&](const char* k) { return a.has(k) ? std::max(1, std::atoi(a.get(k).c_str())) : 0; };
   m.up = count("--up");
   m.down = count("--down");
-  json j = move_blocks(repo, {m}, a.get("-m"));
+  json j = move_blocks(repo, {m}, a.get("-m"), MoveLock{a.get("--key"), a.has("--done")});
+  // Another agent holds the layout of the file: queued, nothing moved (exit 5, as for a lock).
+  bool queued = j.value("queued", false);
   if (g_json) {
     out_json(j);
-    return 0;
+    return queued ? 5 : 0;
   }
+  if (queued) {
+    std::cout << j["next"].get<std::string>() << "\n";
+    return 5;
+  }
+  auto lock_note = [&] {
+    if (!j.contains("layout_lock")) return;
+    for (auto& l : j["layout_lock"].is_array() ? j["layout_lock"] : json::array({j["layout_lock"]}))
+      if (l.value("held", false) || (a.has("--done") && l.value("released", false))) std::cout << l.value("note", "") << "\n";
+  };
   if (!j.value("moved", false)) {
+    lock_note();
     std::cout << "Nothing moved: " << j.value("note", "") << "\n";
     return 0;
   }
   std::cout << "Moved in " << j["file"].get<std::string>() << " (history @" << j.value("step", 0LL) << ")\n";
   for (auto& r : j["renamed"])
     std::cout << "  " << r["from"].get<std::string>() << " is now " << r["to"].get<std::string>() << "\n";
+  lock_note();
   return 0;
 }
 

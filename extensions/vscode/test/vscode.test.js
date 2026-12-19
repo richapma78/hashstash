@@ -55,7 +55,7 @@ async function run() {
     const commands=await vscode.commands.getCommands(true);
     for(const name of ['showLayout','moveUp','moveDown','browse','openHelp','checkUpdate'])
       assert.ok(commands.includes('hashstash.'+name),'command hashstash.'+name+' is registered');
-    assert.equal(extension.packageJSON.version,'0.2.0');
+    assert.equal(extension.packageJSON.version,'0.2.1');
     // The store as a folder: served read-only on this machine (nothing is opened in the test).
     const shown=await api.browse(false);
     try {

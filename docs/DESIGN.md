@@ -514,28 +514,67 @@ so they follow renames, roll back with history and sync with pushes.
   key is the key of a lock the caller holds on the target now (asked of the hub when
   there is one, not of the local copy) and the original is the stored text (compared
   without regard to line endings, common indentation, and blank lines at the ends).
-* The refusal says what to do. Another agent holds it: wait with `hs delay` for the
-  time left on that lock, then lock again. The lock ran out or the key is from an
+* The refusal says what to do. Another agent holds it: lock again, which queues the
+  agent and says when to look next (below). The lock ran out or the key is from an
   earlier hold: lock again. The text changed: lock again to fetch it, find out what
   changed and why, merge, and write the merged version. The writer never puts its
   old version over newer text.
 * **Waiting.** An agent that finds a lock taken is queued for it (one lock request
   per agent and target; asking again keeps the place) and told its position, the
   longest it can wait (what is left on the lock, which is never extended, plus one
-  window and claim time for each request ahead), and the command `hs delay
-  --retest-in <seconds> --lock <name> --agent <agent> --project <store>`. The delay
-  returns when the time is up, or sooner once the lock is handed to the agent or
-  free. One delay is at most `[locks] max_delay` seconds (default 240, since a shell
-  tool call does not run much longer); the agent keeps its place and is given the
-  rest when it tries again.
+  window and claim time for each request ahead), when to look again, and the
+  command `hs delay --retest-in <seconds> --lock <name> --agent <agent> --project
+  <store>`. The delay returns when the time is up, or sooner once the lock is
+  handed to the agent or free. One delay is at most `[locks] max_delay` seconds
+  (default 240, since a shell tool call does not run much longer); the agent keeps
+  its place and is given the rest when it tries again.
+* **When to look again.** Not when the lock ends: a holder lets go as soon as its
+  change is in. The agent **next in line** looks again after `[locks]
+  retry_seconds` (default 30), and each time it asks again while the same hold is
+  still in its way and it is still next, after twice as long (30 s, 1 min, 2 min
+  ...), never past the end of the lock. An agent **further back** cannot be reached
+  before those ahead have had their turn: it looks again when the lock in the way
+  has run its time, plus 1 to 30 seconds picked at random (a tenth of the lock's
+  window at most), so that waiting agents do not all ask at the same moment. The
+  count is kept where the locks are (`Coordination::wait_for_lock`, table
+  `lock_wait`), per request and per hold: a lock that changes hands starts it again.
 * **Handing over.** A lock handed to a queued agent is an offer, not yet taken: its
   window starts when the agent takes it. A running `hs delay` that watches the lock
   takes it for the agent the moment it is handed over, so an agent that is waiting
-  cannot lose its turn. Otherwise the agent has `[locks] claim_seconds` (default
-  120) to lock it; if it does not, the lock passes to the next in the queue, so an
+  cannot lose its turn. Otherwise the offer waits for the agent until the moment it
+  was told to look again plus 30 seconds, and `[locks] claim_seconds` (default 120)
+  at least, so an agent that follows its instruction never loses its turn; if it
+  does not take the lock by then, the lock passes to the next in the queue, so an
   agent that queued and went away does not hold the others up. A holder whose lock
   ran out locks again from the back of the queue and merges into the text as it is
   then.
+
+### The layout lock
+
+The order of a file's blocks is locked apart from the blocks, per file: target
+`layout:<path>`, name `<path>#layout`. The name puts it under the file, so the
+rule that keeps overlapping regions apart makes it and a lock on the whole file
+(`file:<path>`, name `<path>`) exclude each other, while locks on the file's
+definitions (`<path>:name`) and it do not meet: content and position are stored
+apart (`wblock` and `wplace`), and are locked apart.
+
+* It is a lock like the others: taken with `hs lock layout:<file>` / `hs_lock`,
+  which gives its key and the layout as it is; queued for; handed on; kept on the
+  hub when the project has one. Nothing new is stored for it.
+* Its window is its own: `[locks] layout_seconds` (default 60), set beside
+  `minutes`. The agent next in line behind one looks again after a quarter of that
+  window (5 seconds at least), then twice as long each time.
+* Its holder releases it by hand the moment the order is right: `hs unlock
+  layout:<file>` (`hs_unlock`), or `--done` (`done: true`) on the last move. It is
+  never kept for a push; a commit releases one its agent forgot.
+* Every move is made under it. An agent that holds it (or holds the whole file)
+  moves as often as it likes; a key given with a move must be the key of that
+  hold, so moves planned under a lock that ran out are refused. An agent that does
+  not hold it gets it for the one call: taken, moved, released. While another
+  agent holds it the mover is queued and nothing moves.
+* With a hub and separate clones the lock keeps two agents from arranging a file
+  at the same time; the new order itself reaches the others with the push, as any
+  change does.
 
 ### Work items, requests and events
 

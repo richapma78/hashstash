@@ -100,10 +100,44 @@ struct RequestFilter {
 
 // How long locks last where they are kept. minutes: the window of a lock,
 // from the moment it is taken. claim_seconds: how long a queued agent has to
-// take a lock handed to it.
+// take a lock handed to it. layout_seconds: the window of a lock on the order
+// of a file's blocks (layout_lock_target): rearranging takes moments, so it is
+// much shorter. retry_seconds: how soon the agent first in line for a lock is
+// told to look again (see Coordination::wait_for_lock).
 struct LockTimes {
   int minutes = 5;
   int claim_seconds = 120;
+  int layout_seconds = 60;
+  int retry_seconds = 30;
+  // The window of a lock on target, in seconds.
+  long long window(const std::string& target) const;
+  // The first check-back of the agent next in line behind a lock on target.
+  long long first_retry(const std::string& target) const;
+};
+
+// The lock on the order of the blocks of one file: who may move them
+// (ops/layout.h). It is a lock like any other - taken, queued for, released,
+// handed on - on a target of its own, with a window of its own. Its name puts
+// it under the file, so it and a lock on the whole file (target "file:<path>",
+// name "<path>") exclude each other, while locks on the file's definitions
+// ("<path>:name") and it do not: content and position are kept apart.
+inline constexpr const char* kLayoutLock = "layout:";
+inline bool is_layout_lock(const std::string& target) { return target.rfind(kLayoutLock, 0) == 0; }
+inline std::string layout_lock_target(const std::string& file) { return kLayoutLock + file; }
+inline std::string layout_lock_name(const std::string& file) { return file + "#layout"; }
+inline std::string layout_lock_file(const std::string& target) { return is_layout_lock(target) ? target.substr(7) : ""; }
+
+// What an agent that found a lock in its way is told by where the locks are
+// kept (Coordination::wait_for_lock).
+struct LockQueue {
+  Request request;         // its place in the queue: asking again keeps it
+  int ahead = 0;           // requests in front of it
+  int tries = 0;           // times it has asked, as the next in line, behind this same hold (1: the first)
+  LockRec held;            // the lock in its way, as it is now
+  LockTimes times;
+  long long retest_in = 0; // seconds until it should look again
+  nlohmann::json to_json() const;
+  static LockQueue from_json(const nlohmann::json& j);
 };
 
 class Coordination {
@@ -127,6 +161,25 @@ class Coordination {
   // The holder's locks become exactly keep (used when a push carries locks).
   virtual void sync_locks(const std::string& holder, const std::vector<LockRec>& keep) = 0;
   virtual LockTimes lock_times() = 0;
+
+  // Queues r.requester for the lock on r.target (add_request with kind lock)
+  // and says when to look again. Waiting agents are not told to sit out the
+  // whole lock, and not all told the same moment:
+  //   next in line   the holder is expected to let go as soon as its change
+  //                  is in, so it looks again soon: after retry_seconds, and
+  //                  each time it asks again while the same hold is still in
+  //                  its way and it is still next, after twice as long (30 s,
+  //                  1 min, 2 min ...), never past the end of the lock.
+  //   further back   nothing reaches it before those ahead have had their
+  //                  turn: it looks again when the lock in the way has run its
+  //                  time, plus a few seconds picked at random so that waiting
+  //                  agents do not all ask at once.
+  // A lock handed to an agent waits for it at least until the moment it was
+  // told to look again (and the claim time, if that is later), so following
+  // the instruction never loses a turn. Throws when nothing is in the way.
+  // The default is for a home that keeps no count: add_request, and the first
+  // step every time.
+  virtual LockQueue wait_for_lock(const Request& r);
 
   virtual WorkItem put_work(const WorkItem& w) = 0;  // create, or update the given fields
   virtual std::optional<WorkItem> work(const std::string& id) = 0;
@@ -169,6 +222,7 @@ class Coordination {
 // lock_minutes: how long a lock lasts once taken. claim_seconds: how long a
 // queued requester has to take a lock handed to it.
 std::unique_ptr<Coordination> sql_coordination(Store& s, int lock_minutes = 5, int claim_seconds = 120);
+std::unique_ptr<Coordination> sql_coordination(Store& s, const LockTimes& times);
 // The same, with the times asked for whenever they are needed: a hub reads
 // them from the project's settings, which can change while it runs.
 std::unique_ptr<Coordination> sql_coordination(Store& s, std::function<LockTimes()> times);
@@ -178,5 +232,11 @@ std::unique_ptr<Coordination> hub_coordination(HubTransport& t, std::unique_ptr<
 nlohmann::json coord_dispatch(Coordination& c, const nlohmann::json& req);
 
 int default_priority(const std::string& kind);
+
+// The schedule of wait_for_lock: seconds until an agent with this many
+// requests ahead, asking for the tries-th time, looks again at the lock in its
+// way. jitter is the random part given to those further back.
+long long lock_retest_seconds(const LockTimes& t, const LockRec& held, int ahead, int tries, long long jitter);
+long long lock_retest_jitter(const LockTimes& t, const LockRec& held);  // 1 .. a tenth of the lock's window (5 to 30)
 
 }  // namespace hs

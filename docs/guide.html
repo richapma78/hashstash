@@ -183,7 +183,7 @@ Not verified yet: run hs verify before pushing.</span></pre>
 <ul>
   <li><code>hs new calc/ops.py</code> opens a section for a new top-level function. <code>hs new calc/ops.py:Calculator --after apply</code> adds a method after <code>apply</code>.</li>
   <li><code>hs rm calc/ops.py:Calculator.clear</code> deletes a definition.</li>
-  <li><code>hs layout calc/ops.py</code> lists the file's rows in order: its definitions and the texts between them. <code>hs move calc/ops.py:mul --before calc/ops.py:add</code> moves a block; only where it stands is written, so it needs no lock.</li>
+  <li><code>hs layout calc/ops.py</code> lists the file's rows in order: its definitions and the texts between them. <code>hs move calc/ops.py:mul --before calc/ops.py:add</code> moves a block; only where it stands is written, so it needs no lock on the block. Moves are made under the file's short layout lock: one move takes it and lets it go by itself; for several, <code>hs lock layout:calc/ops.py</code> first and add <code>--done</code> to the last move.</li>
   <li>Renaming is just an edit: change <code>def mul</code> to <code>def times</code>. The lineage stays the same, so tests, notes and history follow the function.</li>
 </ul>
 <div class="note">The <code>base=</code> hash records which version you started from. If someone else changed the function in the meantime,

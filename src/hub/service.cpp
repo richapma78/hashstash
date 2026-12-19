@@ -130,7 +130,8 @@ std::map<std::string, std::string> lineage_names(ObjectSource& p,const Hash& ns_
 // Operations that change something, and coordination calls that do.
 const std::set<std::string> kWriteOps = {"push", "put_objects", "put_reviews", "lock", "unlock"};
 const std::set<std::string> kWriteCoord = {"acquire", "release", "sync_locks", "renew", "put_work",
-                                           "add_request", "update_request", "subscribe", "unsubscribe"};
+                                           "add_request", "wait_for_lock", "update_request", "subscribe",
+                                           "unsubscribe"};
 
 void need_scope(const Principal& who, const std::string& name) {
   if (who.is_worker() && !Access::in_scope(who.scope, name))
@@ -162,7 +163,7 @@ json bind_identity(const std::string& op, json req, const Principal& who) {
     } else if (m == "put_work") {
       if (req["work"].value("id", "") != w) throw std::runtime_error("your key is for work item " + w + " only");
       req["work"]["owner"] = w;
-    } else if (m == "add_request") {
+    } else if (m == "add_request" || m == "wait_for_lock") {
       req["request"]["requester"] = w, req["request"]["requester_work"] = w;
     } else if (m == "update_request") {
       req["actor"] = w;
