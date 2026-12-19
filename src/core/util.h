@@ -30,6 +30,10 @@ RunResult run_command(const fs::path& dir, const std::string& command);
 // low_priority: it and what it starts run when the machine has nothing else
 // to do (idle CPU priority; the program may lower its disk priority itself).
 RunResult run_program(const fs::path& dir, const std::vector<std::string>& argv, bool low_priority = false);
+// Starts a program that keeps running after this one ends: no console window,
+// none of this process's open files, its output discarded (or appended to
+// log, when given). Returns false if it could not be started.
+bool spawn_detached(const std::vector<std::string>& argv, const fs::path& log = fs::path());
 // Lowers this process's CPU, disk and memory priority for background work.
 void lower_own_priority();
 std::string shell_quote(const std::string& s);

@@ -2,6 +2,9 @@
 const {spawn} = require('node:child_process');
 const readline = require('node:readline');
 const {randomUUID} = require('node:crypto');
+const nodePath = require('node:path');
+const nodeFs = require('node:fs');
+const VERSION = require('../package.json').version;
 function safeError(value) {
   return String(value).replace(/(Bearer\s+)[^\s",]+/gi,'$1<redacted>')
     .replace(/((?:token|password|secret|api[_-]?key|authorization)\s*[=:]\s*)[^\s&",]+/gi,'$1<redacted>')
@@ -32,7 +35,7 @@ class LocalClient {
       else p.resolve(message.result);
     });
     this.ready=this.request('initialize',{protocolVersion:'2025-06-18',capabilities:{},
-      clientInfo:{name:options.name||'hashstash-vscode',version:'0.1.0'}});
+      clientInfo:{name:options.name||'hashstash-vscode',version:VERSION}});
     this.ready.catch(()=>{});
   }
   fail(error) {
@@ -100,4 +103,44 @@ function foldingRegions(document) {
   return document.regions.map(r=>({start:r.start_line,end:r.end_line-(r.end_character===0?1:0)}))
     .filter(r=>r.end>r.start && !seen.has(r.start) && seen.add(r.start));
 }
-module.exports={LocalClient,HttpClient,decode,regionText,foldingRegions,safeError,tracedCall};
+// The hs program to run. A path that was set is used as it is. The plain default "hs" is looked
+// for on the PATH and then where the installers put it, because an editor started from the
+// macOS Dock or a desktop shortcut does not always have the PATH a terminal has.
+function findExecutable(configured,env=process.env,platform=process.platform,exists=nodeFs.existsSync) {
+  if(configured&&configured!=='hs')return configured;
+  const windows=platform==='win32',p=windows?nodePath.win32:nodePath.posix,name=windows?'hs.exe':'hs';
+  const folders=String(env.PATH||env.Path||'').split(windows?';':':').filter(Boolean);
+  if(windows){if(env.LOCALAPPDATA)folders.push(p.join(env.LOCALAPPDATA,'Programs','hashstash','bin'));}
+  else{folders.push('/opt/hashstash/bin');if(env.HOME)folders.push(p.join(env.HOME,'opt','hashstash','bin'));}
+  for(const folder of folders){const file=p.join(folder,name);try{if(exists(file))return file;}catch{}}
+  return 'hs';
+}
+// A file's rows (hs_layout) as lines to pick from: indented as they are nested, with what each is.
+function layoutItems(layout) {
+  return (layout.rows||[]).map((row,index)=>{
+    const text=row.type==='definition'?(row.kind||'definition')+' '+(row.name||row.block):(row.preview||'(text)');
+    const facts=[row.type==='definition'?'':'text',row.lines?row.lines+(row.lines===1?' line':' lines'):'',
+      row.holds?row.holds+' inside':''].filter(Boolean).join(' · ');
+    return {index,block:row.block,type:row.type,depth:row.depth||0,name:row.name||'',
+      label:'  '.repeat(row.depth||0)+text,description:facts};
+  });
+}
+// What to tell someone who asked whether a newer client is on the hub. Nothing is ever installed
+// from here: when there is one, the answer carries the command that installs it.
+function updateSummary(version,update) {
+  const mine='hs '+(version?.version||'?')+(version?.build?' (build '+version.build+')':'');
+  if(!update)return {message:mine,command:''};
+  if(update.update_available) {
+    const latest=update.latest||{};
+    return {message:mine+'. The hub hands out a newer client: '+(latest.version||'?')+
+      (latest.build?' (build '+latest.build+')':'')+'. Nothing is updated by itself: run the install command to take it.',
+      command:update.how||''};
+  }
+  return {message:mine+'. No update: '+(update.note||'the hub has nothing newer.'),command:''};
+}
+// "http://host:7420/project" or ".../mcp/project" -> "http://host:7420"
+function hubBase(address) {
+  try{const u=new URL(address);return u.protocol==='http:'||u.protocol==='https:'?u.origin:'';}catch{return '';}
+}
+module.exports={LocalClient,HttpClient,decode,regionText,foldingRegions,safeError,tracedCall,
+  findExecutable,layoutItems,updateSummary,hubBase,VERSION};

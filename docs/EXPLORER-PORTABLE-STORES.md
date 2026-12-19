@@ -4,6 +4,24 @@ Status: implementation backlog for the Hashstash project agent. Captured from us
 
 Implementation work item: HS-EXPLORER-PORTABLE-1. Start with an Explorer navigation/breadcrumb feasibility prototype, then implement store recognition and editor routing in reviewed increments. Portable-store backend architecture remains a design decision, not a requirement to split the existing database immediately.
 
+## Where this stands (2026-12-19)
+
+Built, and described for users in [EXPLORER.md](EXPLORER.md):
+
+- **Browsing a store as a folder** in Windows Explorer and the macOS Finder: `hs browse`, a read-only WebDAV view served to the machine itself. Nested folders, opening files in their usual applications, search, copy out, Back/Forward all work as for any folder.
+- **A store extension**: `.hashstash`. `hs browse --export <file>` writes a whole store as one such file through a consistent database copy (not a raw copy of a live file, no sidecar files, no locks carried), and `hs browse <file>` opens it. `hs browse --link` writes a small pointer file beside a project's `.hs`.
+- **Recognition**: a file is opened read-only and checked for the store format; an unrelated database, or a file that is not a store, is refused without being modified. `store.db` files remain usable directly.
+- **Double-click entry**: `hs browse --register` (Windows, per user) and `tools/macos/register-browser.sh` (macOS).
+- **No exports while browsing**: nothing is rendered to disk; files are generated as they are read.
+- **No cloned editing authority**: the view refuses every write, and an exported copy carries no locks. Editing goes through the hub's locks (the command line, the MCP tools, the VS Code extension).
+
+Not built, and still open:
+
+- **Breadcrumbs inside the store file's own location** (`... > Boneyard.hashstash > godot > modules`), with the leading ellipsis returning to the containing folder. That needs a Windows shell namespace extension (and a Finder extension on macOS): a signed component loaded into Explorer. The view here opens as a network folder instead, so the breadcrumb reads `127.0.0.1@<port> > <project> > ...`.
+- **Routing a double-clicked internal file into an editor addon that edits through hashstash.** Files open in their usual application, read-only. Editing a block from the editor is done from the VS Code extension's own view of the store.
+- **Detached editing and reconciliation** of a carried copy (independent history, compare base/returned/current). A carried copy is for reading.
+- **Per-document containers.** Not selected; the store stays one file per project.
+
 ## Explorer entry and breadcrumbs
 
 The primary entry is the actual store file in its normal filesystem location. Double-clicking a recognized Hashstash store enters its virtual folder/file hierarchy, like opening a ZIP archive. A separate Hashstash navigation root may be a convenience, but must not be required.

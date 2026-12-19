@@ -154,7 +154,7 @@ nlohmann::json publish(Repo& repo, const std::string& branch_in) {
     fs::path rel=from_utf8(path);
     if(rel.is_absolute()||path.find('\\')!=std::string::npos)
       throw std::runtime_error("unsafe export path");
-    for(auto& part:rel)if(part==".."||part==".git"||part==".hs")
+    for(const auto& part:rel)if(part==".."||part==".git"||part==".hs")
       throw std::runtime_error("unsafe export path");
     if(read_file(dir/rel)!=render_entry(s,e))
       throw std::runtime_error("export differs from stored bytes: "+path);

@@ -2,7 +2,7 @@
   "name": "hashstash-store",
   "displayName": "Hashstash",
   "description": "Browse, edit, compare and coordinate stored code directly in Hashstash.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "hashstash",
   "license": "SEE LICENSE IN LICENSE",
   "engines": {
@@ -79,6 +79,30 @@
       {
         "command": "hashstash.showLogs",
         "title": "Hashstash: Show Diagnostics"
+      },
+      {
+        "command": "hashstash.showLayout",
+        "title": "Hashstash: Show File Layout"
+      },
+      {
+        "command": "hashstash.moveUp",
+        "title": "Hashstash: Move Block Up"
+      },
+      {
+        "command": "hashstash.moveDown",
+        "title": "Hashstash: Move Block Down"
+      },
+      {
+        "command": "hashstash.browse",
+        "title": "Hashstash: Browse Store in File Manager"
+      },
+      {
+        "command": "hashstash.openHelp",
+        "title": "Hashstash: Open Help"
+      },
+      {
+        "command": "hashstash.checkUpdate",
+        "title": "Hashstash: Check for Updates"
       }
     ],
     "views": {
@@ -105,7 +129,7 @@
         "hashstash.executable": {
           "type": "string",
           "default": "hs",
-          "description": "Path to the Hashstash client executable.",
+          "description": "Path to the Hashstash client executable. The default, \"hs\", is looked for on the PATH and then where the installers put it (/opt/hashstash/bin on macOS and Linux, %LOCALAPPDATA%\\Programs\\hashstash\\bin on Windows).",
           "scope": "machine-overridable"
         },
         "hashstash.refreshInterval": {
@@ -127,6 +151,18 @@
           "command": "hashstash.refresh",
           "when": "view == hashstash.files || view == hashstash.queue",
           "group": "navigation"
+        },
+        {
+          "command": "hashstash.browse",
+          "when": "view == hashstash.files"
+        },
+        {
+          "command": "hashstash.openHelp",
+          "when": "view == hashstash.files"
+        },
+        {
+          "command": "hashstash.checkUpdate",
+          "when": "view == hashstash.files"
         }
       ],
       "editor/context": [
@@ -139,13 +175,35 @@
           "command": "hashstash.compareRegion",
           "when": "resourceScheme == hashstash",
           "group": "hashstash"
+        },
+        {
+          "command": "hashstash.showLayout",
+          "when": "resourceScheme == hashstash",
+          "group": "hashstash"
+        },
+        {
+          "command": "hashstash.moveUp",
+          "when": "resourceScheme == hashstash",
+          "group": "hashstash"
+        },
+        {
+          "command": "hashstash.moveDown",
+          "when": "resourceScheme == hashstash",
+          "group": "hashstash"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "hashstash.showLayout",
+          "when": "view == hashstash.files && viewItem == hashstashFile"
         }
       ]
     }
   },
   "scripts": {
-    "test": "node --test test/client.test.js",
-    "test:store": "node --test test/store.test.js"
+    "test": "node --test test/client.test.js test/store.test.js",
+    "test:ui": "node test/run-ui.js",
+    "package": "npx @vscode/vsce package --no-dependencies"
   },
   "files": [
     "src/**",

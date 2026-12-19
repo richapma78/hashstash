@@ -17,9 +17,11 @@
 #define popen _popen
 #define pclose _pclose
 #else
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <cerrno>
 #endif
 
 #include "core/diagnostics.h"
@@ -148,6 +150,44 @@ RunResult run_program(const fs::path& dir, const std::vector<std::string>& argv,
   return r;
 }
 
+bool spawn_detached(const std::vector<std::string>& argv, const fs::path& log) {
+  if (argv.empty()) return false;
+  std::string line;
+  for (auto& a : argv) line += (line.empty() ? "" : " ") + quote_arg(a);
+  std::wstring cmd = widen(line);
+  SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
+  HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
+  HANDLE out = nul;
+  if (!log.empty())
+    out = CreateFileW(log.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (out == INVALID_HANDLE_VALUE) out = nul;
+  HANDLE pass[2] = {nul, out};
+  SIZE_T size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+  std::string room(size, '\0');
+  auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(room.data());
+  bool listed = InitializeProcThreadAttributeList(attrs, 1, 0, &size) &&
+                UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, pass, (out == nul ? 1 : 2) * sizeof(HANDLE), nullptr, nullptr);
+  STARTUPINFOEXW si{};
+  si.StartupInfo.cb = sizeof si;
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = nul;
+  si.StartupInfo.hStdOutput = out;
+  si.StartupInfo.hStdError = out;
+  si.lpAttributeList = listed ? attrs : nullptr;
+  PROCESS_INFORMATION pi{};
+  // No console of its own and not in this one's group: closing this window does not end it.
+  DWORD flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | (listed ? EXTENDED_STARTUPINFO_PRESENT : 0);
+  BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, flags, nullptr, nullptr, &si.StartupInfo, &pi);
+  if (listed) DeleteProcThreadAttributeList(attrs);
+  if (out != nul) CloseHandle(out);
+  CloseHandle(nul);
+  if (!ok) return false;
+  CloseHandle(pi.hProcess);
+  CloseHandle(pi.hThread);
+  return true;
+}
+
 void lower_own_priority() {
   // Idle CPU class first: what this process starts (git) inherits it. Then
   // background mode, which lowers this process's disk and memory priority too.
@@ -155,10 +195,80 @@ void lower_own_priority() {
   SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN);
 }
 #else
+namespace {
+// In a new process, between fork and exec: only what is safe there.
+[[noreturn]] void exec_child(const std::vector<char*>& args, const char* dir, int in, int out, bool low_priority) {
+  if (in >= 0) dup2(in, 0);
+  if (out >= 0) dup2(out, 1), dup2(out, 2);
+  // None of this process's other open files or sockets: a server this program
+  // outlives must not keep its port open through it.
+  long max_fd = sysconf(_SC_OPEN_MAX);
+  if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+  for (int fd = 3; fd < (int)max_fd; ++fd) close(fd);
+  if (dir && *dir && chdir(dir) != 0) _exit(126);
+  if (low_priority) setpriority(PRIO_PROCESS, 0, 19);
+  execvp(args[0], args.data());
+  _exit(127);
+}
+}  // namespace
+
 RunResult run_program(const fs::path& dir, const std::vector<std::string>& argv, bool low_priority) {
-  std::string command = low_priority ? "nice -n 19 " : "";
-  for (auto& a : argv) command += shell_quote(a) + " ";
-  return run_command(dir.empty() ? fs::current_path() : dir, command + "< /dev/null");
+  RunResult r;
+  if (argv.empty()) return r;
+  OperationLog audit({}, "process.run", {{"directory", to_generic(dir)}, {"program", argv[0]}});
+  std::vector<char*> args;
+  for (auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+  args.push_back(nullptr);
+  std::string cwd = dir.empty() ? std::string() : dir.string();
+  int fds[2];
+  if (pipe(fds) != 0) return r;
+  int nul = open("/dev/null", O_RDONLY);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(fds[0]), close(fds[1]);
+    if (nul >= 0) close(nul);
+    audit.error("could not start process");
+    return r;
+  }
+  if (pid == 0) exec_child(args, cwd.c_str(), nul, fds[1], low_priority);
+  close(fds[1]);
+  if (nul >= 0) close(nul);
+  char buf[4096];
+  ssize_t n;
+  while ((n = read(fds[0], buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR))
+    if (n > 0) r.output.append(buf, (size_t)n);
+  close(fds[0]);
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  r.code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  audit.annotate({{"exit_code", r.code}, {"output_bytes", r.output.size()}});
+  if (r.code != 0) audit.error("process returned a nonzero exit code");
+  return r;
+}
+
+bool spawn_detached(const std::vector<std::string>& argv, const fs::path& log) {
+  if (argv.empty()) return false;
+  std::vector<char*> args;
+  for (auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+  args.push_back(nullptr);
+  std::string log_path = log.empty() ? std::string("/dev/null") : log.string();
+  // Twice removed, in a session of its own: it belongs to no terminal and is
+  // not this program's child, so nothing waits for it and nothing ends it.
+  pid_t pid = fork();
+  if (pid < 0) return false;
+  if (pid == 0) {
+    setsid();
+    pid_t again = fork();
+    if (again != 0) _exit(again < 0 ? 1 : 0);
+    int in = open("/dev/null", O_RDONLY);
+    int out = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    exec_child(args, "", in, out, false);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 void lower_own_priority() {

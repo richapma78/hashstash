@@ -1,0 +1,239 @@
+#include "ops/usage.h"
+
+namespace hs {
+
+const char* hs_usage() {
+  return R"USAGE(hs - hashstash, version control for AI/SI agentic coding
+
+Project
+  hs init [name]                      create a project store (.hs/) here
+  hs migrate [--no-backup]            convert this project's store, made by an older hashstash, to
+                                      the current format: the project starts again from its current
+                                      state as a first commit (keeps a copy of the store as it was;
+                                      the commits and history of before are not carried over)
+  hs import <path> [--prefix dir]     bring in existing code: split, index, graph
+  hs render [--out dir] [--at ref] [--full]
+                                      generate source files (default out: ./out); only files
+                                      an update touched are regenerated (--full: all of them)
+  hs status                           uncommitted changes, locks, open edits
+
+Browse
+  hs ls [prefix]                      list definitions
+  hs view <name>                      show a definition's code
+  hs find <words>                     search names, signatures, docstrings
+  hs context <name>                   everything about a definition: code, notes,
+                                      context history, tests, callers, changes
+
+Edit (code lives in the store; edits happen in scratch files)
+  hs edit <name>...                   lock definitions and open them for editing; says how long
+                                      the locks last (store your edits within that time)
+  hs new <file>[:<Class>] [--after n] add a section for new code
+  hs update [-m reason]               store the edits from the scratch files: each is stored only
+                                      under the lock it was opened with (its key is in the section
+                                      header) and if the definition is still as it was opened
+  hs rm <name>                        delete a definition
+  hs rm --file <path>...              delete whole files (or every file under a folder)
+  hs layout <file>                    the file's rows in order: definitions, and the texts between
+                                      them (text:<id>)
+  hs move <block>... --before <block> | --after <block> | --up[=n] | --down[=n]  [-m reason]
+                                      move blocks within their file; only where they stand is
+                                      written, not their content, so no lock on them is needed.
+                                      Past the first or last row of a class a block leaves it
+
+Review and history
+  hs diff [name] [--from ref] [--to ref] [--stat]
+  hs commit -m "what changed and why" [name...] [--keep-locks] [--resolves ids]
+                                      commits what you wrote, never another agent's changes;
+                                      with names (definitions, or a file path) only those
+  hs log [name] [-n N]
+  hs history [-n N]                   lifecycle steps (import, update, commit, verify...)
+  hs rollback @<id>                   restore a step's state (the latest stays in history)
+  hs verify [name...] [--all] [-v]    check policy and run linked tests (one line per function)
+                                      on what your commit will take (the same names)
+  hs show [commit]                    a commit: per-function line diffs, test summary, reviews
+  hs review [commit] approve|changes|comment [-m text]
+                                      record your review (a person's, or an AI's under an agent)
+  hs reviews [-n N]                   review flags of recent commits
+  hs ui [--port 7421] [--no-open]     review pages and the help in the browser for this project
+
+In the file manager (a store opened like a folder; read-only, nothing is written to disk)
+  hs browse [path] [--at ref] [--no-open]
+                                      show a store in Explorer / Finder: path is a project folder
+                                      (default: here), a store.db, or a *.hashstash file. A small
+                                      server in the background serves it to this machine only; it
+                                      follows the store as it changes and stops when unused
+                                      (--idle=<minutes>, default 120)
+  hs browse --list | --stop [path] | --stop --all
+                                      what is being served; stop serving
+  hs browse --export <file.hashstash> a whole copy of this store in one file (no locks), to carry
+                                      or hand over; hs browse <file> opens it
+  hs browse --link                    write <project>.hashstash here: something to double-click
+  hs browse --register [--folders] | --unregister
+                                      Windows: open *.hashstash files with hs browse (--folders: also
+                                      "Browse hashstash store" in the menu of folders)
+
+Cleanup (deleting stored history, on the record)
+  hs cleanup [plan] [--path "*.npz,artifacts/**"] [--import-ignore] [--no-unreachable] [--sizes]
+                                      what would be deleted: old versions of matching files
+                                      and objects nothing retained refers to (reads only)
+  hs cleanup apply --confirm <token> -m "why" [same options] [--compact]
+                                      delete exactly what that plan listed; recorded with who
+                                      ran it, how that was established, when and why
+  hs deletions [-n N]                 who deleted what, when and why
+
+Tests (many per definition)
+  hs tests <name>                     linked tests and suite hash
+  hs tests link <name> <test>...      link test cases to a definition
+  hs tests unlink <name> <test>...
+  hs tests suggest <name>             tests that call it
+  hs tests autolink                   link suggested tests wherever none are linked
+  hs tests missing                    definitions with no tests
+  hs tests summary [prefix] [--problems]  results per function: "18/20 passed, 2 failed"
+
+Notes and context
+  hs note <name> <from>-<to> <text>   comment on a line region (kept beside the code)
+  hs note rm <name> <id>
+  hs why <name> <text> [--kind origin|design|change|note] [--source ref]
+
+Locks and work items (many agents on one codebase)
+  hs work start <id> --title "..." [--kind feature|bug|chore] [--priority N] [--link url]
+                                      what you are working on: locks and requests carry it
+  hs work [status] | list [--all] | done [id] | abandon [id]
+  hs lock <name>... | hs unlock <name>... [--force] | hs locks
+                                      lock prints each lock's key and how long it lasts. If someone
+                                      else holds it you are put in the queue for it and told how
+                                      long to wait and the delay to run (exit 5); with --need the
+                                      change is logged to the holder instead (exit 4). A lock lasts
+                                      a fixed time ([locks] minutes) and is never renewed: commit
+                                      before it runs out, or lock it again (from the back of the
+                                      queue, when others are waiting)
+  hs delay --retest-in <seconds> [--lock <name> [--agent <agent>] [--project <dir>]]
+                                      wait for a lock: returns when the time is up - or, given the
+                                      lock waited for, as soon as it is handed to you (it is taken
+                                      for you then) or free - and says to try again immediately
+  hs request <name> --need "..." [--test-file f --test-code file|-]
+                                      someone holds it: ask them to make your change before they
+                                      commit it (your tests get linked to it), instead of waiting
+  hs request <name> --lock            queue for the lock instead (yours when released)
+  hs request accept|decline|cancel <id> [--reason "..."]
+  hs requests [--all] [--closed]
+  hs commit ... --resolves 3,4        commit that makes requested changes (required while
+                                      requests are open on what you commit; [work] requests)
+  hs inbox [--wait S] [--peek] [--follow]
+                                      your events: new requests, answers, locks handed to you,
+                                      requests done (exit 3 when there is nothing)
+  hs subscribe <url> | unsubscribe <url>   have the hub post your events to a webhook
+
+Access keys (a hub project with keys refuses changes without one)
+  hs key [whoami]                     which key you present (HS_WORK_KEY / HS_ORCH_KEY)
+  hs key issue <work item> --title "..." [--scope "src/**,docs/*"] [--hours 24] [--label l]
+                [--out file]          orchestrator: a key for one agent's work; it acts as
+                                      that work item (a fresh agent with a new key carries on)
+  hs key list | hs key revoke <id>    orchestrator: the project's keys
+  Orchestrator keys are made by a person on the hub's pages (Access), or hshub key orchestrator.
+
+Call graph
+  hs graph callers|callees|reach|impact <name> [--depth N]
+  hs graph path <from> <to>
+  hs graph unused | cycles | entry
+
+This program
+  hs version [--json]                 this client's version, build, platform and store format
+  hs version --check [--hub url]      ask the hub (this project's, or the one named) whether it hands
+                                      out a newer client. Nothing is updated by itself: it prints
+                                      the command that installs the newer one
+  hs help                             this text (the hub's pages have the full manual: /ui/help)
+
+Hub (hshub)
+  hs discover [--wait-ms 1500] [--discovery-port 7420] [--json]
+                                      find advertised hubs on the local network (no credentials sent)
+  hs remote add <name> <url>          e.g. hs remote add origin http://localhost:7420/myproject
+  hs clone <url> [dir]                copy a hub project
+  hs push [remote] [branch]           send verified commits (and your locks) to the hub
+  hs pull [remote] [branch]           fast-forward from the hub (and receive its locks)
+  hs publish [branch]                 render into the [publish] git working copy, commit, push
+  hs gitignore [list]                 paths kept in hashstash but never published to git
+  hs gitignore add <path|glob> --reason "..."   e.g. secrets/, *.env, config/local.toml
+  hs gitignore remove <pattern>       (rules are committed and synced like code)
+  With remote "origin" set, locks are taken on the hub too (HS_OFFLINE=1 to skip).
+
+Agents
+  hs mcp [--channel]                  MCP server over stdio for this project; --channel also
+                                      pushes your events into the session (Claude Code channels)
+
+Global options: --as <agent>   act as this agent (or set HS_AGENT)
+                --json         machine-readable output
+Refs: work, head, head~N, @<history id>, <commit hash prefix>
+)USAGE";
+}
+
+const char* hshub_usage() {
+  return R"USAGE(hshub - hashstash hub server
+
+  hshub serve   [--root dir] [--host 0.0.0.0] [--port 7420] [--verify-on-push] [--token secret]
+                [--review-token secret] [--cache dir] [--force-cache]
+                [--name hostname] [--discovery-port 7420] [--no-discovery]
+                [--no-firewall] [--no-elevate] [--allow-remote]
+                [--clients dir] [--source url]
+  hshub firewall [--port 7420] [--discovery-port 7420] [--no-discovery]
+                                                         configure Windows LAN rules (Administrator)
+  hshub version [--json]                                 this program's version, build and platform
+  hshub clients [--clients dir] [--json]                 the client downloads this hub hands out
+  hshub create  <project> [--root dir]
+  hshub list    [--root dir]
+  hshub migrate [project...] [--no-backup] [--root dir]  convert stores made by an older hshub to the current
+                                                         format (hub stopped; keeps a copy of each). Each project
+                                                         starts again from its current state as a first commit
+  hshub publish <project> [--branch main] [--background] [--root dir]
+                                                         --background: at low CPU, disk and memory priority
+  hshub user add <name> [--password p] [--root dir]      someone who can sign in to the pages
+  hshub key orchestrator <project> [--days 30] [--label l] [--root dir]
+                                                         make an orchestrator key here instead
+  hshub cleanup <project> [plan] [--path "*.npz,artifacts/**"] [--import-ignore] [--no-unreachable]
+                [--sizes] [--root dir]                   what a cleanup would delete (reads only)
+  hshub cleanup <project> apply --confirm <token> --by <name> --reason "why" [same options] [--compact]
+                                                         delete it, recorded as run on the hub machine by <name>
+  hshub deletions <project> [--limit 20] [--root dir]    who deleted what from stored history, when and why
+
+Clients use http://<host>:<port>/<project> as their remote:
+  hs remote add origin http://localhost:7420/myproject
+Agents can use the hub's MCP endpoint directly: http://<host>:<port>/mcp/<project>
+Review pages for people: http://<host>:<port>/ui     Help: http://<host>:<port>/ui/help
+The hub hands out the client programs to the machines that work with it:
+  macOS, Linux:  curl -fsSL http://<host>:<port>/install.sh | sh
+  Windows:       powershell -NoProfile -ExecutionPolicy Bypass -Command "irm http://<host>:<port>/install.ps1 | iex"
+Its own hs and hshub are handed out for its own system; builds for other systems go in the
+folder "clients" beside hshub (--clients to name another), as <program>-<platform>[.exe] with
+<file>.json beside each (cmake --build <dir> --target clients makes both). A machine there is
+no build for builds one from --source (HS_SOURCE_URL; default: where this source is published).
+GET /api/version says what this hub is and has; GET /api/update tells a client whether a newer
+one is here. Nothing updates a client by itself: upgrade the hub, then each client checks
+(hs version --check) and runs the install command again.
+By default the hub advertises this computer's hostname on the local IPv4 network.
+HTTP, MCP and discovery accept only loopback or directly connected subnet clients.
+--host overrides the listen address; --name overrides the advertised hostname.
+HS_HUB_HOST / HS_HUB_NAME / HS_HUB_PORT / HS_HUB_DISCOVERY_PORT are defaults for these options.
+Windows firewall rules permit only LocalSubnet on Private/Domain LAN/Wi-Fi networks.
+The first LAN start requests Windows administrator consent to install those rules.
+--no-elevate fails instead of prompting; --no-firewall leaves rules to the administrator.
+--host 127.0.0.1 disables LAN discovery and firewall setup (local-only operation).
+--allow-remote explicitly disables the HTTP subnet restriction; firewall rules remain LAN-only.
+No router forwarding or UPnP is configured. Clients find local hubs with hs discover.
+With --token (or HS_HUB_TOKEN), clients must send the same token (HS_TOKEN), and the
+review pages ask for it once per browser.
+With --review-token (or HS_HUB_REVIEW_TOKEN), recording a person's review on the pages
+needs that token too, so only people you give it to can mark commits as human reviewed.
+Publishing is set per project in <root>/<project>/.hs/config.toml under [publish].
+--cache sets where workspaces for non-SQLite backends are kept; --force-cache uses such a
+cached workspace even with SQLite, to run exactly the way a scaled hub runs.
+People sign in to the pages (accounts from "hshub user add"; this machine is the root
+of trust) and create orchestrator keys per project under Access. The orchestrator
+issues worker keys (hs key issue); agents send theirs as X-HS-Key (HS_WORK_KEY).
+A project with keys refuses changes without one; reading stays open.
+Agents get their events (requests, granted locks, finished requests) from
+POST /api/p/<project>/coord {"method":"events","agent":..,"after":..,"wait":seconds},
+which waits up to 60 s for one, or as webhooks (hs subscribe <url>).
+)USAGE";
+}
+
+}  // namespace hs

@@ -77,6 +77,8 @@ the intended boundary is your home LAN.
 
 ## Setting up a machine
 
+The programs come from the hub: `curl -fsSL http://<hub host>:7420/install.sh | sh` on macOS and Linux (to `/opt/hashstash/bin`, on the PATH), or `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm http://<hub host>:7420/install.ps1 | iex"` on Windows. `hs version --check` later says whether the hub hands out a newer client; nothing updates by itself. See [INSTALL.md](INSTALL.md).
+
 A clone carries the project, not the machine's own settings. `.hs/config.toml` (test commands, with this machine's paths) and `.mcp.json` (where `hs.exe` is) are not stored, so a fresh clone has a default config and no `.mcp.json`. With the default config `hs verify` only warns "no test command for cpp" and runs no C++ test, which looks like a pass.
 
 `tools/setup-machine.ps1` fills that in. It finds `hs.exe`, clones the project from the hub when the folder has no store yet (or points `origin` at the hub given), adds the C++ test commands to `[tests]` where they are missing, writes the `hashstash` server into `.mcp.json` (keeping other servers), and reports which build tools are missing. It only adds what is not there, so it can be run again at any time.
@@ -189,9 +191,31 @@ server computer's filesystem. Direct links use
 
 Text files show line numbers and nested sections for stored definitions and
 fragments. Click the `[+]` / `[-]` control or the section header to expand or
-collapse it. Headers show the first nonblank source line, the region kind and
-its line range. **Collapse all** gives an outline; **Expand all** restores the
-full view. Native disclosure controls also work with keyboard navigation.
+collapse it. Headers show the definition's first line (its signature, not the
+comment above it), the region kind, a lock badge when someone holds it, a
+**details** link to the definition's own page, and its line range. **Collapse
+all** gives an outline; **Expand all** restores the full view. Native disclosure
+controls also work with keyboard navigation.
+
+Finding your way:
+
+- The **Files** tree on the left stays in view; type in **Filter files** to narrow it.
+- **In this file** on the right lists the file's definitions, follows where you are
+  as you scroll, and has its own filter.
+- The search box (press `/`) finds files by path and definitions by name; tick
+  **in code too** to search the lines of every text file. Results link to the line.
+- Click a line number for a link to that line (`#L120`); `#def=<name>` in an address
+  opens and scrolls to a definition.
+- A folder listing says how many files each folder holds and how many definitions
+  each file has. **Raw** shows a file as plain text; binary files download.
+- A definition's page lists what it calls as well as what calls it, and links back
+  to its place in the file.
+
+**Help** at the top of every page opens the documentation (`/ui/help`): the manual,
+install and update, this guide, the design, the `hs` and `hshub` commands, the MCP
+tools, the client downloads, and a search across all of it. The pages are built
+into the programs, so they match the version that serves them; `hs ui` serves the
+same help without a hub.
 
 Browsing is read-only and uses the same sign-in/access rules as the other hub
 pages. Binary and empty files have explicit placeholders. Text previews are
@@ -200,9 +224,11 @@ text is escaped for display, including HTML and script content.
 
 ## VS Code
 
-Install the VSIX built from `extensions/vscode`, then run **Hashstash: Connect Local Store**. Set `hashstash.executable` if the client is not on PATH.
+Install the VSIX built from `extensions/vscode` (a hub can hand it out from its `clients` folder: **Help > Downloads**), then run **Hashstash: Connect Local Store**. The client is found on the PATH or where the installers put it; set `hashstash.executable` for any other place.
 
 The **Hashstash Source** tree reads directly from the store. Definitions and fragments have folding ranges, symbols and checkout actions. **Edit Stored Region** opens a virtual draft; Save writes it to the local store with checkout and base-hash checks. It does not create a material source file. **Compare Stored Region** opens VS Code's line diff for just that region, against the last commit or previous committed version.
+
+**Show File Layout** lists a file's rows (definitions and the texts between them) in order and moves them; **Move Block Up / Down** move the region under the cursor. A move writes only a block's place and needs no checkout. **Open Help** opens the hub's help pages, **Check for Updates** says which client is in use and whether the hub hands out a newer one (it never installs anything), and **Browse Store in File Manager** runs `hs browse`.
 
 **Hashstash Checkouts** shows holders and the ordered waiting list. **Browse Server Store** opens a read-only view of a hub project. Editing, builds and tests use the local connection.
 

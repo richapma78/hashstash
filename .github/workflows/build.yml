@@ -1,0 +1,118 @@
+# Builds and tests hashstash on macOS and Linux, and keeps what it built: the
+# programs under the names a hub hands them out by (a hub's "clients" folder)
+# and the macOS installer package. tools/fetch-clients.ps1 / .sh bring them to
+# a hub.
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'cmake/**', 'CMakeLists.txt', 'tests/**', 'tools/**', 'docs/**', '.github/workflows/**']
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet pytest
+      - name: Build (one build for Apple and Intel Macs)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+          cmake --build build
+          cmake --build build --target clients
+          lipo -archs build/hs
+          build/hs version
+          build/hshub version
+      - name: Tests
+        run: ctest --test-dir build --output-on-failure -E lan_discovery
+      - name: LAN discovery test
+        continue-on-error: true
+        run: ctest --test-dir build --output-on-failure -R lan_discovery
+      - name: A new machine joins a hub (install script, clone, push, browse)
+        run: sh tests/live_install.sh build "$RUNNER_TEMP/live-install"
+      - name: Installer package
+        run: |
+          sh tools/macos/make-pkg.sh build build/clients
+          ls -l build/clients
+          sudo installer -pkg build/clients/hashstash-*.pkg -target /
+          /opt/hashstash/bin/hs version
+          cat /etc/paths.d/hashstash
+          eval "$(/usr/libexec/path_helper -s)"
+          command -v hs
+          hs version
+      - name: The hub as a launch agent
+        continue-on-error: true
+        run: |
+          /opt/hashstash/share/hashstash/macos/hub-service.sh install --host 127.0.0.1 --port 7429
+          sleep 3
+          /opt/hashstash/share/hashstash/macos/hub-service.sh status
+          curl -fs http://127.0.0.1:7429/api/version
+          /opt/hashstash/share/hashstash/macos/hub-service.sh logs
+          /opt/hashstash/share/hashstash/macos/hub-service.sh uninstall
+      - name: A store mounted in Finder's way (mount_webdav)
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/mnt-project/src" && cd "$RUNNER_TEMP/mnt-project"
+          printf 'def greet(name):\n    return "Hello " + name\n' > src/greeter.py
+          export HS_AGENT=ci
+          hs init mounted && hs import src --prefix src && hs commit -m "First commit"
+          hs browse --json | tee browse.json
+          where=$(sed -n 's/.*"location": *"\([^"]*\)".*/\1/p' browse.json)
+          ls -la "$where" "$where/src"
+          cmp "$where/src/greeter.py" src/greeter.py && echo "MOUNT OK: the mounted file is the stored file"
+          if touch "$where/x.txt" 2>/dev/null; then echo "a write went through"; exit 1; else echo "writes are refused"; fi
+          hs browse --stop
+      - name: Finder application for *.hashstash
+        continue-on-error: true
+        run: |
+          /opt/hashstash/share/hashstash/macos/register-browser.sh
+          plutil -p "$HOME/Applications/Hashstash.app/Contents/Info.plist" | grep -i -A3 hashstash
+      - name: Uninstall
+        run: |
+          /opt/hashstash/share/hashstash/macos/uninstall.sh
+          test ! -e /opt/hashstash && test ! -e /etc/paths.d/hashstash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clients-macos
+          path: build/clients/
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet pytest && sudo apt-get install -y --no-install-recommends ninja-build
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          cmake --build build
+          cmake --build build --target clients
+          build/hs version
+      - name: Tests
+        run: ctest --test-dir build --output-on-failure -E lan_discovery
+      - name: LAN discovery test
+        continue-on-error: true
+        run: ctest --test-dir build --output-on-failure -R lan_discovery
+      - name: A new machine joins a hub (install script, clone, push, browse)
+        run: sh tests/live_install.sh build "$RUNNER_TEMP/live-install"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clients-linux
+          path: build/clients/
+          if-no-files-found: error

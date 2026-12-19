@@ -1,0 +1,445 @@
+# How hashstash works
+
+This is the manual for people. It explains what hashstash is, the parts it is made
+of, how those parts fit together, and what happens at each step when code is
+changed. Read it from the top the first time; later, use the list of sections on
+the right.
+
+Other documents go deeper into one thing each:
+
+| Document | What it is |
+|---|---|
+| [Install and update](INSTALL.md) | Putting the programs on Windows, macOS and Linux; running a hub; taking a newer version |
+| [Working with hashstash](WORKFLOW.md) | The day-to-day contract: hubs, editing, checkouts, publishing, diagnostics |
+| [A store in the file manager](EXPLORER.md) | Opening a store in Explorer or Finder like a folder |
+| [Design](DESIGN.md) | The technical design, in full |
+| [Working state as rows](WORKING-STATE.md) | Why and how the uncommitted state is stored one row per block |
+
+On a hub's website the commands and the tools agents call are listed on their own
+pages: **Help → Commands** and **Help → MCP tools**. Both are produced from the
+programs themselves, so they always match what is installed.
+
+## 1. What hashstash is for
+
+Hashstash is version control built for many AI agents working on one codebase at
+the same time, with people watching over it.
+
+Ordinary version control tracks files. Two people who change the same file each get
+a copy, and their changes are merged afterwards; when both touched the same lines,
+someone has to resolve a conflict. That works for a handful of people who talk to
+each other. It works badly for twenty agents that all start at once, know nothing of
+each other, and often need the same file.
+
+Hashstash is arranged so that conflicts do not come about in the first place:
+
+1. **Code is stored per block, not per file.** A block is a function, a method, a
+   class, or a piece of text between them. A file is only a list saying which blocks
+   it has and in what order.
+2. **An agent locks the block it is about to change**, changes it, and gives the
+   lock up. Two agents changing different functions of the same file never meet.
+   Two agents wanting the same function take turns, and the second one is handed
+   the first one's result to work from.
+3. **There is one shared copy**, kept by a *hub*. Agents do not each keep a branch
+   that drifts away from the others. What an agent sees is what is there now.
+4. **Ordinary source files are generated** from the store whenever something needs
+   them: a compiler, a test run, or a push to GitHub.
+
+The words are borrowed from git where the idea is the same (commit, push, pull,
+clone), so the commands feel familiar.
+
+## 2. The parts
+
+```
+   agents and people                         one machine, always on
+ ┌──────────────────────┐                 ┌─────────────────────────────────┐
+ │  hs  (the client)    │   HTTP: sync,   │  hshub  (the hub)               │
+ │  ├ command line      │   locks, MCP    │  ├ every project's shared store │
+ │  ├ MCP server        │ ◄─────────────► │  ├ the lock service             │
+ │  ├ review pages      │                 │  ├ MCP endpoint per project     │
+ │  └ file-manager view │                 │  ├ website: source, review, help│
+ │                      │                 │  ├ hands out the client programs│
+ │  a project folder    │                 │  └ publishes to git             │
+ │  └ .hs/store.db      │                 └───────────────┬─────────────────┘
+ └──────────────────────┘                                 │ git push
+   VS Code extension, Explorer / Finder                   ▼
+   (both go through hs)                               GitHub (plain source files)
+```
+
+| Part | What it does |
+|---|---|
+| **`hs`** | The client program. It works on a project's local store, talks to a hub, serves the tools agents call (`hs mcp`), shows review pages (`hs ui`) and shows a store in the file manager (`hs browse`). |
+| **`hshub`** | The hub program. One hub holds many projects. It is the shared copy, the referee for locks, the website, and the place clients get their programs and updates from. |
+| **A store** | One SQLite file, `.hs/store.db`, in a project folder (on the hub: `<hub data>/<project>/.hs/store.db`). Everything about a project is in it: code, history, locks, test results, reviews. |
+| **The VS Code extension** | Shows a store as a tree of files and blocks in the editor, and edits a block under a lock. It runs `hs` to do so. |
+| **GitHub (or any git host)** | Receives plain, buildable source files that the hub generates. Hashstash is the only writer to that repository. |
+
+Both programs are one C++ library with two thin front ends, so the command line,
+the tools agents call and the hub all run the same code.
+
+There are two ways to work, and they can be mixed:
+
+* **With a local store.** A machine clones a project from the hub (`hs clone`),
+  works on its own copy, and pushes verified commits back. Locks are still decided
+  by the hub, so agents on different machines do not collide.
+* **Straight on the hub.** An agent connects to the hub's MCP endpoint
+  (`http://<hub>:7420/mcp/<project>`) and works on the hosted copy with no local
+  store at all.
+
+## 3. How code is stored
+
+### Objects and hashes
+
+Every version of everything is an **object**: a piece of content stored under the
+hash of that content (BLAKE3, shown as letters and digits such as `#jicwykjavn`).
+An object is never changed. Changing a function makes a new object with a new hash;
+the old one is still there, which is what makes history and rollback possible, and
+what lets a hub and a client compare notes by exchanging hashes.
+
+| Object | Holds |
+|---|---|
+| Definition | One named block: its language, kind (function, method, class, ...), its text, and what is inside it if it is a container |
+| Text | Source that is not a definition: imports, comments and blank lines between definitions |
+| Fragment | A piece of a large definition stored on its own |
+| File | The ordered list of blocks that make up one file |
+| Namespace | A whole project at one moment: every file and every name |
+| Commit | A namespace, the commits before it, who, when and why |
+
+A file that is not source code (an image, a data file) is stored whole, and is
+versioned and synced like everything else.
+
+### How a file is split
+
+A language adapter reads each source file and decides what its blocks are:
+
+| Files | Becomes a definition | Stays as text between them |
+|---|---|---|
+| Python (`.py`) | functions, classes, methods, with their decorators and the comments above | imports, constants, top-level statements |
+| C and C++ (`.c`, `.h`, `.cpp`, ...) | functions, classes and structs, namespaces, templates, test-framework cases | `#include`s, forward declarations, `using` |
+| GDScript (`.gd`) | `func`s, inner classes, properties with code, enums | `extends`, signals, constants, plain variables |
+| Godot scenes and resources | each section: a node, a resource, a connection | the file header |
+| Anything else | (stored whole) | |
+
+Putting the blocks of a file back together in order gives exactly the file that was
+imported, byte for byte. That is checked for every file on import.
+
+### The working state is rows
+
+What has been changed but not yet committed is the **working state**. It is kept as
+rows in the store, one row per block:
+
+* a row for each block's **content** (its text),
+* a row for each block's **place** (which file or class it is in, and where),
+* a row per file, per test link, and so on.
+
+This is what lets many agents write at once. Saving a change to one function writes
+that function's row and nothing else, so an agent saving `parse_header` and another
+saving `send_reply` in the same file touch different rows and neither waits for the
+other. Adding a new block writes a new content row and a new place row and touches
+no neighbour: positions are keys between which another key can always be made.
+
+Content and layout being separate has a second use. Several agents that add blocks
+at the same spot all succeed, and the order between them is simply the order the
+store gives. If someone wants a different order, moving a block writes only its
+place (`hs layout <file>` lists a file's blocks; `hs move` moves them). A move needs
+no lock on the block and changes no code.
+
+### The index
+
+As code is stored, hashstash builds an index: every name, where it is, and for each
+definition which others it calls. From that it answers questions quickly — find a
+name, who calls this, what does this call, what would be affected if it changed —
+on the command line (`hs find`, `hs graph`), for agents (`hs_find`, `hs_context`,
+`hs_graph`) and on the website.
+
+## 4. Changing code
+
+### Locks
+
+To change a block, an agent first takes its **lock**.
+
+* A lock covers one block (a definition or a fragment), never a whole file.
+* A lock lasts a **fixed time** from the moment it is taken — five minutes unless
+  the project says otherwise — and is never renewed or extended. An agent is told
+  the real end time and must write, verify, commit and push inside it. A crashed
+  agent therefore cannot hold code for long.
+* Taking a lock returns a **key** and the block's **current text**.
+* A write presents the key and the text it was based on. It is refused unless the
+  key is still the key of the writer's lock and the stored text is still the text it
+  started from. So nobody ever writes an old version over a newer one.
+* If the block is locked by someone else, the agent is put in a **queue** and told
+  how long to wait. When its turn comes it is given the lock and the text as the
+  previous holder left it.
+* With a hub, the hub decides every lock, and its setting for how long locks last is
+  the one that counts.
+
+Instead of waiting, an agent can leave a **request** on a block someone else holds:
+"while you are in there, I need this", with a test that shows what is needed. The
+holder sees it before committing and makes the change.
+
+### The cycle
+
+Every change follows the same steps, whether a person types them or an agent calls
+the matching tools:
+
+| Step | Command | Tool | What happens |
+|---|---|---|---|
+| Say what you are working on | `hs work start` | `hs_work` | Locks and requests show the feature or bug they belong to |
+| Understand | `hs find`, `hs context` | `hs_find`, `hs_context` | Code, notes, tests, callers, history of a block |
+| Lock | `hs edit <name>` | `hs_lock` | The key, the time it lasts, the current text |
+| Write | `hs update` | `hs_edit_def` | Stores the new text under the lock, with a reason |
+| Test | `hs tests link` | `hs_link_tests` | Every function needs test cases linked to it |
+| Verify | `hs verify` | `hs_verify` | Generates the source tree, runs the linked tests, records the result |
+| Commit | `hs commit -m` | `hs_commit` | Records the agent's own changes, with a description |
+| Push | `hs push` | `hs_push` | Sends the verified commit to the hub; the locks pass on |
+
+A person editing by hand uses a *scratch file*: `hs edit net.parse_header` locks
+the function and writes it to a small file; you edit that file in any editor;
+`hs update` reads it back and stores what changed.
+
+### What a commit takes
+
+Many agents write to the same working state, so a commit must not sweep up
+everybody's half-finished work. A commit takes **only what the committing agent
+wrote** (or the blocks it names). Everything else stays uncommitted for its own
+author. Verification runs on exactly that state.
+
+### Tests and verification
+
+Each function and method is expected to have test cases linked to it. `hs verify`:
+
+1. checks the rules (tests linked, size limits) for everything not yet pushed,
+2. generates the source files into a folder of its own,
+3. builds if the language needs it, and runs the linked tests — also the tests of
+   the functions that call what was changed,
+4. records the result against that exact state.
+
+**A push is only accepted for a verified commit.** The results travel with the push,
+so the hub and every clone show the same numbers for every function.
+
+How tests are run is set per project in `.hs/config.toml` under `[tests]`.
+
+### Size limits
+
+Blocks that grow too large are hard to review and hard to lock fairly. A project
+sets a line count above which hashstash warns (60 by default) and optionally one
+above which it refuses. The warning comes back with every write.
+
+### History, rollback and reviews
+
+Nothing is overwritten, so every step can be looked at again: `hs log` for commits,
+`hs history` for each step in between, `hs rollback` to return to one without losing
+the latest. Each commit carries a review flag — not reviewed, reviewed by an AI, or
+reviewed by a person — shown and set on the review pages.
+
+## 5. The hub
+
+The hub is the one program that is always running. Start one with
+`hshub serve --root <data folder>`; [Install and update](INSTALL.md) explains how to
+keep one running on each system.
+
+### What it does
+
+* **Holds the shared copy** of every project, and accepts pushes only when they are
+  verified and build on the current head.
+* **Decides locks**, queues and requests for everyone, whichever machine they are on.
+* **Serves the tools** for agents at `/mcp/<project>`, so an agent can work with no
+  local store.
+* **Serves the website** at `/ui`.
+* **Hands out the client programs** and says what version it has, so every machine
+  takes its programs and its updates from the hub it works with (section 8).
+* **Publishes to git**, on every push or once a night.
+
+### The website
+
+Open `http://<hub>:7420/ui` in a browser.
+
+| Page | Address | What is there |
+|---|---|---|
+| Projects | `/ui` | Every project on the hub |
+| A project | `/ui/p/<project>` | An overview, with shortcuts to everything below |
+| Source | `/ui/p/<project>/source` | The files as a tree; each file folded by block, with an outline, locks, line links and a raw download |
+| Search | `/ui/p/<project>/search?q=…` | Files, definitions and (ticked) lines of code that match |
+| A definition | `/ui/p/<project>/def?name=…` | Its code, tests, callers, what it calls, and its history |
+| Commits | `/ui/p/<project>/commits` | Each commit: what changed, function by function, with test results and its review flag |
+| Work | `/ui/p/<project>/work` | Work in progress: who holds which locks, who is waiting, open requests |
+| Tests | `/ui/p/<project>/tests` | Test results per function |
+| Access | `/ui/p/<project>/access` | Keys: who may change the project |
+| Help | `/ui/help` | This manual and the other documents, the commands, the tools, the downloads, and a search over all of it |
+
+In the source pages, type in the filter above the file tree to narrow it, press `/`
+to jump to the search box, click a line number to get a link to that line, and use
+**Expand all / Collapse all** to open or fold a file's blocks. The outline on the
+right follows where you are in the file.
+
+The same review pages are available without a hub for a local store: `hs ui`.
+
+### Who may change a project
+
+Agents are restarted with fresh contexts all the time, so an agent's name proves
+nothing. On a hub, the right to change a project comes from **keys**, with a person
+at the root:
+
+1. A person is added on the hub machine (`hshub user add <name>`) and signs in to
+   the website.
+2. On a project's **Access** page that person creates an *orchestrator key*, valid
+   for a chosen number of days, and gives it to the agent that hands out work.
+3. The orchestrator issues a *worker key* per piece of work (`hs key issue`). An
+   agent that presents a worker key acts as that piece of work: its locks, requests
+   and messages belong to the work, so a replacement agent carries straight on.
+4. Keys expire and can be revoked. A worker key can be limited to part of the code.
+
+Reading stays open on the local network; changing needs a key once a project has
+one. A hub answers only machines on its local network, and with `--host 127.0.0.1`
+only its own machine.
+
+### Publishing to git
+
+The hub can render a branch into an ordinary git repository and push it, so GitHub
+holds plain source files that build on their own. It is set in the hub's copy of
+the project (`<hub data>/<project>/.hs/config.toml`, `[publish]`): the repository,
+the branch, and whether to publish after every push (`on_push`) or once a day at a
+set time (`nightly`). The hub does the schedule itself; no operating-system task is
+needed. A publish runs as a separate process at low priority, and stops at once when
+there is nothing new.
+
+Files that belong in hashstash but not on GitHub are kept out with
+`hs gitignore add <pattern> --reason "…"`.
+
+## 6. Agents and the MCP server
+
+Agents use hashstash through **MCP** (Model Context Protocol): a list of tools,
+each with a description, that an agent's program can call. Hashstash serves the same
+tools in two places:
+
+| Where | Address | Works on |
+|---|---|---|
+| The hub | `http://<hub>:7420/mcp/<project>` | The hosted copy, no local store needed |
+| The client | `hs mcp` (run by the agent's program, in a project folder) | A local store, which pushes to the hub |
+
+The tools describe themselves, so an agent needs no extra instructions; **Help →
+MCP tools** on the website lists them all. The main ones follow the cycle in
+section 4.
+
+### An agent that wants its own local copy
+
+An agent that reaches a hub over MCP can ask how to set itself up on its own
+machine: the tool **`hs_client_setup`** answers with
+
+* the one command that installs the client from this hub, for its system,
+* where the programs are put,
+* the steps: clone the project, say who you are (`HS_AGENT`), lock, edit, verify,
+  commit, push,
+* the configuration to add `hs mcp` to its own tools.
+
+After that the agent works on a local store that pushes back to the hub that
+advertised it. The same answer is available to anything that can make a web
+request: `GET /api/client-setup?project=<project>`.
+
+## 7. Seeing and editing the code outside hashstash
+
+There is no checked-out folder of source files, so three things make the code
+visible where people and tools expect it:
+
+* **Generated files.** `hs render --out <folder>` writes the real source tree, for a
+  build or for a tool that needs files. Only files whose content changed are
+  rewritten, so builds stay incremental. Edits to generated files are not picked
+  up: change code through hashstash.
+* **The file manager.** `hs browse` shows a store in Explorer or Finder as a
+  read-only folder, generated as you look, without writing anything to disk. See
+  [A store in the file manager](EXPLORER.md).
+* **VS Code.** The extension shows the store in the editor's side bar and lets you
+  edit one block at a time under a lock:
+  * *Hashstash Source* lists files; opening one shows it folded by block.
+  * *Edit Stored Region* takes the lock and opens the block; saving writes it to
+    the store. If someone else holds it you are queued, and *Hashstash Checkouts*
+    shows who holds what and who is waiting.
+  * *Compare Stored Region* shows what changed in one block.
+  * *Show File Layout* lists a file's blocks in order; *Move Block Up / Down*
+    rearranges them.
+  * *Verify*, *Commit*, *Push* run the cycle; *Browse in File Manager*, *Open
+    Help* and *Check for Updates* do what they say.
+  * It also offers the local MCP server to AI assistants inside VS Code.
+
+## 8. Versions and updates
+
+Every program can say what it is:
+
+| Ask | Answer |
+|---|---|
+| `hs version` | The client's version, build, system and store format (`--json` for a program to read) |
+| `hshub version` | The same for the hub |
+| `hs version --check` | Whether the hub this project pushes to hands out a newer client, and the command that installs it |
+| `GET /api/version` on a hub | The hub's version and everything it hands out |
+| `GET /api/update?program=hs&platform=…&version=…&build=…` | Whether something newer than that is on the hub |
+| MCP tool `hs_version` | The version of whatever answered the call |
+| MCP tool `hs_update_check` | Whether the hub has a newer client for the caller's system |
+
+The pattern for an upgrade is always the same:
+
+1. **Upgrade the hub**: replace its programs and put the builds for the other
+   systems in its `clients` folder.
+2. **Each client asks its hub** (`hs version --check`, or `hs_update_check`).
+3. **The client is updated** by running the install command the hub gives: the same
+   command that installed it. It replaces the programs and nothing else.
+
+Nothing updates by itself. A check only reports, and an update happens when a
+person or an agent runs the install command.
+
+A version is two parts: the release (`0.2.0`) and a build stamp (the date and time
+it was built), so two builds of the same release can be told apart.
+
+The store has a **format number** of its own (7 at the time of writing). A program
+refuses a store of a newer format than it knows, and tells you to convert an older
+one (`hs migrate`; `hshub migrate` on a hub, with the hub stopped). Converting keeps
+a copy of the old file.
+
+## 9. Looking after a hub
+
+| Task | How |
+|---|---|
+| Create a project | `hshub create <project> --root <data>` |
+| List projects | `hshub list --root <data>` |
+| Let a person sign in | `hshub user add <name> --root <data>` |
+| See what clients it hands out | `hshub clients`, or **Help → Downloads** |
+| Publish now | `hshub publish <project> --root <data>` |
+| Back up | Stop the hub and copy the data folder; or copy one project with `hs browse --export <file>` in a clone |
+| Remove stored things for good | `hs cleanup` / `hshub cleanup`: a plan first, then applied with a reason, on the record |
+
+Each project keeps logs of what was done to it under its `.hs/logs` folder; the
+[workflow guide](WORKFLOW.md#diagnostics) explains how to read them.
+
+## 10. When something does not work
+
+| What you see | What it means, and what to do |
+|---|---|
+| A write is refused: *locked by …* | Someone else holds the block. Wait the time you are told (`hs delay …`) and lock again |
+| A write is refused: *the lock ran out* | Your five minutes passed. Lock again and merge your change into the text you are given |
+| A write is refused: *the original changed* | The text is no longer what you started from. Lock again, read what changed, merge |
+| A push is refused: *not verified* | Run `hs verify` and fix what fails, then push |
+| A push is refused: *not a fast-forward* | The hub moved on. `hs pull`, then push |
+| *store format N, this program reads M* | The program is older than the store (update it: `hs version --check`) or the store is older (`hs migrate`) |
+| `hs version --check`: *hub is older than this client* | The hub has not been upgraded yet; nothing to do on the client |
+| A hub page asks you to sign in | The hub has people set up: sign in, or ask whoever runs it for an account |
+| A machine cannot reach the hub | It answers the local network only; check the address (`hs discover` finds hubs) and the firewall |
+| Explorer says the folder does not exist | See [A store in the file manager](EXPLORER.md#when-it-does-not-open) |
+
+## 11. Words
+
+| Word | Meaning |
+|---|---|
+| Block | A piece of a file stored on its own: a definition, a text between definitions, or a fragment |
+| Definition | A named block: a function, method, class, struct, scene node, ... |
+| Fragment | A part of a large definition, stored and locked on its own |
+| Store | The SQLite file holding everything about one project (`.hs/store.db`) |
+| Working state | What is in the store now, including what is not committed yet |
+| Namespace | A whole project at one moment |
+| Commit | A recorded namespace, with who, when and why |
+| Lineage | The identity a definition keeps through renames and moves; locks are held on it |
+| Lock (checkout) | The right to change one block for a fixed time |
+| Key (of a lock) | Proof that a write comes from the current holder |
+| Access key | Proof that an agent may change a project on a hub |
+| Hub | The always-on program holding the shared copy, the locks and the website |
+| Render | Generate ordinary source files from the store |
+| Verify | Check the rules and run the linked tests on a state, and record the result |
+| Publish | Render a branch into a git repository and push it |
+| MCP | The protocol through which agents call hashstash's tools |

@@ -1,5 +1,9 @@
 #include "mcp/server.h"
 
+#include "core/version.h"
+#include "hub/dist.h"
+#include "web/ui.h"
+
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -61,7 +65,12 @@ static const char* kInstructions =
     "tests), make the change, hs_verify, then hs_commit with resolves. hs_inbox tells you when "
     "your requests are answered or done. Keep definitions small: responses "
     "warn when one grows past the review limit, so split it into helpers. Names can be "
-    "'file.py:Class.method', 'module.Class.method', or a unique short name.";
+    "'file.py:Class.method', 'module.Class.method', or a unique short name. "
+    "To work on a machine of your own with a local store that pushes back to this hub, call "
+    "hs_client_setup: it gives the command that installs the client program (hs) from this hub and "
+    "the steps to clone, work and push. hs_version says what version answers you, and "
+    "hs_update_check whether the hub hands out a newer client than the one you run; nothing "
+    "updates by itself.";
 
 namespace {
 
@@ -257,6 +266,27 @@ json McpServer::tool_list() {
   json original_prop = prop("string", "The original text your change is based on, exactly as it was given to you with the "
                                       "lock. The write is refused if it is no longer the stored text");
   return json::array({
+      tool("hs_version",
+           "What this is and which version: the program (the local client hs, or the hub hshub when you are "
+           "connected to a hub's MCP endpoint), its version and build, the platform it runs on and the store format "
+           "it reads. On a hub it also lists the client downloads the hub hands out."),
+      tool("hs_update_check",
+           "Whether the hub hands out a newer client than the one in use. From a local client: compares this client "
+           "with its hub. On a hub's endpoint: say which client you run (platform, version, build, as hs version "
+           "--json prints them). Answers update_available and, when there is one, the command that installs it. "
+           "Nothing is ever updated by itself.",
+           {{"platform", prop("string", "On a hub: the client's platform, e.g. macos-arm64, windows-x64, linux-x64")},
+            {"version", prop("string", "On a hub: the client's version")},
+            {"build", prop("string", "On a hub: the client's build")},
+            {"program", prop("string", "hs (default) or hshub")}}),
+      tool("hs_client_setup",
+           "How to get the client tools onto a machine and work locally against this hub: the install command for "
+           "macOS, Linux or Windows (it downloads hs from the hub and puts it on the PATH), the downloads with "
+           "checksums, how to clone the project into a local store, the MCP configuration for the local tools, and "
+           "the steps of the work loop ending in a push back to this hub. Ask for this when you are connected to a "
+           "hub and want to build, run tests or edit on your own machine.",
+           {{"os", prop("string", "The machine's system: macos | linux | windows (all three when left out)")},
+            {"project", prop("string", "The project to work on (default: the one this endpoint is for)")}}),
       tool("hs_diagnostics", "Read recent structured operation logs. Source text and credentials are excluded.", {{"limit", prop("integer", "Recent events, up to 500")}}),
       tool("hs_state", "Read the current namespace and commit IDs for efficient editor refresh."),
       tool("hs_files", "List stored file paths and hashes without rendering to disk.", {{"prefix", prop("string", "Path prefix")}}),
@@ -499,6 +529,45 @@ json McpServer::tool_list() {
 
 json McpServer::call_tool(const std::string& t, const json& a) {
   Repo& r = repo_;
+  if (t == "hs_version" || t == "hs_update_check" || t == "hs_client_setup") {
+    if (dist_) {  // on a hub
+      if (t == "hs_version") {
+        json j = dist_->version(hub_url_);
+        j["project"] = hub_project_;
+        return j;
+      }
+      if (t == "hs_update_check")
+        return dist_->update_check(hub_url_, a.value("program", "hs"), a.value("platform", ""), a.value("version", ""),
+                                   a.value("build", ""));
+      return dist_->client_setup(hub_url_, a.value("project", hub_project_), a.value("os", ""));
+    }
+    // A local client: what it is itself, and what its hub says.
+    const BuildInfo& me = build_info();
+    auto origin = remote_url(r, "origin");
+    if (t == "hs_version") {
+      json j = version_json("hs");
+      j["executable"] = own_executable();
+      j["project"] = r.config().project;
+      j["store"] = to_generic(r.hs_dir() / "store.db");
+      if (origin) j["hub"] = *origin;
+      j["next"] = origin ? "hs_update_check asks the hub whether it hands out a newer client"
+                         : "this store has no hub (no remote named origin), so there is nowhere to ask for updates";
+      return j;
+    }
+    if (!origin)
+      throw std::runtime_error("this store has no hub (no remote named origin): clients are handed out by a hub. "
+                               "This client is " + version_line("hs"));
+    auto [hub, project] = split_remote(*origin);
+    auto q = [](const std::string& s) { return url_encode(s); };
+    if (t == "hs_update_check") {
+      json j = hub_get_json(hub, "/api/update?program=" + q(a.value("program", "hs")) + "&platform=" + q(me.platform) +
+                                     "&version=" + q(me.version) + "&build=" + q(me.build));
+      j["executable"] = own_executable();
+      return j;
+    }
+    return hub_get_json(hub, "/api/client-setup?project=" + q(a.value("project", project)) + "&os=" +
+                                 q(a.value("os", me.os)));
+  }
   if (t == "hs_cleanup_plan" || t == "hs_cleanup") {
     CleanupRequest q;
     if (a.contains("paths")) {

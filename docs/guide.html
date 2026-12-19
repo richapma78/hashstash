@@ -68,6 +68,14 @@ Both build from source with a C++20 compiler. Every library is downloaded automa
 </ol>
 <div class="note">The executables are statically linked, so <code>hs.exe</code> and <code>hshub.exe</code> can be copied to another
 Windows machine on their own. Python and pytest are only needed for running Python tests.</div>
+<h3>macOS, Linux, and machines that join a hub</h3>
+<p>A running hub hands out the client for each system it has a build for. On macOS and Linux:
+<code>curl -fsSL http://&lt;hub&gt;:7420/install.sh | sh</code> installs to <code>/opt/hashstash/bin</code> and puts it on the
+<code>PATH</code>; on Windows: <code>irm http://&lt;hub&gt;:7420/install.ps1 | iex</code> in PowerShell. To build on a Mac from the
+source: <code>sh tools/macos/install.sh</code>. Later, <code>hs version --check</code> says whether the hub has a newer client;
+nothing updates by itself. The full steps, including keeping a hub running on each system, are in
+<a href="INSTALL.md">Install and update</a>; how the whole system works is in <a href="MANUAL.md">the manual</a>.
+On a hub both are under <b>Help</b> at the top of every page.</p>
 
 <h2 id="first"><span class="num">2</span>Your first project</h2>
 <p>The examples use a small project with one module and its tests:</p>
@@ -555,7 +563,9 @@ approval = "both" <span class="c"># where commits waiting for a person are liste
   <tr><td><code>hs show [commit]</code></td><td>A commit's per-function diffs, test summaries and reviews</td></tr>
   <tr><td><code>hs review [commit] approve|changes|comment [-m text]</code></td><td>Record your review</td></tr>
   <tr><td><code>hs reviews [-n N]</code></td><td>Review flags of recent commits</td></tr>
-  <tr><td><code>hs ui [--port 7421] [--no-open]</code></td><td>Review pages in the browser</td></tr>
+  <tr><td><code>hs ui [--port 7421] [--no-open]</code></td><td>Review pages and the help in the browser</td></tr>
+  <tr><td><code>hs browse [path]</code></td><td>Show a store in Explorer or Finder as a read-only folder (<code>--list</code>, <code>--stop</code>, <code>--export file.hashstash</code>, <code>--register</code>)</td></tr>
+  <tr><td><code>hs version [--check]</code></td><td>What this client is; with <code>--check</code>, whether its hub hands out a newer one</td></tr>
   <tr><td><code>hs tests …</code></td><td>Show, <code>link</code>, <code>unlink</code>, <code>suggest</code>, <code>autolink</code>, <code>missing</code>, <code>summary</code></td></tr>
   <tr><td><code>hs note</code> · <code>hs why</code></td><td>Region notes and context</td></tr>
   <tr><td><code>hs lock</code> · <code>unlock</code> · <code>locks</code></td><td>Locks</td></tr>

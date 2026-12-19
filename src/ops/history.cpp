@@ -153,7 +153,12 @@ Hash resolve_ns(Repo& repo, const std::string& ref) {
     if ((int)chain.size() <= n) throw std::runtime_error("history is shorter than " + ref);
     return load_commit(s, chain[n]).ns;
   }
-  auto h = s.expand(ref[0] == '#' ? ref.substr(1) : ref);
+  const std::string bare = ref[0] == '#' ? ref.substr(1) : ref;
+  // The working state's own hash names the working state for as long as it is
+  // that state (it is rows, not a stored object): what a reader was just given
+  // as "namespace" can be asked for again.
+  if (bare.size() >= 20 && bare == repo.work_ns_hash()) return bare;
+  auto h = s.expand(bare);
   if (!h) throw std::runtime_error("unknown reference '" + ref + "'");
   auto o = s.must_get(*h);
   if (o.kind == "commit") return load_commit(s, *h).ns;

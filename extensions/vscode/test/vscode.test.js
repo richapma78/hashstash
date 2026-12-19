@@ -39,12 +39,40 @@ async function run() {
     const queue=api.queues().find(q=>q.target===r.target);
     assert.equal(queue.waiting.length,1);assert.match(queue.waiting[0].requester,/Claude-test/);
     assert.ok(api.mcpConfiguration().args.some(x=>x.endsWith('mcp-bridge.js')));
+    // Arranging a file: a second function, then moved above the first. Only its place is written.
+    await f.client.call('hs_add_def',{file:'calc.py',code:'def sub(a, b):\n    return a - b\n',reason:'A second function to arrange'});
+    await api.refresh();
+    const rows=(await api.layout('calc.py')).rows.filter(x=>x.type==='definition');
+    assert.deepEqual(rows.map(x=>x.name),['add','sub']);
+    await api.move([rows[1].block],{before:rows[0].block});
+    assert.deepEqual((await api.layout('calc.py')).rows.filter(x=>x.type==='definition').map(x=>x.name),['sub','add']);
+    await until(()=>source.getText().indexOf('def sub')>=0&&source.getText().indexOf('def sub')<source.getText().indexOf('def add'),
+      'the moved function did not move in the source view');
+    // This client: what it is, and that every new command is there.
+    const version=await api.version();
+    assert.equal(version.program,'hs');assert.match(version.version,/^\d+\.\d+\.\d+$/);
+    assert.equal(await api.hubAddress(),'');
+    const commands=await vscode.commands.getCommands(true);
+    for(const name of ['showLayout','moveUp','moveDown','browse','openHelp','checkUpdate'])
+      assert.ok(commands.includes('hashstash.'+name),'command hashstash.'+name+' is registered');
+    assert.equal(extension.packageJSON.version,'0.2.0');
+    // The store as a folder: served read-only on this machine (nothing is opened in the test).
+    const shown=await api.browse(false);
+    try {
+      assert.match(shown.url,/^http:\/\/127\.0\.0\.1:\d+\//);
+      const listing=await fetch(shown.url+'calc.py');
+      assert.equal(listing.status,200);assert.match(await listing.text(),/def sub/);
+      assert.equal((await fetch(shown.url+'calc.py',{method:'PUT',body:'x'})).status,403);
+    } finally {
+      require('node:child_process').execFileSync(f.hs,['browse',f.dir,'--stop'],{windowsHide:true});
+    }
     if(process.env.HS_TEST_HUB) {
       await api.connectServer(process.env.HS_TEST_HUB);
       const remote=await vscode.workspace.openTextDocument(api.documentUri('src/ops/repo.cpp'));
       assert.match(remote.getText(),/namespace hs/);
     }
-    result={passed:true,checks:['AI MCP refresh','fold ranges','per-function diff','guarded virtual save','waiting list','MCP discovery',...(process.env.HS_TEST_HUB?['server source view']:[])]};
+    result={passed:true,checks:['AI MCP refresh','fold ranges','per-function diff','guarded virtual save','waiting list','MCP discovery','file layout and move','version','read-only folder view',...(process.env.HS_TEST_HUB?['server source view']:[])]};
+  } catch(e) {result={passed:false,error:String(e&&e.stack||e)};throw e;
   } finally {
     ai.dispose();
     await vscode.commands.executeCommand('workbench.action.closeAllEditors');

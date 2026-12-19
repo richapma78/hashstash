@@ -68,6 +68,10 @@ class Repo {
   static std::unique_ptr<Repo> init(const fs::path& root, const std::string& name);
   static std::unique_ptr<Repo> open(const fs::path& start);
   static std::unique_ptr<Repo> open_readonly(const fs::path& root);
+  // Read-only, a store that stands alone as one file (*.hashstash, or any
+  // store.db named directly): there is no project folder around it, so the
+  // settings are the defaults unless a .hs/config.toml lies beside it.
+  static std::unique_ptr<Repo> open_store_file(const fs::path& db);
   // For ops/migrate.h only: opens a store in an older format as it is.
   static std::unique_ptr<Repo> open_migrating(const fs::path& root);
   // The settings in hs_dir/config.toml as they are now (defaults where the
@@ -134,7 +138,7 @@ class Repo {
   void set_coordination_override(Coordination* c) { coord_override_ = c; }
 
  private:
-  Repo(fs::path root, bool read_only = false, bool migrating = false);
+  Repo(fs::path root, bool read_only = false, bool migrating = false, const fs::path& db = fs::path());
   void load_config();
   std::shared_ptr<const Namespace> work_snapshot();
   fs::path root_;

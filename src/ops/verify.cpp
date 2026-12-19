@@ -197,6 +197,14 @@ std::string command_for(const Repo& repo, const std::string& lang, const std::ve
   }
   std::string tmpl = lang == "python" ? repo.config().test_command_python : "";
   if (tmpl.empty()) return "";
+#ifndef _WIN32
+  // Many systems have Python only under the name python3 (macOS, most Linux).
+  if (starts_with(tmpl, "python ")) {
+    static const bool only_python3 = run_command(fs::current_path(), "command -v python >/dev/null 2>&1").code != 0 &&
+                                     run_command(fs::current_path(), "command -v python3 >/dev/null 2>&1").code == 0;
+    if (only_python3) tmpl = "python3" + tmpl.substr(6);
+  }
+#endif
   std::string list;
   for (auto& n : nodes) list += (list.empty() ? "" : " ") + std::string("\"") + n + "\"";
   size_t at = tmpl.find("{tests}");

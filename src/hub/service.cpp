@@ -287,7 +287,7 @@ std::optional<WorkspaceConnection> HubService::connect(const std::string& projec
     std::error_code ec;
     fs::path p = ws.repo().hs_dir() / "config.toml";
     auto t = fs::last_write_time(p, ec);
-    config = ec ? "" : std::to_string(t.time_since_epoch().count()) + "/" + std::to_string(fs::file_size(p, ec));
+    config = ec ? "" : std::to_string((long long)t.time_since_epoch().count()) + "/" + std::to_string((unsigned long long)fs::file_size(p, ec));
   }
   {
     std::lock_guard<std::mutex> g(l.pool);

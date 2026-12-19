@@ -14,77 +14,27 @@
 #include <thread>
 
 #include "hub/backend.h"
+#include "hub/dist.h"
 #include "hub/service.h"
 #include "hub/workspace.h"
 #include "hub/lan.h"
 #include <set>
 
+#include "core/version.h"
 #include "mcp/server.h"
 #include "ops/migrate.h"
+#include "ops/usage.h"
 #include "ops/cleanup.h"
 #include "ops/identity.h"
 #include "ops/query.h"
 #include "web/access_ui.h"
+#include "web/help.h"
 #include "ops/publish.h"
 #include "ops/repo.h"
 #include "web/ui.h"
 
 using namespace hs;
 using json = nlohmann::json;
-
-static const char* kUsage = R"(hshub - hashstash hub server
-
-  hshub serve   [--root dir] [--host 0.0.0.0] [--port 7420] [--verify-on-push] [--token secret]
-                [--review-token secret] [--cache dir] [--force-cache]
-                [--name hostname] [--discovery-port 7420] [--no-discovery]
-                [--no-firewall] [--no-elevate] [--allow-remote]
-  hshub firewall [--port 7420] [--discovery-port 7420] [--no-discovery]
-                                                         configure Windows LAN rules (Administrator)
-  hshub create  <project> [--root dir]
-  hshub list    [--root dir]
-  hshub migrate [project...] [--no-backup] [--root dir]  convert stores made by an older hshub to the current
-                                                         format (hub stopped; keeps a copy of each). Each project
-                                                         starts again from its current state as a first commit
-  hshub publish <project> [--branch main] [--background] [--root dir]
-                                                         --background: at low CPU, disk and memory priority
-  hshub user add <name> [--password p] [--root dir]      someone who can sign in to the pages
-  hshub key orchestrator <project> [--days 30] [--label l] [--root dir]
-                                                         make an orchestrator key here instead
-  hshub cleanup <project> [plan] [--path "*.npz,artifacts/**"] [--import-ignore] [--no-unreachable]
-                [--sizes] [--root dir]                   what a cleanup would delete (reads only)
-  hshub cleanup <project> apply --confirm <token> --by <name> --reason "why" [same options] [--compact]
-                                                         delete it, recorded as run on the hub machine by <name>
-  hshub deletions <project> [--limit 20] [--root dir]    who deleted what from stored history, when and why
-
-Clients use http://<host>:<port>/<project> as their remote:
-  hs remote add origin http://localhost:7420/myproject
-Agents can use the hub's MCP endpoint directly: http://<host>:<port>/mcp/<project>
-Review pages for people: http://<host>:<port>/ui
-By default the hub advertises this computer's hostname on the local IPv4 network.
-HTTP, MCP and discovery accept only loopback or directly connected subnet clients.
---host overrides the listen address; --name overrides the advertised hostname.
-HS_HUB_HOST / HS_HUB_NAME / HS_HUB_PORT / HS_HUB_DISCOVERY_PORT are defaults for these options.
-Windows firewall rules permit only LocalSubnet on Private/Domain LAN/Wi-Fi networks.
-The first LAN start requests Windows administrator consent to install those rules.
---no-elevate fails instead of prompting; --no-firewall leaves rules to the administrator.
---host 127.0.0.1 disables LAN discovery and firewall setup (local-only operation).
---allow-remote explicitly disables the HTTP subnet restriction; firewall rules remain LAN-only.
-No router forwarding or UPnP is configured. Clients find local hubs with hs discover.
-With --token (or HS_HUB_TOKEN), clients must send the same token (HS_TOKEN), and the
-review pages ask for it once per browser.
-With --review-token (or HS_HUB_REVIEW_TOKEN), recording a person's review on the pages
-needs that token too, so only people you give it to can mark commits as human reviewed.
-Publishing is set per project in <root>/<project>/.hs/config.toml under [publish].
---cache sets where workspaces for non-SQLite backends are kept; --force-cache uses such a
-cached workspace even with SQLite, to run exactly the way a scaled hub runs.
-People sign in to the pages (accounts from "hshub user add"; this machine is the root
-of trust) and create orchestrator keys per project under Access. The orchestrator
-issues worker keys (hs key issue); agents send theirs as X-HS-Key (HS_WORK_KEY).
-A project with keys refuses changes without one; reading stays open.
-Agents get their events (requests, granted locks, finished requests) from
-POST /api/p/<project>/coord {"method":"events","agent":..,"after":..,"wait":seconds},
-which waits up to 60 s for one, or as webhooks (hs subscribe <url>).
-)";
 
 #include "core/diagnostics.h"
 #include "core/diagnostics.h"
@@ -97,7 +47,7 @@ std::map<std::string, std::string> opts(int argc, char** argv, std::vector<std::
     if (a == "--verify-on-push" || a == "--force-cache" || a == "--no-discovery" ||
         a == "--no-firewall" || a == "--no-elevate" || a == "--allow-remote" || a == "--import-ignore" ||
         a == "--no-unreachable" || a == "--sizes" || a == "--compact" || a == "--background" ||
-        a == "--no-backup") o[a] = "1";
+        a == "--no-backup" || a == "--json") o[a] = "1";
     else if (starts_with(a, "--") && i + 1 < argc) o[a] = argv[++i];
     else pos.push_back(a);
   }
@@ -113,7 +63,8 @@ std::string get(const std::map<std::string, std::string>& o, const std::string& 
 const std::set<std::string> kReadTools = {"hs_status", "hs_state", "hs_files", "hs_read_file", "hs_queue", "hs_find", "hs_list", "hs_view", "hs_context", "hs_graph",
                                           "hs_locks", "hs_tests", "hs_missing_tests", "hs_diff", "hs_show",
                                           "hs_reviews", "hs_test_summary", "hs_log", "hs_history", "hs_requests",
-                                          "hs_remotes", "hs_inbox", "hs_cleanup_plan", "hs_deletions"};
+                                          "hs_remotes", "hs_inbox", "hs_cleanup_plan", "hs_deletions",
+                                          "hs_version", "hs_update_check", "hs_client_setup"};
 
 // Who a request acts as (ops/identity.h), from what the hub checked: today the
 // access key in X-HS-Key; without one, only the name the session declared.
@@ -169,21 +120,6 @@ std::string mcp_refusal(Access& access, const std::string& project, const Princi
   return "";
 }
 
-// This program's own path ("" if it cannot be told).
-std::string own_executable() {
-#ifdef _WIN32
-  std::wstring path(32768, L'\0');
-  DWORD n = GetModuleFileNameW(nullptr, path.data(), (DWORD)path.size());
-  if (!n || n >= path.size()) return "";
-  path.resize(n);
-  return to_generic(fs::path(path));
-#else
-  std::error_code ec;
-  auto p = fs::read_symlink("/proc/self/exe", ec);
-  return ec ? "" : to_generic(p);
-#endif
-}
-
 int serve(const std::map<std::string, std::string>& o) {
   std::string root = get(o, "--root", "hub-data");
   auto env = [](const char* name, const std::string& fallback) {
@@ -203,6 +139,11 @@ int serve(const std::map<std::string, std::string>& o) {
   int discovery_port = port_option("--discovery-port", "HS_HUB_DISCOVERY_PORT");
   bool local_only = host == "127.0.0.1" || host == "localhost" || host.rfind("127.", 0) == 0;
   bool advertise = !local_only && !o.count("--no-discovery");
+  const std::string own_url = "http://" + (local_only ? host : hostname) + ":" + std::to_string(port);
+#ifndef HS_SOURCE_URL
+#define HS_SOURCE_URL ""
+#endif
+  Distribution dist(from_utf8(get(o, "--clients", env("HS_HUB_CLIENTS", ""))), get(o, "--source", env("HS_SOURCE_URL", HS_SOURCE_URL)));
   if (!local_only && !o.count("--no-firewall")) {
     try { ensure_lan_firewall(port, advertise ? discovery_port : 0); }
     catch (const std::exception& e) {
@@ -349,6 +290,9 @@ int serve(const std::map<std::string, std::string>& o) {
   asite.access = &access;  // no lock (asite.mu): see /ui/login
   asite.project_exists = [&](const std::string& name) { return backend->project(name, false) != nullptr; };
   mount_access_ui(srv, asite);
+  // What this hub hands out to the machines that work with it (hub/dist.h).
+  mount_distribution(srv, dist, own_url);
+  mount_help(srv, &dist, own_url);
   srv.Get("/api/projects", [&](const httplib::Request& req, httplib::Response& res) {
     if (!authorized(req, res)) return;
     res.set_content(json{{"projects", backend->projects()}}.dump(), "application/json");
@@ -431,7 +375,9 @@ int serve(const std::map<std::string, std::string>& o) {
         // Who acts, and the hub's rules for what they may do (cleanup).
         repo.set_actor(actor);
         repo.set_authority(&hub_authority());
-        out = McpServer(repo).handle(msg);
+        McpServer mcp(repo);
+        mcp.set_hub(hub_url_of(req.get_header_value("Host"), own_url), project, &dist);
+        out = mcp.handle(msg);
         agent = repo.agent();
         return "";
       };
@@ -532,6 +478,8 @@ int serve(const std::map<std::string, std::string>& o) {
   std::cout << "hshub serving " << to_generic(fs::absolute(from_utf8(root))) << " on http://" << host << ":" << port
             << (token.empty() ? "" : " (token required)") << "\n  review pages: http://" << (local_only ? host : hostname) << ":" << port
             << "/ui\n  MCP: http://" << (local_only ? host : hostname) << ":" << port << "/mcp/<project>"
+            << "\n  help: " << own_url << "/ui/help\n  client downloads: " << dist.downloads().size() << " (" << own_url
+            << "/api/version; more go in " << to_generic(dist.dir()) << ")"
             << (advertise ? "\n  LAN discovery: UDP " + std::to_string(discovery_port) : "\n  LAN discovery: disabled")
             << (o.count("--allow-remote") ? "\n  HTTP remote clients: explicitly enabled" : "\n  HTTP access: local subnets only") << std::endl;
   bool ok = srv.listen_after_bind();
@@ -553,12 +501,32 @@ int main(int argc, char** argv) {
   std::vector<std::string> pos;
   auto o = opts(argc, argv, pos);
   if (pos.empty() || pos[0] == "help") {
-    std::cout << kUsage;
+    std::cout << hshub_usage();
     return 0;
   }
   try {
     std::string root = get(o, "--root", "hub-data");
     if (pos[0] == "serve") return serve(o);
+    if (pos[0] == "version" || pos[0] == "--version") {
+      if (o.count("--json")) std::cout << version_json("hshub").dump(2) << "\n";
+      else std::cout << version_line("hshub") << "\n";
+      return 0;
+    }
+    if (pos[0] == "clients") {
+      Distribution dist(from_utf8(get(o, "--clients", "")), "");
+      json list = json::array();
+      for (auto& d : dist.downloads()) list.push_back(d.to_json(""));
+      if (o.count("--json")) {
+        std::cout << json{{"folder", to_generic(dist.dir())}, {"downloads", list}}.dump(2) << "\n";
+        return 0;
+      }
+      std::cout << "Client downloads (the hub's own programs, then " << to_generic(dist.dir()) << "):\n";
+      for (auto& d : list)
+        std::cout << "  " << d.value("file", "") << "  " << d.value("version", "?") << " build " << d.value("build", "?") << "  "
+                  << d.value("size", 0ULL) << " bytes  sha256 " << d.value("sha256", "").substr(0, 16) << "...\n";
+      if (list.empty()) std::cout << "  (none)\n";
+      return 0;
+    }
     if (pos[0] == "firewall") {
       ensure_lan_firewall(std::stoi(get(o, "--port", "7420")),
                           o.count("--no-discovery") ? 0 : std::stoi(get(o, "--discovery-port", "7420")));
@@ -679,7 +647,7 @@ int main(int argc, char** argv) {
       std::cout << publish(ws->repo(), get(o, "--branch", "")).dump(2) << "\n";
       return 0;
     }
-    std::cerr << kUsage;
+    std::cerr << hshub_usage();
     return 2;
   } catch (std::exception& e) {
     std::cerr << "hshub: " << e.what() << "\n";

@@ -30,3 +30,24 @@ test('AI MCP edits the store, exposes diffs and queues a different editor',async
     assert.equal((await f.client.call('hs_queue',{target:region.target}))[0].holder,'fixture-owner');
   } finally {ai.dispose();await new Promise(r=>setTimeout(r,200));await f.close();}
 });
+test('a file is arranged by moving rows, and the client says what it is',async()=>{
+  const f=await fixture();
+  try {
+    await f.client.call('hs_add_def',{file:'calc.py',code:'def sub(a, b):\n    return a - b\n',reason:'A second function to arrange'});
+    const names=async()=>(await f.client.call('hs_layout',{file:'calc.py'})).rows.filter(r=>r.type==='definition').map(r=>r.name);
+    assert.deepEqual(await names(),['add','sub']);
+    const before=(await f.client.call('hs_read_file',{file:'calc.py'})).code;
+    const sub=(await f.client.call('hs_layout',{file:'calc.py'})).rows.find(r=>r.name==='sub');
+    const add=(await f.client.call('hs_layout',{file:'calc.py'})).rows.find(r=>r.name==='add');
+    await f.client.call('hs_move',{blocks:[sub.block],before:add.block,reason:'Arrange the file in VS Code'});
+    assert.deepEqual(await names(),['sub','add']);
+    const after=(await f.client.call('hs_read_file',{file:'calc.py'})).code;
+    assert.notEqual(after,before);assert.ok(after.indexOf('def sub')<after.indexOf('def add'));
+    assert.match(after,/return a \+ b\n/);assert.match(after,/return a - b\n/);
+    const version=await f.client.call('hs_version');
+    assert.equal(version.program,'hs');assert.match(version.version,/^\d+\.\d+\.\d+$/);assert.equal(version.project,'editor-test');
+    assert.ok(version.store_format>=7);
+    // No hub behind this store: the check says so instead of guessing.
+    await assert.rejects(f.client.call('hs_update_check',{}),/hub|remote|origin/i);
+  } finally {await f.close();}
+});

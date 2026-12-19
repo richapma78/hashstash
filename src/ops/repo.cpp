@@ -11,8 +11,8 @@ namespace hs {
 
 Hash empty_namespace(Store& s) { return put_namespace(s, Namespace{}); }
 
-Repo::Repo(fs::path root, bool read_only, bool migrating) : root_(std::move(root)), read_only_(read_only) {
-  store_ = std::make_unique<Store>(to_generic(hs_dir() / "store.db"), read_only, migrating);
+Repo::Repo(fs::path root, bool read_only, bool migrating, const fs::path& db) : root_(std::move(root)), read_only_(read_only) {
+  store_ = std::make_unique<Store>(to_generic(db.empty() ? hs_dir() / "store.db" : db), read_only, migrating);
   load_config();
 }
 
@@ -112,6 +112,10 @@ std::unique_ptr<Repo> Repo::open(const fs::path& start) {
 
 std::unique_ptr<Repo> Repo::open_readonly(const fs::path& root) {
   return std::unique_ptr<Repo>(new Repo(root, true));
+}
+
+std::unique_ptr<Repo> Repo::open_store_file(const fs::path& db) {
+  return std::unique_ptr<Repo>(new Repo(fs::absolute(db).parent_path(), true, false, db));
 }
 
 std::unique_ptr<Repo> Repo::open_migrating(const fs::path& root) {

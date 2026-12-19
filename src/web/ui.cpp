@@ -113,7 +113,7 @@ const char* kCss = R"CSS(
 a{color:var(--acc)}header{background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}
 header .in{max-width:1200px;margin:0 auto;padding:10px 16px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
 header b a{color:var(--fg);text-decoration:none}header nav a{margin-right:14px;color:var(--mut);text-decoration:none}
-.hub-bar{justify-content:space-between}.hub-brand{font-weight:700;color:var(--fg);text-decoration:none}.project-switch{font-size:13px;font-weight:600}
+.hub-bar{justify-content:space-between}.hub-links{display:flex;gap:4px}header .hub-links a{margin:0;padding:4px 10px;border-radius:6px;color:var(--acc)}header .hub-links a[aria-current=page]{background:var(--goodbg);font-weight:700}.hub-brand{font-weight:700;color:var(--fg);text-decoration:none}.project-switch{font-size:13px;font-weight:600}
 .project-context{border-top:1px solid var(--line)}.project-label{color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.08em}.project-name{color:var(--fg);font-weight:700;font-size:18px;text-decoration:none;overflow-wrap:anywhere}
 header .project-tabs{display:flex;flex-wrap:wrap;gap:4px;margin-left:auto}header .project-tabs a{margin:0;padding:6px 10px;border-radius:6px;font-size:14px}header .project-tabs a[aria-current=page]{background:var(--goodbg);color:var(--good);font-weight:600}
 .project-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-top:22px}.project-card{display:block;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px;color:var(--fg);text-decoration:none;min-width:0}.project-card:hover{border-color:var(--acc);background:var(--soft)}.project-card:focus-visible{outline:2px solid var(--acc);outline-offset:3px}.project-card h2{margin:0 0 10px;color:var(--acc);font-size:19px;overflow-wrap:anywhere}.project-card p{margin:6px 0}.project-card .project-last{overflow-wrap:anywhere;font-size:13px;color:var(--mut)}
@@ -162,7 +162,8 @@ std::string page(const std::string& title, const std::string& project, const std
   }
   return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
          "<title>" + esc(title) + (project.empty() ? "" : " · " + esc(project)) + " · Hashstash hub</title><style>" + kCss + "</style></head><body><header><div class=\"in hub-bar\"><a class=\"hub-brand\" href=\"/ui\">Hashstash hub</a>"
-         "<a class=\"project-switch\" href=\"/ui\">All projects</a></div>" + nav +
+         "<nav class=\"hub-links\"><a class=\"project-switch\" href=\"/ui\">All projects</a>"
+         "<a class=\"project-switch\" href=\"/ui/help\"" + std::string(section == "help" ? " aria-current=\"page\"" : "") + ">Help</a></nav></div>" + nav +
          "</header><main>" + body + "</main></body></html>";
 }
 
@@ -309,7 +310,7 @@ std::string project_home_page(Repo& repo, const std::string& project) {
   auto shortcut = [&](const std::string& suffix, const std::string& label, const std::string& description) {
     o += "<a class=\"project-card\" href=\"" + base + suffix + "\"><h2>" + label + "</h2><p>" + description + "</p></a>";
   };
-  shortcut("/source", "Browse source", "Explore this project's folders, files and foldable fragments.");
+  shortcut("/source", "Browse source", "Explore this project's folders, files and foldable blocks; search files, definitions and code.");
   shortcut("/commits", "View commits", "Browse this project's history, changes and reviews.");
   shortcut("/work", "Uncommitted changes", "Inspect changes in this project's working state.");
   shortcut("/tests", "Tests", "View test results for this project.");
@@ -512,8 +513,10 @@ std::string tests_page(Repo& repo, const std::string& project, const httplib::Re
 std::string def_page(Repo& repo, const std::string& project, const std::string& name) {
   json c = context_of(repo, name, true, false);
   std::string q = c.value("name", name);
+  std::string file = q.substr(0, q.find(':'));
   std::string o = "<h1><code>" + esc(q) + "</code></h1><p class=\"meta\">" + esc(c.value("kind", "")) + " &middot; #" +
-                  esc(c.value("hash", "")) + "</p>";
+                  esc(c.value("hash", "")) + " &middot; in <a href=\"/ui/p/" + url_enc(project) + "/source?path=" + url_enc(file) +
+                  "#def=" + url_enc(q) + "\">" + esc(file) + "</a></p>";
   if (c.contains("locked_by"))
     o += "<p>" + badge("warn", "locked by " + c["locked_by"].value("holder", "") + " until " + c["locked_by"].value("until", "")) + "</p>";
   // Tests: the summary first, then each test's latest result on this code.
@@ -570,6 +573,21 @@ std::string def_page(Repo& repo, const std::string& project, const std::string& 
     for (auto& x : c["callers"])
       if (seen.insert(x.value("caller", "")).second) o += def_link(project, x.value("caller", "")) + " ";
     o += "</p>";
+  }
+  if (c.contains("callees") && !c["callees"].empty()) {
+    o += "<h2>Calls</h2><p>";
+    std::set<std::string> seen;
+    std::string outside;
+    for (auto& x : c["callees"]) {
+      std::string to = x.value("callee", "");
+      if (!to.empty()) {
+        if (seen.insert(to).second) o += def_link(project, to) + " ";
+      } else if (seen.insert("call:" + x.value("call", "")).second) {
+        outside += "<code>" + esc(x.value("call", "")) + "</code> ";
+      }
+    }
+    o += "</p>";
+    if (!outside.empty()) o += "<p class=\"meta\">Not defined in this project, or not told apart: " + outside + "</p>";
   }
   if (!c["history"].empty()) {
     o += "<h2>History</h2><table><tr><th>Commit</th><th>Change</th><th>Message</th><th>When</th></tr>";
@@ -684,6 +702,25 @@ void mount_ui(httplib::Server& srv, const UiSite& site_in) {
   });
   srv.Get(P + "/source", [=](const httplib::Request& req, httplib::Response& res) {
     guarded(res, [&](const UiSite& view) { return source_browser_page(need_repo(view, req.matches[1]), req.matches[1], req.get_param_value("path")); });
+  });
+  srv.Get(P + "/search", [=](const httplib::Request& req, httplib::Response& res) {
+    guarded(res, [&](const UiSite& view) {
+      return source_search_page(need_repo(view, req.matches[1]), req.matches[1], req.get_param_value("q"), req.has_param("code"));
+    });
+  });
+  // A stored file as text (or, a binary one, as a download). Never a page: nothing in it is run.
+  srv.Get(P + "/raw", [=](const httplib::Request& req, httplib::Response& res) {
+    std::string text;
+    bool binary = false;
+    guarded(res, [&](const UiSite& view) {
+      text = source_raw(need_repo(view, req.matches[1]), req.get_param_value("path"), binary);
+      return std::string(" ");
+    });
+    if (res.status != 200 && res.status != -1 && res.status != 0) return;
+    std::string path = req.get_param_value("path");
+    res.set_header("X-Content-Type-Options", "nosniff");
+    if (binary) res.set_header("Content-Disposition", "attachment; filename=\"" + url_enc(path.substr(path.find_last_of('/') + 1)) + "\"");
+    res.set_content(text, binary ? "application/octet-stream" : "text/plain; charset=utf-8");
   });
   srv.Get(P + R"(/commit/([0-9a-z#]+))", [=](const httplib::Request& req, httplib::Response& res) {
     guarded(res, [&](const UiSite& view) {

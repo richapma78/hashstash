@@ -11,7 +11,7 @@ It is language-agnostic. Python comes first, then C and C++.
 
 For a visual overview open [`docs/index.html`](index.html). For step-by-step use by
 hand (build, edit, test, hub, publish, agents), open [`docs/guide.html`](guide.html).
-This file is the technical design. The current operational contract, including local verification, server checkouts, VS Code, diagnostics and dual-repository publication, is in [WORKFLOW.md](WORKFLOW.md).
+This file is the technical design. For how the whole system works, written for people, read [MANUAL.md](MANUAL.md); to install it, [INSTALL.md](INSTALL.md). The current operational contract, including local verification, server checkouts, VS Code, diagnostics and dual-repository publication, is in [WORKFLOW.md](WORKFLOW.md).
 
 ## 1. Programs
 
@@ -42,9 +42,9 @@ Code lives in the database. There is no checked-out working tree of source files
 Compilers need files on disk. A single file can be piped in (`gcc -x c -`), but
 `#include`, Python `import` and build systems all expect a real folder tree. So
 `render` is the bridge, and it is incremental: only files whose content changed are
-rewritten, so make, ninja and CMake rebuild the minimum. A later option is a
-virtual filesystem (ProjFS on Windows, FUSE on Linux) that shows the store as a live,
-read-only source tree, generated on demand.
+rewritten, so make, ninja and CMake rebuild the minimum. For looking rather than
+building, `hs browse` shows the store in the file manager as a live, read-only
+folder generated on demand (section 8a).
 
 ## 3. Data model
 
@@ -854,6 +854,61 @@ publish. Git history that was already pushed still has it, so rotate any secret 
 was published. `hs render` still writes everything, because a local build needs it.
 A namespace without rules has no `git_ignore` key, so older hashes are unchanged.
 
+## 8a. A store as a folder
+
+`hs browse` serves a store to the machine's own file manager (`src/web/dav.h`,
+`src/ops/browse.h`; for users, [EXPLORER.md](EXPLORER.md)).
+
+* **WebDAV, read-only.** Explorer (the WebClient service) and Finder
+  (`mount_webdav`) both open a WebDAV address as a folder with nothing installed.
+  The server answers `OPTIONS`, `PROPFIND` (depth 0 and 1), `GET` and `HEAD` (with
+  ranges) and refuses every method that writes with 403. It is a small HTTP/1.1
+  server of its own, because the hub's HTTP library does not pass `PROPFIND` through.
+* **This machine only.** It binds to 127.0.0.1, and refuses a request whose `Host`
+  is not this machine's own address, so a web page elsewhere cannot reach it under a
+  name that resolves here.
+* **Nothing on disk.** A file's bytes are rendered from the store when read; sizes
+  are remembered by content hash. The store is opened read-only and reopened every
+  1.5 seconds at most, so the folder follows the working state (or `--at <ref>`) and
+  holds no snapshot while nobody looks.
+* **Dates.** A file as it is in the last commit carries that commit's time; one
+  changed since carries the time the view was taken.
+* **One server per store**, started in the background without a window, on a port
+  derived from the store's path (7440 to 7479), noted in a per-user state file, and
+  ended after `--idle` minutes without a request.
+* **`.hashstash` files.** `hs browse --export` writes a whole store as one file with
+  `VACUUM INTO` (consistent while others write, no sidecar files) and removes its
+  locks; `Repo::open_store_file` opens such a file. `hs browse --link` writes a
+  pointer file that names the `.hs/store.db` beside it. Anything else is refused.
+
+## 8b. Versions, and what a hub hands out
+
+Every program knows its release, its build stamp, the system it was built for and
+the store format it reads (`src/core/version.h`): `hs version`, `hshub version`, the
+MCP tool `hs_version`, `GET /api/version`.
+
+A hub hands out client programs (`src/hub/dist.h`): its own `hs` and `hshub` for its
+own system, and whatever is in its `clients` folder for the others, named
+`<program>-<platform>` with a `.json` beside each saying what it is
+(`cmake --build <dir> --target clients` writes both).
+
+| Address | Gives |
+|---|---|
+| `GET /api/version` | the hub's version and every download |
+| `GET /api/update?program=&platform=&version=&build=` | whether a newer one than that is here, and how to install it |
+| `GET /api/client-setup?project=&os=` | how a new machine joins: install, clone, work, push |
+| `GET /install.sh`, `/install.ps1` | the install scripts, with this hub's address in them |
+| `GET /download/<file>`, `<file>.sha256` | a download and its checksum |
+
+The MCP tools `hs_update_check` and `hs_client_setup` give the same answers, so an
+agent that reaches a hub can set up a local store that pushes back to it. On a
+client they ask the hub of the project's `origin`. **Nothing updates by itself:** the
+order is hub first, then each client checks (`hs version --check`) and runs the
+install command when it wants the newer build. Versions compare by release, then by
+build stamp. On macOS and Linux programs install to `/opt/hashstash/bin`, put on the
+PATH by `/etc/paths.d/hashstash` or `/etc/profile.d/hashstash.sh`
+([INSTALL.md](INSTALL.md)).
+
 ## 9. Commands (`hs`)
 
 ```
@@ -884,7 +939,11 @@ hs verify [--all] [-v]           policy checks and linked tests; required before
 hs show [commit]                 per-function line diffs, test summaries, reviews
 hs review [commit] approve|changes|comment [-m text]
 hs reviews                       review flags of recent commits
-hs ui [--port 7421]              review pages in the browser
+hs ui [--port 7421]              review pages and the help in the browser
+hs browse [path] [--at ref]      show a store in Explorer / Finder as a read-only folder
+hs browse --list | --stop | --export <file.hashstash> | --link | --register
+hs version [--json] [--check [--hub url]]
+                                 what this client is; whether its hub hands out a newer one
 hs tests ...                     show / link / unlink / suggest / autolink / missing / summary
 hs note <name> <a>-<b> <text>    comment on a region, kept beside the code
 hs why <name> <text>             record origin / design / change context
@@ -929,6 +988,10 @@ hs fragment <name> <lines>       cut a fragment out of a large definition
 ```
 hshub serve --root <dir> [--port 7420] [--token T] [--review-token R] [--cache dir] [--force-cache]
                                   HTTP sync, locks, MCP at /mcp/<project>, review pages at /ui
+hshub serve ... [--clients dir] [--source url]
+                                  the folder of client programs it hands out; where its source is
+hshub version [--json]            what this hub is
+hshub clients [--clients dir]     what it hands out
 hshub create <project> --root <dir>
 hshub list --root <dir>
 hshub publish <project> --root <dir> [--branch b] [--background]
@@ -956,7 +1019,7 @@ keys, revoke keys, and switch key protection on or off.
 The same tool set is served by `hs mcp` (stdio, local project) and by `hshub`
 (HTTP, hosted projects). Tools describe themselves, so agents need no imported skill:
 
-`hs_status`, `hs_find`, `hs_list`, `hs_view`, `hs_context`, `hs_graph`, `hs_lock`,
+`hs_version`, `hs_update_check`, `hs_client_setup`, `hs_status`, `hs_find`, `hs_list`, `hs_view`, `hs_context`, `hs_graph`, `hs_lock`,
 `hs_unlock`, `hs_locks`, `hs_work`, `hs_request`, `hs_requests`,
 `hs_request_respond`, `hs_inbox`, `hs_use_key`, `hs_edit_def`, `hs_add_def`, `hs_delete_def`, `hs_layout`, `hs_move`, `hs_tests`,
 `hs_link_tests`, `hs_unlink_tests`, `hs_missing_tests`, `hs_note`, `hs_why`, `hs_diff`,
@@ -982,7 +1045,10 @@ definitions without tests.
 
 ## 11. Implementation
 
-* C++20, CMake, Ninja. Windows (MinGW-w64 GCC and MSVC) and Linux (GCC, Clang).
+* C++20, CMake, Ninja. Windows (MinGW-w64 GCC and MSVC), Linux (GCC, Clang) and
+  macOS (Apple Clang; one build for Apple and Intel processors with
+  `-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"`, macOS 11 or later). The published
+  source is built and tested on macOS and Linux by `.github/workflows/build.yml`.
 * Libraries, all permissively licensed and fetched by CMake:
   SQLite (storage), tree-sitter with the Python, C, C++ and GDScript grammars (parsing),
   BLAKE3 (hashing), nlohmann/json (MCP and wire format), cpp-httplib (hub and sync).
@@ -998,9 +1064,12 @@ src/mcp/       MCP protocol and tool definitions
 src/cli/       hs
 src/hub/       hub service, storage interfaces, SQLite backend, workspaces, access keys
 src/server/    hshub (HTTP server, job worker)
-src/web/       review pages (served by hs ui and hshub), sign-in and access pages (hshub)
+src/web/       review pages (served by hs ui and hshub), sign-in and access pages (hshub),
+               help pages made from docs/ (help.cpp), the folder view of a store (dav.cpp)
+tools/         hub scripts for Windows (hub/, install-hub.ps1), macOS install, launch
+               agent, package and Finder scripts (macos/), fetch-clients
 tests/         unit tests, round-trip fixtures, smoke.sh, mcp_smoke.py, live_hub.sh, live_python.sh,
-               live_access.sh
+               live_access.sh, live_install.sh (a new machine joins a hub), test_platform.cpp
 ```
 
 ## 12. Milestones

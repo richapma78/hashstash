@@ -27,7 +27,12 @@
 #include "ops/verify.h"
 #include "ops/work.h"
 
+#include "core/version.h"
+#include "hub/dist.h"
 #include "mcp/server.h"
+#include "ops/browse.h"
+#include "ops/usage.h"
+#include "web/help.h"
 #include "web/ui.h"
 #include "hub/lan.h"
 
@@ -42,146 +47,6 @@
 using namespace hs;
 
 namespace {
-
-const char* kUsage = R"(hs - hashstash, version control for AI/SI agentic coding
-
-Project
-  hs init [name]                      create a project store (.hs/) here
-  hs migrate [--no-backup]            convert this project's store, made by an older hashstash, to
-                                      the current format: the project starts again from its current
-                                      state as a first commit (keeps a copy of the store as it was;
-                                      the commits and history of before are not carried over)
-  hs import <path> [--prefix dir]     bring in existing code: split, index, graph
-  hs render [--out dir] [--at ref] [--full]
-                                      generate source files (default out: ./out); only files
-                                      an update touched are regenerated (--full: all of them)
-  hs status                           uncommitted changes, locks, open edits
-
-Browse
-  hs ls [prefix]                      list definitions
-  hs view <name>                      show a definition's code
-  hs find <words>                     search names, signatures, docstrings
-  hs context <name>                   everything about a definition: code, notes,
-                                      context history, tests, callers, changes
-
-Edit (code lives in the store; edits happen in scratch files)
-  hs edit <name>...                   lock definitions and open them for editing; says how long
-                                      the locks last (store your edits within that time)
-  hs new <file>[:<Class>] [--after n] add a section for new code
-  hs update [-m reason]               store the edits from the scratch files: each is stored only
-                                      under the lock it was opened with (its key is in the section
-                                      header) and if the definition is still as it was opened
-  hs rm <name>                        delete a definition
-  hs rm --file <path>...              delete whole files (or every file under a folder)
-  hs layout <file>                    the file's rows in order: definitions, and the texts between
-                                      them (text:<id>)
-  hs move <block>... --before <block> | --after <block> | --up[=n] | --down[=n]  [-m reason]
-                                      move blocks within their file; only where they stand is
-                                      written, not their content, so no lock on them is needed.
-                                      Past the first or last row of a class a block leaves it
-
-Review and history
-  hs diff [name] [--from ref] [--to ref] [--stat]
-  hs commit -m "what changed and why" [name...] [--keep-locks] [--resolves ids]
-                                      commits what you wrote, never another agent's changes;
-                                      with names (definitions, or a file path) only those
-  hs log [name] [-n N]
-  hs history [-n N]                   lifecycle steps (import, update, commit, verify...)
-  hs rollback @<id>                   restore a step's state (the latest stays in history)
-  hs verify [name...] [--all] [-v]    check policy and run linked tests (one line per function)
-                                      on what your commit will take (the same names)
-  hs show [commit]                    a commit: per-function line diffs, test summary, reviews
-  hs review [commit] approve|changes|comment [-m text]
-                                      record your review (a person's, or an AI's under an agent)
-  hs reviews [-n N]                   review flags of recent commits
-  hs ui [--port 7421] [--no-open]     review pages in the browser for this project
-
-Cleanup (deleting stored history, on the record)
-  hs cleanup [plan] [--path "*.npz,artifacts/**"] [--import-ignore] [--no-unreachable] [--sizes]
-                                      what would be deleted: old versions of matching files
-                                      and objects nothing retained refers to (reads only)
-  hs cleanup apply --confirm <token> -m "why" [same options] [--compact]
-                                      delete exactly what that plan listed; recorded with who
-                                      ran it, how that was established, when and why
-  hs deletions [-n N]                 who deleted what, when and why
-
-Tests (many per definition)
-  hs tests <name>                     linked tests and suite hash
-  hs tests link <name> <test>...      link test cases to a definition
-  hs tests unlink <name> <test>...
-  hs tests suggest <name>             tests that call it
-  hs tests autolink                   link suggested tests wherever none are linked
-  hs tests missing                    definitions with no tests
-  hs tests summary [prefix] [--problems]  results per function: "18/20 passed, 2 failed"
-
-Notes and context
-  hs note <name> <from>-<to> <text>   comment on a line region (kept beside the code)
-  hs note rm <name> <id>
-  hs why <name> <text> [--kind origin|design|change|note] [--source ref]
-
-Locks and work items (many agents on one codebase)
-  hs work start <id> --title "..." [--kind feature|bug|chore] [--priority N] [--link url]
-                                      what you are working on: locks and requests carry it
-  hs work [status] | list [--all] | done [id] | abandon [id]
-  hs lock <name>... | hs unlock <name>... [--force] | hs locks
-                                      lock prints each lock's key and how long it lasts. If someone
-                                      else holds it you are put in the queue for it and told how
-                                      long to wait and the delay to run (exit 5); with --need the
-                                      change is logged to the holder instead (exit 4). A lock lasts
-                                      a fixed time ([locks] minutes) and is never renewed: commit
-                                      before it runs out, or lock it again (from the back of the
-                                      queue, when others are waiting)
-  hs delay --retest-in <seconds> [--lock <name> [--agent <agent>] [--project <dir>]]
-                                      wait for a lock: returns when the time is up - or, given the
-                                      lock waited for, as soon as it is handed to you (it is taken
-                                      for you then) or free - and says to try again immediately
-  hs request <name> --need "..." [--test-file f --test-code file|-]
-                                      someone holds it: ask them to make your change before they
-                                      commit it (your tests get linked to it), instead of waiting
-  hs request <name> --lock            queue for the lock instead (yours when released)
-  hs request accept|decline|cancel <id> [--reason "..."]
-  hs requests [--all] [--closed]
-  hs commit ... --resolves 3,4        commit that makes requested changes (required while
-                                      requests are open on what you commit; [work] requests)
-  hs inbox [--wait S] [--peek] [--follow]
-                                      your events: new requests, answers, locks handed to you,
-                                      requests done (exit 3 when there is nothing)
-  hs subscribe <url> | unsubscribe <url>   have the hub post your events to a webhook
-
-Access keys (a hub project with keys refuses changes without one)
-  hs key [whoami]                     which key you present (HS_WORK_KEY / HS_ORCH_KEY)
-  hs key issue <work item> --title "..." [--scope "src/**,docs/*"] [--hours 24] [--label l]
-                [--out file]          orchestrator: a key for one agent's work; it acts as
-                                      that work item (a fresh agent with a new key carries on)
-  hs key list | hs key revoke <id>    orchestrator: the project's keys
-  Orchestrator keys are made by a person on the hub's pages (Access), or hshub key orchestrator.
-
-Call graph
-  hs graph callers|callees|reach|impact <name> [--depth N]
-  hs graph path <from> <to>
-  hs graph unused | cycles | entry
-
-Hub (hshub)
-  hs discover [--wait-ms 1500] [--discovery-port 7420] [--json]
-                                      find advertised hubs on the local network (no credentials sent)
-  hs remote add <name> <url>          e.g. hs remote add origin http://localhost:7420/myproject
-  hs clone <url> [dir]                copy a hub project
-  hs push [remote] [branch]           send verified commits (and your locks) to the hub
-  hs pull [remote] [branch]           fast-forward from the hub (and receive its locks)
-  hs publish [branch]                 render into the [publish] git working copy, commit, push
-  hs gitignore [list]                 paths kept in hashstash but never published to git
-  hs gitignore add <path|glob> --reason "..."   e.g. secrets/, *.env, config/local.toml
-  hs gitignore remove <pattern>       (rules are committed and synced like code)
-  With remote "origin" set, locks are taken on the hub too (HS_OFFLINE=1 to skip).
-
-Agents
-  hs mcp [--channel]                  MCP server over stdio for this project; --channel also
-                                      pushes your events into the session (Claude Code channels)
-
-Global options: --as <agent>   act as this agent (or set HS_AGENT)
-                --json         machine-readable output
-Refs: work, head, head~N, @<history id>, <commit hash prefix>
-)";
 
 struct Args {
   std::vector<std::string> pos;
@@ -198,7 +63,7 @@ const std::vector<std::string> kValueOpts = {"--as", "--prefix", "--out", "--at"
                                              "--title", "--priority", "--link", "--need", "--test-file",
                                              "--test-code", "--reason", "--resolves", "--wait", "--scope",
                                              "--hours", "--retest-in", "--for", "--lock", "--agent", "--project",
-                                             "--wait-ms", "--discovery-port", "--path", "--confirm"};
+                                             "--wait-ms", "--discovery-port", "--path", "--confirm", "--hub", "--export"};
 
 Args parse(int argc, char** argv) {
   Args a;
@@ -293,6 +158,117 @@ int cmd_delay(const Args& a) {
   if (g_json) return out_json({{"waited_seconds", waited}, {"early", !early.empty()}, {"next", next}}), 0;
   std::cout << "Waited " << waited << " seconds. " << next << std::endl;
   return 0;
+}
+
+// hs version [--check [--hub url]]: what this client is and, asked, whether its hub hands out a newer one.
+int cmd_version(const Args& a) {
+  const BuildInfo& me = build_info();
+  json j = version_json("hs");
+  j["executable"] = own_executable();
+  if (!a.has("--check")) {
+    if (g_json) return out_json(j), 0;
+    std::cout << version_line("hs") << "\n";
+    return 0;
+  }
+  std::string hub = a.get("--hub");
+  if (hub.empty()) {
+    // The hub of the project this is run in, if it has one. Only reads.
+    try {
+      if (auto root = Repo::find_root(fs::current_path())) {
+        auto repo = Repo::open_readonly(*root);
+        if (auto u = remote_url(*repo, "origin")) hub = split_remote(*u).first;
+      }
+    } catch (...) {
+    }
+  }
+  if (hub.empty())
+    throw std::runtime_error("which hub? Run this inside a project that has one, or name it: hs version --check --hub http://host:7420");
+  while (!hub.empty() && hub.back() == '/') hub.pop_back();
+  json u = hub_get_json(hub, "/api/update?program=hs&platform=" + url_encode(me.platform) + "&version=" +
+                                 url_encode(me.version) + "&build=" + url_encode(me.build));
+  j["update"] = u;
+  if (g_json) return out_json(j), 0;
+  std::cout << version_line("hs") << "\n";
+  std::cout << "Hub " << hub << ": hshub " << u["hub"].value("version", "?") << " (build " << u["hub"].value("build", "?") << ")\n";
+  if (u.contains("latest"))
+    std::cout << "It hands out " << u["latest"].value("file", "") << " " << u["latest"].value("version", "?") << " (build "
+              << u["latest"].value("build", "?") << ")\n";
+  if (u.value("update_available", false))
+    std::cout << "A newer client is available. To install it (nothing is updated by itself):\n  " << u.value("how", "") << "\n";
+  else std::cout << "No update: " << u.value("note", "") << "\n";
+  return 0;
+}
+
+// hs browse: a store shown in the file manager as a folder (ops/browse.h).
+int cmd_browse(const Args& a) {
+  const bool from_shell = a.has("--shell");  // started by a double-click: there is no terminal to print to
+  try {
+    if (a.has("--register") || a.has("--unregister")) {
+      json r = browse_register(a.has("--register"), a.has("--folders"));
+      if (g_json) return out_json(r), 0;
+      std::cout << r.value("note", "") << "\n";
+      return 0;
+    }
+    if (a.has("--list")) {
+      json list = json::array();
+      for (auto& s : browse_sessions()) list.push_back(s.to_json());
+      if (g_json) return out_json({{"serving", list}}), 0;
+      if (list.empty()) std::cout << "No store is being served.\n";
+      for (auto& s : list)
+        std::cout << s.value("name", "") << "  " << s.value("location", "") << "  (" << s.value("store", "") << ")\n";
+      return 0;
+    }
+    const fs::path path = a.pos.size() > 1 ? from_utf8(a.pos[1]) : fs::current_path();
+    if (a.has("--stop")) {
+      int n;
+      if (a.has("--all")) n = browse_stop(nullptr);
+      else {
+        BrowseTarget t = browse_target(path);
+        n = browse_stop(&t);
+      }
+      if (g_json) return out_json({{"stopped", n}}), 0;
+      std::cout << "Stopped " << n << " server" << (n == 1 ? "" : "s") << ".\n";
+      return 0;
+    }
+    if (a.has("--export") || a.has("--link")) {
+      auto repo = Repo::open(path);
+      if (a.has("--link")) {
+        fs::path file = browse_link(*repo);
+        if (g_json) return out_json({{"file", to_generic(file)}}), 0;
+        std::cout << "Wrote " << to_generic(file) << ": double-click it to open this project's store as a folder"
+                  << " (after hs browse --register, once).\n";
+        return 0;
+      }
+      json r = browse_export(*repo, from_utf8(a.get("--export")));
+      if (g_json) return out_json(r), 0;
+      std::cout << "Wrote " << r.value("file", "") << " (" << r.value("bytes", 0ULL) / 1024 << " KB). " << r.value("note", "") << "\n";
+      return 0;
+    }
+    BrowseTarget target = browse_target(path);
+    BrowseOptions options;
+    options.ref = a.get("--at");
+    if (options.ref == "work") options.ref.clear();
+    options.port = std::stoi(a.get("--port", "0"));
+    options.idle_minutes = std::stoi(a.get("--idle", "120"));
+    options.open = !a.has("--no-open");
+    if (a.has("--serve")) return browse_serve(target, options);
+    json r = browse_start(target, options);
+    if (g_json) return out_json(r), 0;
+    if (from_shell) {
+      if (!r.value("opened", false)) browse_message(r.value("note", "The store is served at " + r.value("url", "")), true);
+      return 0;
+    }
+    std::cout << r.value("name", "") << " is served read-only at " << r.value("url", "") << "\n  In the file manager: "
+              << r.value("location", "") << "\n";
+    if (r.contains("note")) std::cout << "  " << r.value("note", "") << "\n";
+    std::cout << "It follows the store as it changes, and stops by itself after " << options.idle_minutes
+              << " minutes without use (or: hs browse --stop).\n";
+    return 0;
+  } catch (std::exception& e) {
+    if (!from_shell) throw;
+    browse_message(e.what(), true);
+    return 1;
+  }
 }
 
 int cmd_discover(const Args& a) {
@@ -1532,11 +1508,16 @@ int cmd_ui(Repo& repo, const Args& a) {
   site.open = [&](const std::string& p) -> Repo* { return p == name ? &repo : nullptr; };
   site.mu = &mu;
   mount_ui(srv, site);
+  mount_help(srv, nullptr, "");
   srv.Get("/", [](const httplib::Request&, httplib::Response& res) { res.set_redirect("/ui"); });
   std::string url = "http://127.0.0.1:" + std::to_string(port) + "/ui/p/" + name;
   std::cout << "Review pages for " << name << ": " << url << "\n(Ctrl+C to stop)" << std::endl;
-#ifdef _WIN32
+#if defined(_WIN32)
   if (!a.has("--no-open")) ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#elif defined(__APPLE__)
+  if (!a.has("--no-open")) spawn_detached({"/usr/bin/open", url});
+#else
+  if (!a.has("--no-open")) spawn_detached({"xdg-open", url});
 #endif
   if (!srv.listen("127.0.0.1", port)) throw std::runtime_error("cannot listen on port " + std::to_string(port) + " (--port to pick another)");
   return 0;
@@ -1585,7 +1566,7 @@ int main(int argc, char** argv) {
   Args a = parse(argc, argv);
   g_json = a.has("--json");
   if ((!a.pos.empty() && a.pos[0] == "help") || a.has("--help") || a.has("-h")) {
-    std::cout << kUsage;
+    std::cout << hs_usage();
     return 0;
   }
   const std::string cmd = a.pos.empty() ? "discover" : a.pos[0];
@@ -1593,10 +1574,8 @@ int main(int argc, char** argv) {
   try {
     if (cmd == "delay") return cmd_delay(a);
     if (cmd == "discover") return cmd_discover(a);
-    if (cmd == "version" || cmd == "--version") {
-      std::cout << "hs " << HS_VERSION << "\n";
-      return 0;
-    }
+    if (cmd == "version" || a.has("--version")) return cmd_version(a);
+    if (cmd == "browse") return cmd_browse(a);
     if (cmd == "init") return cmd_init(a);
     if (cmd == "clone") return cmd_clone(a);
     if (cmd == "migrate") return cmd_migrate(a);
