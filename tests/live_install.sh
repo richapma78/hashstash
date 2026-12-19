@@ -50,7 +50,8 @@ check "the install script succeeds" '[ $? -eq 0 ]'
 HS="$WORK/opt/bin/hs"
 check "hs is installed and runs" '"$HS" version | grep -q "store format"'
 check "hshub is installed and runs" '"$WORK/opt/bin/hshub" version | grep -q "store format"'
-check "the installed hs is the build the hub hands out" 'cmp "$HS" "$BUILD/hs"'
+# The same build, not necessarily the same bytes: on a Mac the script signs an unsigned program for that Mac.
+check "the installed hs is the build the hub hands out" '[ "$("$HS" version)" = "$("$BUILD/hs" version)" ]'
 check "no PATH file was written (HS_NO_PATH)" '! grep -rqs "$WORK/opt" "$WORK/home"'
 HOME="$WORK/home" HS_NO_PATH=1 HS_PREFIX="$WORK/opt" sh "$WORK/install.sh" >>"$WORK/install.log" 2>&1
 check "installing again over itself succeeds" '[ $? -eq 0 ] && "$HS" version >/dev/null'

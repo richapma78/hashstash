@@ -46,6 +46,13 @@ jobs:
         run: |
           sh tools/macos/make-pkg.sh build build/clients
           ls -l build/clients
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clients-macos
+          path: build/clients/
+          if-no-files-found: error
+      - name: Install the package (to /opt/hashstash, on the PATH)
+        run: |
           sudo installer -pkg build/clients/hashstash-*.pkg -target /
           /opt/hashstash/bin/hs version
           cat /etc/paths.d/hashstash
@@ -67,6 +74,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mnt-project/src" && cd "$RUNNER_TEMP/mnt-project"
           printf 'def greet(name):\n    return "Hello " + name\n' > src/greeter.py
           export HS_AGENT=ci
+          export PATH="$PATH:/opt/hashstash/bin"   # a new terminal has it from /etc/paths.d; this shell is not one
           hs init mounted && hs import src --prefix src && hs commit -m "First commit"
           hs browse --json | tee browse.json
           where=$(sed -n 's/.*"location": *"\([^"]*\)".*/\1/p' browse.json)
@@ -83,11 +91,6 @@ jobs:
         run: |
           /opt/hashstash/share/hashstash/macos/uninstall.sh
           test ! -e /opt/hashstash && test ! -e /etc/paths.d/hashstash
-      - uses: actions/upload-artifact@v4
-        with:
-          name: clients-macos
-          path: build/clients/
-          if-no-files-found: error
 
   linux:
     runs-on: ubuntu-22.04

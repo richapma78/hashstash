@@ -25,6 +25,11 @@ foreach(program hs hshub)
   get_filename_component(ext "${from}" LAST_EXT)
   set(name "${program}-${platform}${ext}")
   configure_file("${from}" "${OUT}/${name}" COPYONLY)
+  # A Mac runs a program only if it is signed, at least for no one in particular
+  # ("ad hoc"); the linker signs the Apple-processor half only. Sign the whole file.
+  if(platform MATCHES "^macos-")
+    execute_process(COMMAND codesign --force --sign - "${OUT}/${name}" ERROR_QUIET)
+  endif()
   file(WRITE "${OUT}/${name}.json"
     "{\"program\": \"${program}\", \"platform\": \"${platform}\", \"version\": \"${version}\", \"build\": \"${build}\"}\n")
   message(STATUS "clients/${name}  ${version} build ${build}")
