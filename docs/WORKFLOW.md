@@ -142,7 +142,7 @@ hs move calc/ops.py:Calculator.clear --up=2             # up two rows; past the 
 
 `hs_layout {file}` and `hs_move {blocks, before | after | up | down, key, done}` are the same over MCP. A move writes only where the blocks stand, never their text, so it needs no checkout of the blocks and takes none: a block can be moved while someone else edits it. It is refused while another agent holds the class around the place, or when it would rename a definition another agent holds.
 
-Moves are made under the **layout lock** of their file, `layout:<file>`, so two agents never rearrange one file at once. It is per file, lasts 60 seconds (`[locks] layout_seconds`), and is released by its holder as soon as the order is right:
+Moves are made under the **layout lock** of their file, `layout:<file>`, so two agents never rearrange one file at once. It is per file, lasts 30 seconds (`[locks] layout_seconds`), and is released by its holder as soon as the order is right:
 
 ```
 hs move calc/ops.py:mul --before calc/ops.py:add        # one move: the lock is taken for the call and released

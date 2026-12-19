@@ -561,7 +561,7 @@ apart (`wblock` and `wplace`), and are locked apart.
 * It is a lock like the others: taken with `hs lock layout:<file>` / `hs_lock`,
   which gives its key and the layout as it is; queued for; handed on; kept on the
   hub when the project has one. Nothing new is stored for it.
-* Its window is its own: `[locks] layout_seconds` (default 60), set beside
+* Its window is its own: `[locks] layout_seconds` (default 30), set beside
   `minutes`. The agent next in line behind one looks again after a quarter of that
   window (5 seconds at least), then twice as long each time.
 * Its holder releases it by hand the moment the order is right: `hs unlock

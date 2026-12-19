@@ -3460,8 +3460,8 @@ TEST(hub_lock_keys_and_queue) {
     // The layout of a file is locked on the hub like anything else, for the
     // hub's short time: the other store's move waits, then goes through.
     json order = lock_layout(*a, "calc/ops.py");
-    CHECK(order["locked"] == "layout:calc/ops.py" && order["expires_in_seconds"].get<long long>() <= 60 &&
-          order["expires_in_seconds"].get<long long>() > 50);
+    CHECK(order["locked"] == "layout:calc/ops.py" && order["expires_in_seconds"].get<long long>() <= 30 &&
+          order["expires_in_seconds"].get<long long>() > 20);
     bool on_hub = false;
     json hub_locks = svc.handle("demo", "locks", {});
     for (auto& l : hub_locks["locks"])
@@ -3471,7 +3471,7 @@ TEST(hub_lock_keys_and_queue) {
     up.blocks = {"calc/ops.py:mul"};
     up.before = "calc/ops.py:add";
     json waits = move_blocks(*b, {up}, "b arranges");
-    CHECK(waits.value("queued", false) && waits["locked_by"] == "agent-a" && waits["retest_in_seconds"] == 15);
+    CHECK(waits.value("queued", false) && waits["locked_by"] == "agent-a" && waits["retest_in_seconds"] == 7);
     json moved = move_blocks(*a, {up}, "a arranges", MoveLock{order["key"].get<std::string>(), true});
     CHECK(moved.value("moved", false) && moved["layout_lock"]["released"] == true);
     moved = move_blocks(*b, {up}, "b arranges");  // handed to b by the hub: taken for the call, and let go
@@ -3857,12 +3857,17 @@ TEST(lock_wait_schedule) {
   CHECK(lock_retest_seconds(t, held, 0, 1, 0) == 10 && lock_retest_seconds(t, held, 0, 3, 0) == 40);
   // A layout lock: a short window, and a short first look.
   t = LockTimes{};
-  CHECK(t.window("layout:a.py") == 60 && t.window("lineage") == 300 && t.window("file:a.py") == 300);
-  CHECK(t.first_retry("layout:a.py") == 15 && t.first_retry("lineage") == 30);
-  LockRec order{"layout:a.py", "a.py#layout", "holder", "", now_seconds(), now_seconds() + 60};
-  CHECK(lock_retest_seconds(t, order, 0, 1, 0) == 15 && lock_retest_seconds(t, order, 0, 2, 0) == 30);
-  CHECK(lock_retest_seconds(t, order, 0, 3, 0) == 60);
-  for (int i = 0; i < 100; ++i) CHECK(lock_retest_jitter(t, order) >= 1 && lock_retest_jitter(t, order) <= 6);
+  CHECK(t.window("layout:a.py") == 30 && t.window("lineage") == 300 && t.window("file:a.py") == 300);
+  CHECK(t.first_retry("layout:a.py") == 7 && t.first_retry("lineage") == 30);
+  LockRec order{"layout:a.py", "a.py#layout", "holder", "", now_seconds(), now_seconds() + 30};
+  CHECK(lock_retest_seconds(t, order, 0, 1, 0) == 7 && lock_retest_seconds(t, order, 0, 2, 0) == 14);
+  CHECK(lock_retest_seconds(t, order, 0, 3, 0) == 28);
+  long long ends = lock_retest_seconds(t, order, 0, 4, 0);  // never past the end of the lock
+  CHECK(ends > 25 && ends <= 30);
+  for (int i = 0; i < 100; ++i) CHECK(lock_retest_jitter(t, order) >= 1 && lock_retest_jitter(t, order) <= 5);
+  t.layout_seconds = 120;
+  CHECK(t.window("layout:a.py") == 120 && t.first_retry("layout:a.py") == 30);
+  t = LockTimes{};
   t.layout_seconds = 8;
   CHECK(t.window("layout:a.py") == 8 && t.first_retry("layout:a.py") == 5);
 
@@ -3975,11 +3980,11 @@ TEST(lock_wait_without_a_count) {
     // The form it travels in.
     LockQueue round = LockQueue::from_json(far.to_json());
     CHECK(round.ahead == 1 && round.retest_in == far.retest_in && round.held.holder == "holder" &&
-          round.times.layout_seconds == 60 && round.request.id == far.request.id);
+          round.times.layout_seconds == 30 && round.request.id == far.request.id);
     json served = coord_dispatch(*plain.in, {{"method", "wait_for_lock"}, {"request", q.to_json()}});
     CHECK(served["ahead"] == 1 && served["held"]["holder"] == "holder");
     json times = coord_dispatch(*plain.in, {{"method", "lock_times"}});
-    CHECK(times["layout_seconds"] == 60 && times["retry_seconds"] == 30 && times["minutes"] == 5);
+    CHECK(times["layout_seconds"] == 30 && times["retry_seconds"] == 30 && times["minutes"] == 5);
     q.requester = "nobody", q.target = "free", q.name = "a.py:free";
     CHECK(throws([&] { plain.wait_for_lock(q); }));
   }
@@ -3992,8 +3997,8 @@ TEST(layout_lock_orders_the_movers) {
   fs::path dir = temp_dir("layout_lock");
   {
     auto a = Repo::init(dir, "layout");
-    CHECK(a->config().lock_layout_seconds == 60 && a->config().lock_retry_seconds == 30);
-    CHECK(read_file(a->hs_dir() / "config.toml").find("layout_seconds = 60") != std::string::npos);
+    CHECK(a->config().lock_layout_seconds == 30 && a->config().lock_retry_seconds == 30);
+    CHECK(read_file(a->hs_dir() / "config.toml").find("layout_seconds = 30") != std::string::npos);
     store_test_code(*a, "shop.py", "def first():\n    return 1\n\n\ndef second():\n    return 2\n\n\ndef third():\n    return 3\n");
     store_test_code(*a, "other.py", "def one():\n    return 1\n\n\ndef two():\n    return 2\n");
     commit(*a, "base");
@@ -4024,7 +4029,7 @@ TEST(layout_lock_orders_the_movers) {
     // Taken for several moves: a key, the short window, and the layout as it is.
     json mine = lock_layout(*a, "layout:shop.py");
     CHECK(mine["locked"] == "layout:shop.py" && mine["file"] == "shop.py" && mine["layout"].size() >= 3);
-    CHECK(mine["expires_in_seconds"].get<long long>() > 50 && mine["expires_in_seconds"].get<long long>() <= 60);
+    CHECK(mine["expires_in_seconds"].get<long long>() > 20 && mine["expires_in_seconds"].get<long long>() <= 30);
     std::string key = mine["key"];
     CHECK(mine["next"].get<std::string>().find("release the lock the moment the order is right") != std::string::npos);
     CHECK(lock_layout(*a, "shop.py")["key"] == key);  // again: the same hold, the same end
@@ -4035,10 +4040,10 @@ TEST(layout_lock_orders_the_movers) {
     json wait = move(*b, "shop.py:third", "shop.py:second");
     CHECK(wait.value("queued", false) && !wait.value("moved", true) && order(*b) == "213");
     CHECK(wait["locked_by"] == "a" && wait["position"] == 1 && wait["name"] == "layout:shop.py");
-    CHECK(wait["retest_in_seconds"] == 15 && wait["asked"] == 1);
+    CHECK(wait["retest_in_seconds"] == 7 && wait["asked"] == 1);
     CHECK(wait["run"].get<std::string>().find("--lock \"layout:shop.py\"") != std::string::npos);
     CHECK(wait["next"].get<std::string>().rfind("Not moved. layout:shop.py is locked by a", 0) == 0);
-    CHECK(move(*b, "shop.py:third", "shop.py:second")["retest_in_seconds"] == 30);  // asked again: twice as long
+    CHECK(move(*b, "shop.py:third", "shop.py:second")["retest_in_seconds"] == 14);  // asked again: twice as long
     CHECK(lock_turn(*b, "layout:shop.py", "shop.py#layout") == LockTurn::waiting);
     // Its lock, too: queued the same way.
     json wait2 = lock_layout(*b, "shop.py");

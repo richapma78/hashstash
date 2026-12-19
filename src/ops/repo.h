@@ -29,7 +29,7 @@ struct Config {
   int lock_minutes = 5;
   int lock_max_delay = 240;  // seconds: the longest one "hs delay" a waiting agent is told to run (0 = one lock period)
   int lock_claim_seconds = 120;  // a lock handed to a queued agent passes on unless the agent takes it within this time
-  int lock_layout_seconds = 60;  // how long a lock on the order of a file's blocks lasts (hs lock layout:<file>)
+  int lock_layout_seconds = 30;  // how long a lock on the order of a file's blocks lasts (hs lock layout:<file>)
   int lock_retry_seconds = 30;   // how soon the agent next in line for a lock looks again; doubles each time it asks
   // [import] ignore: paths never stored (see import_ignored in ops/import_render.h)
   std::vector<std::string> ignore;

@@ -107,7 +107,7 @@ struct RequestFilter {
 struct LockTimes {
   int minutes = 5;
   int claim_seconds = 120;
-  int layout_seconds = 60;
+  int layout_seconds = 30;
   int retry_seconds = 30;
   // The window of a lock on target, in seconds.
   long long window(const std::string& target) const;

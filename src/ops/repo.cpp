@@ -41,7 +41,7 @@ max_lines  = 0    # refuse longer definitions (0 = never refuse)
 minutes = 5       # how long a lock lasts once taken: a fixed time, never renewed. With a hub, the hub's setting for the project is the one that counts
 # max_delay = 240 # seconds: the longest single "hs delay" a waiting agent is told to run
 # claim_seconds = 120 # a lock handed to a queued agent passes on unless the agent takes it within this time
-layout_seconds = 60 # how long a lock on the order of a file's blocks lasts (hs lock layout:<file>, hs move). Release it when the order is right
+layout_seconds = 30 # how long a lock on the order of a file's blocks lasts (hs lock layout:<file>, hs move). Release it when the order is right
 # retry_seconds = 30 # how soon the agent next in line for a lock looks again: this, then twice as long each time it asks, never past the end of the lock
 
 [tests]

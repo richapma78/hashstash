@@ -198,7 +198,7 @@ on), with these differences:
 * While an agent holds it, only that agent can move blocks in that file. Everyone
   can still edit the blocks themselves and add new ones, and other files are not
   affected.
-* It lasts **60 seconds** unless the project says otherwise (`layout_seconds`).
+* It lasts **30 seconds** unless the project says otherwise (`layout_seconds`).
 * Its holder **releases it as soon as the order is right** (`hs unlock
   layout:<file>`, or `--done` on the last move) and does not leave it to run out.
   A commit releases one that was forgotten.
@@ -213,7 +213,7 @@ when there is a hub):
 ```toml
 [locks]
 minutes = 5          # a lock on a block or a file
-layout_seconds = 60  # a lock on the order of a file's blocks
+layout_seconds = 30  # a lock on the order of a file's blocks
 retry_seconds = 30   # the first look-again of the agent next in line
 ```
 

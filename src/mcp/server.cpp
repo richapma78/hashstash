@@ -63,7 +63,7 @@ static const char* kInstructions =
     "delay is watching for it must be taken (hs_lock) within the time you are told, or it passes to the "
     "next agent. The order of a file's blocks has a lock of its own, 'layout:<path>': hs_move takes it "
     "for one move and releases it; for several moves lock it with hs_lock, move, and release it yourself "
-    "(hs_unlock, or done on the last move) the moment the order is right - it lasts about a minute and "
+    "(hs_unlock, or done on the last move) the moment the order is right - it lasts about half a minute and "
     "others arranging that file wait for it. Keep locks short: lock only what you are about "
     "to change, write it, verify, commit, push. hs_commit refuses "
     "while others' requests are open on what you changed: hs_request_respond accept (adds their "

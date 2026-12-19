@@ -14,7 +14,7 @@
 // add new ones. It works like the locks on blocks - taken with hs lock /
 // hs_lock, a key, a fixed time that nothing extends, a queue, handed on when
 // it is let go - with two differences: its time is short ([locks]
-// layout_seconds, 60 by default), and its holder is expected to release it the
+// layout_seconds, 30 by default), and its holder is expected to release it the
 // moment the order is right, not to let it run out. Every move needs it:
 //   - an agent that holds it (lock_layout) moves as often as it likes, and
 //     then releases it (unlock, or done with the last move)

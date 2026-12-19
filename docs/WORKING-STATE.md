@@ -188,7 +188,7 @@ project, no extra server process, no per-file databases.
 * The layout of a file has a lock of its own, `layout:<file>` (added 2026-12-19 at
   the owner's request): only its holder moves rows in that file. It works like the
   locks on blocks (key, fixed time, queue, handing on) with a short time of its own
-  (`[locks] layout_seconds`, 60), and its holder releases it when the order is
+  (`[locks] layout_seconds`, 30), and its holder releases it when the order is
   right instead of letting it run out. A single move takes it for the call and
   releases it. It is per file, never the project. It and a lock on the whole file
   exclude each other. While another agent holds it a mover is queued and nothing

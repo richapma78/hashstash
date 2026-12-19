@@ -107,7 +107,7 @@ Locks and work items (many agents on one codebase)
   hs lock <name>... | hs unlock <name>... [--force] | hs locks
                                       lock prints each lock's key and how long it lasts. A name can
                                       be layout:<file>: the order of that file's blocks (hs move),
-                                      held for [locks] layout_seconds (60) and released by hand as
+                                      held for [locks] layout_seconds (30) and released by hand as
                                       soon as the order is right. If someone else holds what you
                                       ask for you are put in the queue for it and told when to
                                       look again and the delay to run (exit 5): after 30 seconds
