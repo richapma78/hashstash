@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import socket
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -119,7 +120,30 @@ def announced(tcp):
     return [h for h in hubs if h["port"] == tcp]
 
 
+def multicast_loops_back():
+    """Whether this machine delivers its own multicast back to itself. A sandbox, or
+    on macOS a process without Local Network permission (such as a CI runner's
+    service), may not; mDNS cannot work there, so it cannot be tested there."""
+    group = "224.0.0.251"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
+            rx.bind(("", 0))
+            rx.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                          struct.pack("4s4s", socket.inet_aton(group), socket.inet_aton("0.0.0.0")))
+            rx.settimeout(1)
+            tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+            tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+            tx.sendto(b"hashstash-probe", (group, rx.getsockname()[1]))
+            return rx.recvfrom(64)[0] == b"hashstash-probe"
+    except OSError:
+        return False
+
+
 def mdns_discovery(root, tcp, udp):
+    if not multicast_loops_back():
+        print("SKIP: this machine does not deliver multicast to itself, so mDNS cannot be tested here")
+        return
     with server(root, tcp, udp, "--name", "mdns-test") as process:
         log = (root / f"server-{tcp}.log").read_text()
         if "mDNS: not available" in log:
