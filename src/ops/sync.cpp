@@ -4,9 +4,13 @@
 
 #include <httplib.h>
 
+#include <condition_variable>
 #include <deque>
+#include <exception>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 
 #include "ops/cleanup.h"
@@ -439,18 +443,74 @@ json pull(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
   // never keeps this store's other users (agents, the editor) from writing.
   // Commits are kept back and stored last, oldest first (the hub lists newest
   // first): a commit is in the store only once everything it names is.
+  // The next batch is fetched while the last is checked and stored: one
+  // worker stores them, in order, two at most waiting; the calls stay on this
+  // thread (its operation log and trace). The store is the worker's alone
+  // until it is joined.
   std::vector<Object> pending_commits;
-  for (size_t i = 0; i < want.size(); i += 1000) {
-    json batch(std::vector<Hash>(want.begin() + i, want.begin() + std::min(want.size(), i + 1000)));
-    json got = hub.call("get_objects", {{"hashes", batch}});
-    s.transaction([&] {
-      for (auto& o : got["objects"]) {
-        Object obj{o.at("k"), base64_decode(o.at("b").get<std::string>())};
-        if (hash_bytes(obj.kind, obj.body) != o.at("h").get<std::string>()) throw std::runtime_error("hub sent a corrupt object");
-        if (obj.kind == "commit") pending_commits.push_back(std::move(obj));
-        else s.put(obj.kind, obj.body);
+  {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<json> ready;
+    bool fetched_all = false;
+    std::exception_ptr failed;
+    std::thread storer([&] {
+      try {
+        for (;;) {
+          json got;
+          {
+            std::unique_lock<std::mutex> l(mu);
+            cv.wait(l, [&] { return !ready.empty() || fetched_all; });
+            if (ready.empty()) return;
+            got = std::move(ready.front());
+            ready.pop_front();
+          }
+          cv.notify_all();
+          s.transaction([&] {
+            for (auto& o : got["objects"]) {
+              Object obj{o.at("k"), base64_decode(o.at("b").get<std::string>())};
+              if (hash_bytes(obj.kind, obj.body) != o.at("h").get<std::string>())
+                throw std::runtime_error("hub sent a corrupt object");
+              if (obj.kind == "commit") pending_commits.push_back(std::move(obj));
+              else s.put(obj.kind, obj.body);
+            }
+          });
+        }
+      } catch (...) {
+        std::lock_guard<std::mutex> l(mu);
+        failed = std::current_exception();
+        cv.notify_all();
       }
     });
+    auto join = [&] {
+      {
+        std::lock_guard<std::mutex> l(mu);
+        fetched_all = true;
+      }
+      cv.notify_all();
+      storer.join();
+    };
+    try {
+      for (size_t i = 0; i < want.size(); i += 1000) {
+        {
+          std::unique_lock<std::mutex> l(mu);
+          cv.wait(l, [&] { return ready.size() < 2 || failed; });
+          if (failed) break;
+        }
+        json batch(std::vector<Hash>(want.begin() + i, want.begin() + std::min(want.size(), i + 1000)));
+        json got = hub.call("get_objects", {{"hashes", batch}});
+        {
+          std::lock_guard<std::mutex> l(mu);
+          ready.push_back(std::move(got));
+        }
+        cv.notify_all();
+      }
+    } catch (...) {
+      join();
+      throw;
+    }
+    join();
+    if (failed) std::rethrow_exception(failed);
   }
   s.transaction([&] {
     for (auto it = pending_commits.rbegin(); it != pending_commits.rend(); ++it) s.put(it->kind, it->body);
@@ -483,7 +543,10 @@ json pull(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
     throw std::runtime_error("you have uncommitted changes: commit them, then pull");
   Hash new_ns = load_commit(s, theirs).ns;
   s.set_ref("branch/" + branch, theirs);
-  if (on_branch) repo.set_work_ns_hash(new_ns, "pull", "fast-forward to #" + short_hash(theirs) + " from " + remote);
+  // A branch with no commit of its own yet (a clone) takes everything from the
+  // hub: nobody here is its writer (WorkSaveOptions::owners).
+  if (on_branch)
+    repo.set_work_ns_hash(new_ns, "pull", "fast-forward to #" + short_hash(theirs) + " from " + remote, !mine.empty());
   // The hub verified each commit before accepting it; the reports carry the
   // test results, so summaries here match the hub's. Oldest first, so the
   // newest result for a test wins.

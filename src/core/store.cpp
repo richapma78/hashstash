@@ -408,6 +408,11 @@ Store::Store(const std::string& db_path, bool read_only, bool migrating) {
     sqlite3_close(db_);
     throw std::runtime_error("cannot open store " + db_path + ": " + msg);
   }
+  // SQLite's default page cache is 2 MB and reads by system call: a store of a
+  // big project (gigabytes) then re-reads the same pages for every object, and a
+  // clone spent most of its time in pread. A larger cache (taken only as used)
+  // and memory-mapped reads keep them in this process.
+  exec("PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456;");
   if (read_only) {
     try {
       sqlite3_busy_timeout(db_, 100);

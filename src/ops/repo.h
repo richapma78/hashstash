@@ -105,7 +105,8 @@ class Repo {
   // which row someone else changed). Any other namespace replaces the state.
   void set_work_ns(const Namespace& ns, const std::string& step, const std::string& message = "");
   // The working state becomes this stored namespace (a pull, a rollback).
-  void set_work_ns_hash(const Hash& h, const std::string& step, const std::string& message = "");
+  // owners: see WorkSaveOptions::owners.
+  void set_work_ns_hash(const Hash& h, const std::string& step, const std::string& message = "", bool owners = true);
   // Follows a branch head that moved from one namespace to another: applies
   // what differs between the two to the rows, the new head winning where an
   // uncommitted change is in its way; other uncommitted changes stay.

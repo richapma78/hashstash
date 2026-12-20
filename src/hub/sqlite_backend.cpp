@@ -37,6 +37,7 @@ class SqliteReader : public ObjectSource {
   explicit SqliteReader(const fs::path& db) : store_(to_generic(db), true) {}
   bool has(const Hash& h) override { return store_.has(h); }
   std::optional<Object> get(const Hash& h) override { return store_.get(h); }
+  std::string kind_of(const Hash& h) override { return store_.kind_of(h); }
   std::map<std::string, Hash> branches() override { return branch_heads(store_); }
   std::string verification(const Hash& ns) override {
     return verification_column(store_, "SELECT status FROM verification WHERE ns = ?", ns);
@@ -91,6 +92,7 @@ class SqliteProject : public ProjectStore {
 
   bool has(const Hash& h) override { return store().has(h); }
   std::optional<Object> get(const Hash& h) override { return store().get(h); }
+  std::string kind_of(const Hash& h) override { return store().kind_of(h); }
   nlohmann::json tombstone(const Hash& h) override {
     auto t = store().tombstone(h);
     return t ? tombstone_json(*t) : nlohmann::json(nullptr);

@@ -676,7 +676,8 @@ void index_ids(std::map<std::string, Plan::Ref>& ids, const Image& im) {
   }
 }
 
-Plan make_plan(const Store& s, const Namespace& base, const Namespace& result) {
+// owners: work out who wrote what (Plan::targets; see WorkSaveOptions::owners).
+Plan make_plan(const Store& s, const Namespace& base, const Namespace& result, bool owners = true) {
   Plan p;
   std::set<std::string> paths;
   for (auto& [f, e] : result.files) {
@@ -728,7 +729,7 @@ Plan make_plan(const Store& s, const Namespace& base, const Namespace& result) {
   }
   for (auto& [pat, why] : base.git_ignore)
     if (!result.git_ignore.count(pat)) p.ignore_keys.push_back(pat);
-  if (!p.empty()) p.targets = changes_between(s, base, result);
+  if (owners && !p.empty()) p.targets = changes_between(s, base, result);
   return p;
 }
 
@@ -1604,7 +1605,7 @@ WorkSaved work_rows_save(Repo& repo, const Namespace* base_in, const Namespace& 
   // the copy of the result that becomes the state when nobody else saved.
   Namespace after;
   if (base_in) {
-    plan = make_plan(s, *base_in, result);
+    plan = make_plan(s, *base_in, result, opt.owners);
     after = result;
     after.base.reset();
   }
@@ -1618,9 +1619,9 @@ WorkSaved work_rows_save(Repo& repo, const Namespace* base_in, const Namespace& 
     if (!base) {  // a replacement: against the rows as they are now
       loaded = stamp.exists ? work_rows_load(s, branch) : Namespace{};
       base = &loaded;
-      plan = make_plan(s, loaded, result);
+      plan = make_plan(s, loaded, result, opt.owners);
     } else if (!stamp.exists) {  // the base was HEAD's namespace: its rows are written first
-      Plan first = make_plan(s, Namespace{}, *base);
+      Plan first = make_plan(s, Namespace{}, *base, false);  // HEAD's rows: written by nobody here
       Rows quiet(s, branch);
       apply_plan(s, quiet, first, Namespace{}, *base, true, true);
     } else {

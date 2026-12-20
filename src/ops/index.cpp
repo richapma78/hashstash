@@ -401,9 +401,22 @@ void rebuild_index(Repo& repo, const Namespace* previous, const Namespace* curre
     Stmt ins(s.db(), "INSERT OR REPLACE INTO name_index(qname,short,file,hash,lineage,kind,lang,parent,seq) VALUES (?,?,?,?,?,?,?,?,?)");
     Stmt fts(s.db(), "INSERT INTO name_fts(qname,short,signature,doc) VALUES (?,?,?,?)");
     Stmt info(s.db(), "SELECT signature,doc FROM def_info WHERE hash=?");
+    // Analyses first, all at once (they parse in parallel): what the rows below read.
+    std::map<std::string, FileTrail> trails;
+    {
+      std::vector<AnalysisWork> work;
+      for (auto& f : flat)
+        if (!incremental || dirty.count(f.qname)) work.push_back(AnalysisWork{f.hash, &f.def, nullptr});
+      for (auto& path : changed_files) {
+        auto entry=ns.files.find(path);
+        if (entry==ns.files.end() || entry->second.kind!="file") continue;
+        auto& trail=trails[path]=load_file(s,entry->second.hash);
+        work.push_back(AnalysisWork{entry->second.hash, nullptr, &trail});
+      }
+      analyze_all(s, work);
+    }
     for (auto& f : flat) {
       if (incremental && !dirty.count(f.qname)) continue;
-      ensure_analyzed(s,f.hash,f.def);
       ins.bind(1,f.qname).bind(2,f.def.name).bind(3,f.file).bind(4,f.hash).bind(5,f.lineage)
           .bind(6,f.def.kind).bind(7,f.def.lang).bind(8,f.parent).bind(9,(long long)f.seq).run();
       ins.reset();
@@ -416,8 +429,7 @@ void rebuild_index(Repo& repo, const Namespace* previous, const Namespace* curre
     for (auto& path : changed_files) {
       auto entry=ns.files.find(path);
       if (entry==ns.files.end() || entry->second.kind!="file") continue;
-      FileTrail trail=load_file(s,entry->second.hash);
-      analyze_file(s,entry->second.hash,trail);
+      const FileTrail& trail=trails.at(path);
       ins.bind(1,module_node(path)).bind(2,"<module>").bind(3,path).bind(4,entry->second.hash).bind(5,"")
           .bind(6,"module").bind(7,trail.lang).bind(8,"").bind(9,-1LL).run();
       ins.reset();

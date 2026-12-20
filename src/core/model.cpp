@@ -165,9 +165,11 @@ Commit load_commit(const Store& s, const Hash& h) {
   return c;
 }
 
+bool kind_has_refs(const std::string& kind) { return kind != "blob" && kind != "frag" && kind != "attach"; }
+
 std::vector<Hash> object_refs(const Object& o) {
   std::vector<Hash> out;
-  if (o.kind == "blob" || o.kind == "frag" || o.kind == "attach") return out;
+  if (!kind_has_refs(o.kind)) return out;
   json j = json::parse(o.body);
   if (o.kind == "commit") {
     out.push_back(j.at("ns"));

@@ -3,6 +3,7 @@
 #endif
 #include "core/hash.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -10,6 +11,12 @@
 #include <blake3.h>
 
 #include <random>
+#ifndef _WIN32
+#include <unistd.h>  // getentropy (Linux)
+#ifdef __APPLE__
+#include <sys/random.h>  // getentropy (macOS)
+#endif
+#endif
 
 namespace hs {
 
@@ -60,18 +67,18 @@ std::string random_hex(size_t n) {
     }
   }
 #else
-  FILE* f = std::fopen("/dev/urandom", "rb");
-  if (!f) throw std::runtime_error("cannot open /dev/urandom");
-  for (size_t i = 0; i < n; ++i) {
-    int c = std::fgetc(f);
-    if (c == EOF) {
-      std::fclose(f);
-      throw std::runtime_error("cannot read /dev/urandom");
+  // getentropy: one system call for the bytes wanted (at most 256 a call), no file.
+  // Opening /dev/urandom each time read a whole stdio buffer (4 KiB) of kernel
+  // randomness for a few bytes: most of a clone's time went there.
+  unsigned char bytes[256];
+  for (size_t i = 0; i < n; i += sizeof(bytes)) {
+    size_t take = std::min(sizeof(bytes), n - i);
+    if (getentropy(bytes, take) != 0) throw std::runtime_error("secure random generator failed");
+    for (size_t j = 0; j < take; ++j) {
+      out.push_back(hex[bytes[j] >> 4]);
+      out.push_back(hex[bytes[j] & 15]);
     }
-    out.push_back(hex[(c >> 4) & 15]);
-    out.push_back(hex[c & 15]);
   }
-  std::fclose(f);
 #endif
   return out;
 }

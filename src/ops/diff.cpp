@@ -14,6 +14,14 @@ std::vector<LineOp> diff_lines(const std::vector<std::string>& a, const std::vec
   int n = (int)a.size(), m = (int)b.size(), max = n + m;
   std::vector<LineOp> ops;
   if (max == 0) return ops;
+  // One side empty: everything is added, or removed (what the search below finds,
+  // without its trace, which grows with the square of the lines).
+  if (n == 0 || m == 0) {
+    ops.reserve(max);
+    for (int y = 0; y < m; ++y) ops.push_back({'+', b[y], -1, y});
+    for (int x = 0; x < n; ++x) ops.push_back({'-', a[x], x, -1});
+    return ops;
+  }
   std::vector<int> v(2 * max + 2, 0);
   std::vector<std::vector<int>> trace;
   int off = max + 1;

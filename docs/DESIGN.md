@@ -729,7 +729,9 @@ takes only the committing agent's changes, or the ones of them it names
 * **Ownership.** The writer of a target is the agent of the last save whose own
   before/after difference contains it, noted when that save is made (`wowner`). A
   rollback belongs to the agent that made it. A verification run writes nothing: it
-  checks a state without putting it in place.
+  checks a state without putting it in place. A clone (a pull into a branch with
+  no commit yet) records no writer, as `hs migrate` records none: nobody there
+  wrote what it brings, and the first change made there is its writer's.
 * **Composition.** The committed namespace is HEAD with the taken targets applied.
   Each scope (a file's crumbtrail, a definition's parts) is aligned piece by piece
   between HEAD and the working state, a child definition matching by lineage

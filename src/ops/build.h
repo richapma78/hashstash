@@ -32,4 +32,15 @@ void ensure_analyzed(Store& s, const Hash& def_hash, const Def& d);
 // Records analysis for a file's glue (module-level code), keyed by the file hash.
 void analyze_file(Store& s, const Hash& file_hash, const FileTrail& f);
 
+// One definition (def) or one file's glue (file) to analyze, by its hash.
+struct AnalysisWork {
+  Hash hash;
+  const Def* def = nullptr;
+  const FileTrail* file = nullptr;
+};
+
+// ensure_analyzed and analyze_file for many at once, with the same records:
+// the parsing runs on every core, the store's reads and writes on this thread.
+void analyze_all(Store& s, const std::vector<AnalysisWork>& work);
+
 }  // namespace hs

@@ -62,6 +62,11 @@ struct WorkSaveOptions {
   // The result wins over rows that changed since the base (the hub's state
   // following a push). Without it such a row refuses the save.
   bool force = false;
+  // Record who wrote each changed definition. Not when the state is filled
+  // from the hub's for the first time (a clone): nobody here wrote any of it,
+  // as hs migrate leaves it too, and for a large project it is a good part of
+  // the clone.
+  bool owners = true;
 };
 
 struct WorkSaved {

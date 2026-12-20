@@ -304,10 +304,10 @@ void Repo::set_work_ns(const Namespace& ns, const std::string& step, const std::
                   {"write_ms",saved.write_ms},{"index_ms",saved.index_ms}});
 }
 
-void Repo::set_work_ns_hash(const Hash& h, const std::string& step, const std::string& message) {
+void Repo::set_work_ns_hash(const Hash& h, const std::string& step, const std::string& message, bool owners) {
   OperationLog audit(hs_dir()/"logs","store.update",{{"step",step},{"agent",agent()},{"after",h}});
   Namespace ns = load_namespace(*store_, h);
-  auto saved = work_rows_save(*this, nullptr, ns, WorkSaveOptions{step, message, true});
+  auto saved = work_rows_save(*this, nullptr, ns, WorkSaveOptions{step, message, true, owners});
   audit.annotate({{"changed",saved.changed}});
 }
 

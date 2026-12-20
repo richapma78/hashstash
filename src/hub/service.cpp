@@ -218,14 +218,19 @@ json object_read(ObjectSource& p, const std::string& op, const json& req) {
       Hash h = q.front();
       q.pop_front();
       if (!seen.insert(h).second || have.count(h)) continue;
-      auto o = p.get(h);
-      if (!o) {
+      // The kind alone first: the bodies of blobs (most of a project's bytes)
+      // name nothing, so the walk does not read them; get_objects reads them once.
+      std::string kind = p.kind_of(h);
+      if (kind.empty()) {
         json t = p.tombstone(h);
         if (!t.is_null()) purged.push_back(t);
         continue;
       }
       out.push_back(h);
-      for (auto& r : object_refs(*o)) q.push_back(r);
+      if (!kind_has_refs(kind)) continue;
+      auto o = p.get(h);
+      if (o)
+        for (auto& r : object_refs(*o)) q.push_back(r);
     }
     json res = {{"hashes", out}};
     if (!purged.empty()) res["purged"] = purged;

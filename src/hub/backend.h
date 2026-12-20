@@ -49,6 +49,12 @@ class ObjectSource {
   virtual ~ObjectSource() = default;
   virtual bool has(const Hash& h) = 0;
   virtual std::optional<Object> get(const Hash& h) = 0;
+  // The object's kind without its body ("" if absent). A backend that cannot
+  // read one alone reads the object.
+  virtual std::string kind_of(const Hash& h) {
+    auto o = get(h);
+    return o ? o->kind : std::string();
+  }
   virtual std::map<std::string, Hash> branches() = 0;
   virtual std::string verification(const Hash& ns) = 0;
   virtual std::string verification_report(const Hash& ns) = 0;  // JSON, or "" if none

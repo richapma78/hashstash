@@ -575,6 +575,83 @@ TEST(hub_sync) {
   fs::remove_all(dir, ec);
 }
 
+// A clone fetches objects a thousand at a time, the next batch while the last
+// is stored. A hub that drops the connection or sends a corrupt object part way
+// leaves the clone without the branch, and the next pull finishes it.
+TEST(pull_in_batches_survives_a_failing_hub) {
+  fs::path dir = temp_dir("pullbatches");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    HubService svc(*backend);
+    svc.handle("demo", "create", {});
+    InProcessHub hub(svc, "demo");
+    set_lock_transport_override(&hub);
+
+    auto a = Repo::init(dir / "a", "demo");
+    a->set_agent("agent-a");
+    set_remote(*a, "origin", "http://unused/demo");
+    std::string big;
+    for (int i = 0; i < 2600; ++i)
+      big += "def f" + std::to_string(i) + "(x):\n    return x + " + std::to_string(i) + "\n\n\n";
+    write_file(dir / "src" / "big.py", big);
+    import_path(*a, dir / "src");
+    commit(*a, "big");
+    mark_verified(*a);
+    push(*a, hub);
+
+    struct Failing : HubTransport {
+      HubTransport& inner;
+      int fail_at;   // the get_objects call that fails
+      bool corrupt;  // sends a changed object instead of dropping the connection
+      int calls = 0;
+      Failing(HubTransport& h, int at, bool c) : inner(h), fail_at(at), corrupt(c) {}
+      nlohmann::json call(const std::string& op, const nlohmann::json& req) override {
+        nlohmann::json res = inner.call(op, req);
+        if (op == "get_objects" && ++calls == fail_at) {
+          if (!corrupt) throw std::runtime_error("connection dropped");
+          res["objects"][0]["b"] = base64_encode("changed");
+        }
+        return res;
+      }
+    };
+    auto b = Repo::init(dir / "b", "demo");
+    b->set_agent("agent-b");
+    set_remote(*b, "origin", "http://unused/demo");
+    // What a failed pull stored stays (the next one fetches only the rest), so
+    // each fails at its second batch: one stored, one on the way.
+    for (auto [at, corrupt] : {std::pair{2, false}, std::pair{2, true}}) {
+      Failing failing(hub, at, corrupt);
+      std::string error;
+      try {
+        pull(*b, failing);
+      } catch (std::exception& e) {
+        error = e.what();
+      }
+      CHECK(error == (corrupt ? "hub sent a corrupt object" : "connection dropped"));
+      CHECK(failing.calls >= at);
+      CHECK(b->store().ref("branch/main").value_or("").empty());
+    }
+    auto pl = pull(*b, hub);
+    CHECK(pl["fetched"].get<int>() > 0);
+    CHECK(b->work_ns_hash() == a->work_ns_hash());
+    CHECK(render_def(b->store(), resolve_name(*b, "f2599").hash) == "def f2599(x):\n    return x + 2599\n");
+    // Nobody in b wrote what the clone brought: its first edit is still its own.
+    {
+      Stmt owners(b->store().db(), "SELECT count(*) FROM wowner");
+      CHECK(owners.step() && owners.integer(0) == 0);
+    }
+    Namespace ns = b->work_ns();
+    auto edit = replace_def(*b, ns, resolve_name(*b, "f7").qname, "def f7(x):\n    return x * 7\n", "");
+    CHECK(edit.ok);
+    commit_edits(*b, ns, {&edit});
+    commit(*b, "times seven");
+    CHECK(render_def(b->store(), resolve_name(*b, "f7").hash) == "def f7(x):\n    return x * 7\n");
+    set_lock_transport_override(nullptr);
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 TEST(diff_shows_module_code_and_removed_text) {
   fs::path dir = temp_dir("diffmod");
   {

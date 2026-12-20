@@ -130,6 +130,9 @@ Commit load_commit(const Store& s, const Hash& h);
 // Hashes an object refers to (commit -> namespace + parents, namespace -> files
 // and attachments, file/def -> definitions and fragments).
 std::vector<Hash> object_refs(const Object& o);
+// Whether objects of this kind can name others at all (blobs, fragments and
+// attachments never do): a walk over references reads no body of the others.
+bool kind_has_refs(const std::string& kind);
 
 // Full source text, with child definitions and fragments expanded in place.
 std::string render_parts(const Store& s, const std::vector<Part>& parts);
