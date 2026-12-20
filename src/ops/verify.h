@@ -26,6 +26,12 @@ nlohmann::json verify(Repo& repo, bool all = false, const std::vector<std::strin
 // verification: nothing is said about the state as a whole. The report's
 // tests_run has one {test, status, output} each.
 nlohmann::json run_tests(Repo& repo, const std::vector<std::string>& tests);
+// Where the state a commit by this agent takes now differs from the verified
+// state "from" in nothing but its known failures (ops/known.h), the test
+// results of that verification are judged by the new rules and kept as the
+// verification of the new state: its report, with carried_from. Null where
+// that does not hold (from was not verified, or something else differs).
+nlohmann::json carry_verification(Repo& repo, const Hash& from);
 // "passed", "failed", or "" if never verified.
 std::string verification_status(Repo& repo, const Hash& ns);
 

@@ -9,6 +9,7 @@
 
 #include "ops/diff.h"
 #include "ops/import_render.h"
+#include "ops/known.h"
 #include "ops/query.h"
 #include "ops/scope.h"
 #include "ops/tests.h"
@@ -292,6 +293,94 @@ std::string verification_status(Repo& repo, const Hash& ns) {
   return st.step() ? st.text(0) : "";
 }
 
+namespace {
+
+// What the report says about the known failures of a run (ops/known.h): the
+// tests that failed and are not counted, and the ones that pass again.
+void note_known(nlohmann::json& report, nlohmann::json& warnings, const nlohmann::json& known_failed,
+                const nlohmann::json& fixed) {
+  report.erase("known_failures");
+  report.erase("known_now_passing");
+  if (!known_failed.empty()) {
+    report["known_failures"] = known_failed;
+    warnings.push_back({{"name", kKnownFailuresFile},
+                        {"problem", std::to_string(known_failed.size()) + " test(s) failed and are known failures here, so they "
+                                    "are not counted (hs tests known lists them and why)"}});
+  }
+  if (!fixed.empty()) {
+    report["known_now_passing"] = fixed;
+    warnings.push_back({{"name", kKnownFailuresFile},
+                        {"problem", std::to_string(fixed.size()) + " test(s) listed as known failures pass here now: take "
+                                    "them off the list (hs tests known remove --passing)"}});
+  }
+}
+
+// Keeps a verification as the result for a state, and does what a passing one does.
+void keep_verification(Repo& repo, const Hash& scope_work, const Hash& ns, nlohmann::json& report, const std::string& note = "") {
+  std::string status = report["status"];
+  Stmt st(repo.store().db(),
+          "INSERT OR REPLACE INTO verification(ns, status, time, agent, report) VALUES (?, ?, ?, ?, ?)");
+  st.bind(1, ns).bind(2, status).bind(3, now_seconds()).bind(4, repo.agent()).bind(5, report.dump()).run();
+  size_t known = report.value("known_failures", nlohmann::json::array()).size();
+  repo.record("verify", scope_work, "", status + ": " + std::to_string(report["tests_run"].size()) + " tests, " +
+                                            std::to_string(report["failures"].size()) + " failures" +
+                                            (known ? ", " + std::to_string(known) + " known failures not counted" : "") + note);
+  if (status == "passed") {
+    try {  // no hub: requests resolved on this branch are done now their tests passed
+      if (int n = land_verified(repo)) report["requests_done"] = n;
+    } catch (std::exception& e) {
+      report["warnings"].push_back({{"name", "requests"}, {"problem", std::string("could not mark requests done: ") + e.what()}});
+    }
+  }
+}
+
+}  // namespace
+
+nlohmann::json carry_verification(Repo& repo, const Hash& from) {
+  Store& s = repo.store();
+  CommitScope scope = commit_scope(repo, {});
+  if (scope.ns == from) return nullptr;
+  std::string old;
+  {
+    Stmt st(s.db(), "SELECT report FROM verification WHERE ns = ?");
+    st.bind(1, from);
+    if (!st.step()) return nullptr;
+    old = st.text(0);
+  }
+  // Only where nothing but the rules differs: the same code and the same tests gave these results.
+  Namespace a = load_namespace(s, from), b = load_namespace(s, scope.ns);
+  std::vector<KnownFailure> known = known_failures(s, b);
+  a.files.erase(kKnownFailuresFile), b.files.erase(kKnownFailuresFile);
+  if (hash_namespace(a) != hash_namespace(b)) return nullptr;
+  nlohmann::json report = nlohmann::json::parse(old);
+  if (!report.contains("tests_run")) return nullptr;
+  const std::string platform = host_platform();
+  nlohmann::json failures = nlohmann::json::array(), warnings = nlohmann::json::array(),
+                 known_failed = nlohmann::json::array(), fixed = nlohmann::json::array();
+  for (auto& f : report.value("failures", nlohmann::json::array()))
+    if (f.value("problem", "") != "test failed" && f.value("name", "") != kKnownFailuresFile) failures.push_back(f);
+  for (auto& t : report["tests_run"]) {
+    std::string name = t.value("test", "");
+    bool failed = t.value("status", "") != "passed";
+    const KnownFailure* k = known_failure_of(known, name, platform);
+    t.erase("known");
+    if (failed && k) t["known"] = k->reason, known_failed.push_back({{"name", name}, {"reason", k->reason}});
+    else if (failed) failures.push_back({{"name", name}, {"problem", "test failed"}});
+    else if (k) fixed.push_back(name);
+  }
+  for (auto& w : report.value("warnings", nlohmann::json::array()))
+    if (w.value("name", "") != kKnownFailuresFile) warnings.push_back(w);
+  note_known(report, warnings, known_failed, fixed);
+  report["namespace"] = short_hash(scope.ns);
+  report["carried_from"] = short_hash(from);
+  report["status"] = failures.empty() ? "passed" : "failed";
+  report["failures"] = failures;
+  report["warnings"] = warnings;
+  keep_verification(repo, scope.work, scope.ns, report,
+                    " (the test results of the run on #" + short_hash(from) + "; only the known failures changed)");
+  return report;
+}
+
 nlohmann::json run_tests(Repo& repo, const std::vector<std::string>& tests) {
   return verify(repo, false, {}, false, {}, &tests);
 }
@@ -347,6 +436,15 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
     return out;
   };
   nlohmann::json failures = nlohmann::json::array(), warnings = nlohmann::json::array();
+  // Tests this project knows to fail here (ops/known.h). A list that cannot be read passes nothing.
+  std::vector<KnownFailure> known;
+  try {
+    known = known_failures(s, work);
+  } catch (std::exception& e) {
+    failures.push_back({{"name", kKnownFailuresFile}, {"problem", e.what()}});
+  }
+  const std::string platform = host_platform();
+  nlohmann::json known_failed = nlohmann::json::array(), known_fixed = nlohmann::json::array();
 
   // Which definitions are under review.
   std::vector<IndexRow> targets;
@@ -511,10 +609,14 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
       }
       bool build_failed = cpp && cpp_build.code != 0;
       RunResult batch = build_failed ? cpp_build : run_in(dir, cmd);
+      // A file whose tests are all known failures is run once: there is nobody to attribute a failure to.
+      bool all_known = !tests_only && !known.empty() &&
+                       std::all_of(rows.begin(), rows.end(), [&](const IndexRow* r) { return known_failure_of(known, r->qname, platform); });
       for (auto* r : rows) {
         RunResult one = batch;
-        if (batch.code != 0 && rows.size() > 1 && !build_failed)
+        if (batch.code != 0 && rows.size() > 1 && !build_failed && !all_known)
           one = run_in(dir, command_for(repo, r->lang, {node_of(r)}, suite));
+        const KnownFailure* is_known = tests_only ? nullptr : known_failure_of(known, r->qname, platform);
         std::string status = one.code == 0 ? "passed" : "failed";
         nlohmann::json j = {{"test", r->qname}, {"status", status}, {"test_hash", r->hash}};
         {
@@ -525,7 +627,10 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
         }
         if (one.code != 0) {
           j["output"] = one.output;
-          failures.push_back({{"name", r->qname}, {"problem", "test failed"}});
+          if (is_known) j["known"] = is_known->reason, known_failed.push_back({{"name", r->qname}, {"reason", is_known->reason}});
+          else failures.push_back({{"name", r->qname}, {"problem", "test failed"}});
+        } else if (is_known) {
+          known_fixed.push_back(r->qname);
         }
         ran.push_back(j);
         Stmt rec(s.db(),
@@ -557,24 +662,14 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
     report["functions"] = funcs;
   }
 
+  note_known(report, warnings, known_failed, known_fixed);
   std::string status = failures.empty() ? "passed" : "failed";
   report["status"] = status;
   report["tests_run"] = ran;
   report["failures"] = failures;
   report["warnings"] = warnings;
   if (tests_only) return report;  // a run of tests, not a verification of the state
-  Stmt st(s.db(),
-          "INSERT OR REPLACE INTO verification(ns, status, time, agent, report) VALUES (?, ?, ?, ?, ?)");
-  st.bind(1, work_hash).bind(2, status).bind(3, now_seconds()).bind(4, repo.agent()).bind(5, report.dump()).run();
-  repo.record("verify", scope.work, "", status + ": " + std::to_string(ran.size()) + " tests, " +
-                                           std::to_string(failures.size()) + " failures");
-  if (status == "passed") {
-    try {  // no hub: requests resolved on this branch are done now their tests passed
-      if (int n = land_verified(repo)) report["requests_done"] = n;
-    } catch (std::exception& e) {
-      report["warnings"].push_back({{"name", "requests"}, {"problem", std::string("could not mark requests done: ") + e.what()}});
-    }
-  }
+  keep_verification(repo, scope.work, work_hash, report);
   audit.annotate({{"status",status},{"tests",ran.size()},{"failures",failures.size()},{"warnings",warnings.size()}});
   if(status!="passed")audit.error("verification failed");
   return report;

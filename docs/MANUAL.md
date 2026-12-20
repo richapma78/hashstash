@@ -243,6 +243,7 @@ the matching tools:
 | Write | `hs update` | `hs_edit_def` | Stores the new text under the lock, with a reason |
 | Test | `hs tests link` | `hs_link_tests` | Every function needs test cases linked to it |
 | Verify | `hs verify` | `hs_verify` | Generates the source tree, runs the linked tests, records the result |
+| Record a test that cannot pass here | `hs tests known add` | `hs_tests_known` | The test with its reason; verification runs it and does not count its failure |
 | Build | `hs build` | `hs_build` | Generates the source tree in `.hs/build/tree` and runs the `[build]` command there |
 | Run | `hs run <name> [args]` | `hs_run` | Starts a program named in `[run]` in that tree, with your arguments |
 | Commit | `hs commit -m` | `hs_commit` | Records the agent's own changes, with a description |
@@ -327,6 +328,65 @@ Each function and method is expected to have test cases linked to it. `hs verify
 so the hub and every clone show the same numbers for every function.
 
 How tests are run is set per project in `.hs/config.toml` under `[tests]`.
+
+### Bringing in a project that already has tests
+
+A project that comes to hashstash with its code and tests already written (from a
+folder, or from GitHub) is all new to the hub: before its first push, `hs verify`
+checks everything and runs **every** test. Three things then stand between the
+import and the push, and they are handled differently:
+
+| Why a test fails | What to do |
+|---|---|
+| The tests are run with the wrong program (the default is `python -m pytest`, whichever `python` that is) | Set the command in `.hs/config.toml`: `[tests] python = "/path/to/venv/bin/python -m pytest -q {tests}"` |
+| A package is missing | Install it where the tests run |
+| The test needs something this machine does not have and cannot get: another operating system, files that are deliberately kept out of the store, a service that is only on another machine | Record it as a **known failure**, with the reason |
+
+Tests run in a generated copy of the stored project (`.hs/verify/tree`), not in the
+folder you work in. A file that was never stored (because it is private, or
+ignored on import) is not there, so a test that reads it cannot pass in `hs verify`
+on any machine.
+
+### Tests known to fail
+
+```
+hs verify                                             run everything; see what fails
+hs tests known add --failing --reason "reads sensitive/sequences, which is kept out of the store"
+hs tests known add "pipeline/tests/test_jobs.py:*" --reason "needs the Windows Job Object API" --on macos,linux
+hs tests known                                        the rules, and how many tests each covers
+hs commit -m "..."      hs push
+```
+
+(Agents: the tool `hs_tests_known`.) `add --failing` records every test that
+failed in the verification just made; a file all of whose tests failed gets one
+rule, `<file>:*`. With globs (`hs tests known add --failing "pipeline/tests/designer/**"
+--reason "..."`) it records only the failing tests they match, so tests that fail
+for different causes each get their own reason. `--on` says where the test is known to fail (`macos`, `windows`,
+`linux`); without it, everywhere. Each rule needs a reason someone else can check.
+
+| | A known failure | Any other test |
+|---|---|---|
+| Run by `hs verify` | yes | yes |
+| Fails where its rule applies | reported as known, **not counted** | fails the verification |
+| Passes where its rule applies | reported: take the rule off (`hs tests known remove --passing`) | passes |
+| On a platform its rule does not name | must pass | must pass |
+
+The rules are one stored text file, `hs-known-failures.txt`: changed under a lock,
+committed, pushed and pulled like code. Every clone and the hub read the same
+rules, and a commit that adds one shows it in its diff, with who added it, when
+and why. `hs verify` says in its last line how many known failures it did not
+count, and the report on the hub lists them.
+
+Changing the rules does not mean running everything again: where the state was
+verified and only the rules changed since, the results of that run are judged by
+the new rules, and the answer says whether verification passes now.
+
+`hs tests known remove --passing` takes off every rule whose tests passed in the
+last verification here. A rule that applied everywhere stays for the other
+platforms, where nobody looked.
+
+It is not a way round the tests: a test that your change broke, a package that can
+be installed and a wrong test command are fixed, not recorded.
 
 ### Size limits
 
@@ -590,6 +650,8 @@ Each project keeps logs of what was done to it under its `.hs/logs` folder; the
 | A write is refused: *the lock ran out* | Your five minutes passed. Lock again and merge your change into the text you are given |
 | A write is refused: *the original changed* | The text is no longer what you started from. Lock again, read what changed, merge |
 | A push is refused: *not verified* | Run `hs verify` and fix what fails, then push |
+| A project brought in with its tests cannot pass `hs verify`, so it cannot be pushed | Point `[tests]` at the right test program, install what is missing, and record the tests that cannot pass on this machine with their reason: `hs tests known` (see *Bringing in a project that already has tests*) |
+| `hs verify` fails with *No module named pytest*, or every test fails the same way | The test command runs the wrong program: set `[tests] python` in `.hs/config.toml` to the Python that has the project's packages |
 | A push is refused: *not a fast-forward* | The hub moved on. `hs pull`, then push |
 | *store format N, this program reads M* | The program is older than the store (update it: `hs version --check`) or the store is older (`hs migrate`) |
 | `hs version --check`: *hub is older than this client* | The hub has not been upgraded yet; nothing to do on the client |

@@ -5911,3 +5911,150 @@ TEST(build_and_run_programs) {
   fs::remove_all(src);
 }
 
+
+#include "ops/known.h"
+
+// ---- known failures: tests a project knows cannot pass where it is worked on
+namespace {
+
+// A [tests] python command that fails every run naming a test with this word in its name.
+std::string fails_tests_named(const std::string& word) {
+#ifdef _WIN32
+  return "echo {tests} | findstr /v " + word + " >nul";
+#else
+  return "echo {tests} | grep -v " + word + " > /dev/null";
+#endif
+}
+
+}  // namespace
+
+// A project brought in with its tests cannot be pushed until it passes
+// verification, and some of its tests cannot pass on this machine. They are
+// recorded with the reason; verification runs them and does not count them.
+TEST(known_failures_do_not_fail_verification) {
+  fs::path dir = temp_dir("known");
+  {
+    auto r = Repo::init(dir / "p", "demo");
+    r->set_agent("agent-a");
+    import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*r, "import");
+    const std::string config = read_file(r->hs_dir() / "config.toml");
+    auto tests_run_as = [&](const std::string& command) {
+      write_file(r->hs_dir() / "config.toml", config + "\n[tests]\npython = \"" + command + "\"\n");
+      r = Repo::open(r->root());
+      r->set_agent("agent-a");
+    };
+    const auto npos = std::string::npos;
+    const std::string mul = "tests/test_ops.py:test_mul", here = host_platform(), elsewhere = here == "windows" ? "macos" : "windows";
+    const std::string why = "needs the multiply accelerator card, which only the lab machine has";
+    auto stored_rules = [&] { return r->store().must_get(r->work_ns().files.at(kKnownFailuresFile).hash).body; };
+
+    // Nothing is known: the one failing test fails the verification.
+    tests_run_as(fails_tests_named("test_mul"));
+    json v = verify(*r);
+    CHECK(v["status"] == "failed" && v["tests_run"].size() == 4 && v["failures"].size() == 1 && v["failures"][0]["name"] == mul);
+    CHECK(known_list(*r)["rules"].empty() && known_list(*r)["platform"] == here);
+
+    // A known failure is a test, named, with a reason someone can check.
+    CHECK(refusal([&] { known_add(*r, {mul}, "flaky"); }).find("say why the test cannot pass") != npos);
+    CHECK(refusal([&] { known_add(*r, {"calc/ops.py:mul"}, why); }).find("not a test definition") != npos);
+    CHECK(refusal([&] { known_add(*r, {"tests/nothing_*.py:*"}, why); }).find("matches no test") != npos);
+    CHECK(refusal([&] { known_add(*r, {mul}, why, "amiga"); }).find("no platform") != npos);
+    CHECK(refusal([&] { known_add_failing(*r, why, elsewhere); }).find("must include it") != npos);
+    CHECK(known_list(*r)["rules"].empty() && !r->work_ns().files.count(kKnownFailuresFile));
+
+    // Every test that failed in the run just made, recorded; the run counts for the state with the rule.
+    json added = known_add_failing(*r, why, here);
+    CHECK(added["tests"] == 1 && added["added"].size() == 1 && added["added"][0]["test"] == mul && added["added"][0]["on"] == here);
+    CHECK(added["verification"] == "passed" && added["known_failures"] == 1 && added["next"].get<std::string>().find("Commit") != npos);
+    CHECK(verification_status(*r, r->work_ns_hash()) == "passed");
+    json rules = known_list(*r)["rules"];
+    CHECK(rules.size() == 1 && rules[0]["tests"] == 1 && rules[0]["applies_here"] == true && rules[0]["by"] == "agent-a");
+    CHECK(rules[0]["reason"] == why && stored_rules().find(mul) != npos && stored_rules()[0] == '#');
+    CHECK(refusal([&] { known_add_failing(*r, why); }).find("not a known failure already") != npos);
+    // It is a stored file: committed with the rest, and the commit is verified.
+    auto c = commit(*r, "test_mul cannot pass here");
+    CHECK(!c.commit.empty() && r->head_ns_hash() == r->work_ns_hash() && verification_status(*r, r->head_ns_hash()) == "passed");
+
+    // A run from scratch: the test still runs, fails, and is not counted.
+    v = verify(*r);
+    CHECK(v["status"] == "passed" && v["tests_run"].size() == 4 && v["failures"].empty());
+    CHECK(v["known_failures"].size() == 1 && v["known_failures"][0]["name"] == mul && v["known_failures"][0]["reason"] == why);
+    CHECK(v["warnings"].dump().find("known failures here") != npos && !v.contains("known_now_passing"));
+    // Every other failing test fails it as before.
+    tests_run_as(fails_tests_named("test_"));
+    v = verify(*r);
+    CHECK(v["status"] == "failed" && v["failures"].size() == 3 && v["known_failures"].size() == 1);
+    CHECK(v["failures"].dump().find(mul) == npos);
+
+    // The same through the tools an agent calls.
+    {
+      McpServer mcp(*r);
+      std::string tools = McpServer::tool_list().dump();
+      CHECK(tools.find("\"hs_tests_known\"") != npos);
+      auto listed = tool_call(mcp, "hs_tests_known", json::object());
+      CHECK(!listed.error && listed.value["rules"].size() == 1 && listed.value["platform"] == here);
+      auto failed = tool_call(mcp, "hs_verify", json::object());
+      CHECK(!failed.error && failed.value["status"] == "failed" && failed.value["next"].get<std::string>().find("hs_tests_known") != npos);
+      CHECK(tool_call(mcp, "hs_tests_known", {{"action", "add"}, {"tests", json::array({"test_add"})}}).error);  // no reason
+      auto one = tool_call(mcp, "hs_tests_known", {{"action", "add"}, {"tests", json::array({"test_add"})}, {"reason", why}});
+      CHECK(!one.error && one.value["added"][0]["test"] == "tests/test_ops.py:test_add" && one.value["verification"] == "failed");
+      CHECK(one.value["failures"].size() == 2);
+      auto off = tool_call(mcp, "hs_tests_known", {{"action", "remove"}, {"tests", json::array({"test_add"})}});
+      CHECK(!off.error && off.value["removed"].size() == 1 && tool_call(mcp, "hs_tests_known", json::object()).value["rules"].size() == 1);
+    }
+
+    // A known failure that passes again is reported, and taken off.
+    tests_run_as("echo {tests}");
+    v = verify(*r);
+    CHECK(v["status"] == "passed" && v["known_now_passing"].size() == 1 && v["known_now_passing"][0] == mul);
+    CHECK(!v.contains("known_failures") && v["warnings"].dump().find("pass here now") != npos);
+    json off = known_remove_passing(*r);
+    CHECK(off["removed"].size() == 1 && off["narrowed"].empty() && off["verification"] == "passed");
+    CHECK(known_list(*r)["rules"].empty());
+    CHECK(refusal([&] { known_remove_passing(*r); }).find("nothing to take off") != npos);
+
+    // Known everywhere, then seen to pass here: it stays known for the other platforms only.
+    tests_run_as(fails_tests_named("test_mul"));
+    CHECK(verify(*r)["status"] == "failed");
+    json by_name = known_add(*r, {"test_mul"}, why);
+    CHECK(by_name["added"][0]["test"] == mul && by_name["added"][0]["on"] == "" && by_name["verification"] == "passed");
+    tests_run_as("echo {tests}");
+    CHECK(verify(*r)["known_now_passing"].size() == 1);
+    json narrowed = known_remove_passing(*r);
+    CHECK(narrowed["narrowed"].size() == 1 && narrowed["removed"].empty());
+    rules = known_list(*r)["rules"];
+    CHECK(rules.size() == 1 && rules[0]["applies_here"] == false && rules[0]["on"].get<std::string>().find(here) == npos);
+    CHECK(rules[0]["on"].get<std::string>().find(',') != npos);
+    tests_run_as(fails_tests_named("test_mul"));
+    v = verify(*r);  // a rule for another platform excuses nothing here
+    CHECK(v["status"] == "failed" && v["failures"].size() == 1 && !v.contains("known_failures"));
+
+    // A file all of whose tests fail gets one rule.
+    tests_run_as("exit 1");
+    CHECK(verify(*r)["failures"].size() == 4);
+    CHECK(refusal([&] { known_add_failing(*r, why, "", {"calc/**"}); }).find("matches what you named (4 failed elsewhere)") != npos);
+    json some = known_add_failing(*r, why, "", {"tests/test_ops.py:test_add*"});  // only these of the failing ones
+    CHECK(some["tests"] == 2 && some["added"].size() == 2 && some["verification"] == "failed" && some["failures"].size() == 2);
+    known_remove(*r, {"test_add", "test_add_negative"});
+    json all = known_add_failing(*r, why);
+    CHECK(all["tests"] == 4 && all["added"].size() == 1 && all["added"][0]["test"] == "tests/test_ops.py:*");
+    CHECK(all["verification"] == "passed" && all["known_failures"] == 4);
+    v = verify(*r);
+    CHECK(v["status"] == "passed" && v["known_failures"].size() == 4 && v["tests_run"].size() == 4);
+    json gone = known_remove(*r, {"tests/test_ops.py:*"});
+    CHECK(gone["removed"].size() == 1 && gone["verification"] == "failed" && gone["failures"].size() == 4);
+    CHECK(throws([&] { known_remove(*r, {"tests/test_ops.py:*"}); }));
+
+    // A list that cannot be read excuses nothing.
+    std::string text = stored_rules();
+    LockInfo lock = acquire_lock(*r, std::string("file:") + kKnownFailuresFile, kKnownFailuresFile);
+    put_blob_text(*r, kKnownFailuresFile, lock_key(lock), text, text + "tests/test_ops.py:* fails on Tuesdays\n", "written by hand");
+    tests_run_as("echo {tests}");
+    v = verify(*r);
+    CHECK(v["status"] == "failed" && v["failures"].dump().find("is not a rule") != npos);
+    CHECK(throws([&] { known_list(*r); }));
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}

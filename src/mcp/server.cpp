@@ -20,6 +20,7 @@
 #include "ops/import_render.h"
 #include "ops/layout.h"
 #include "ops/locks.h"
+#include "ops/known.h"
 #include "ops/publish.h"
 #include "ops/reqs.h"
 #include "ops/sync.h"
@@ -49,7 +50,10 @@ static const char* kInstructions =
     "refused unless the key is the key of your lock and the original is still the stored text; the "
     "refusal says what to do (wait, lock again, or merge with a change made without you). Then add or "
     "link test cases (every function and method needs its own tests); "
-    "hs_verify; hs_commit with a description of what changed, check the diff it returns, then "
+    "hs_verify (a test that cannot pass on this machine for a reason that is not your change, because "
+    "it needs another operating system or files kept out of the store, is recorded with that reason "
+    "and then not counted: hs_tests_known; a project new to the hub runs its whole test suite before "
+    "its first push); hs_commit with a description of what changed, check the diff it returns, then "
     "hs_review your commit. A commit takes only what you wrote: other agents' uncommitted changes "
     "stay out of it, and hs_verify tests that same state. Give hs_verify and hs_commit names to "
     "commit only the definitions or files you consider final; the rest of yours stays uncommitted. "
@@ -443,7 +447,9 @@ json McpServer::tool_list() {
            {"name", "text"}),
       tool("hs_diff", "Per-definition diff (line-by-line inside each). Default: last commit to working state.",
            {{"name", name}, {"from", prop("string", "work | head | head~N | @<history id> | <commit>")}, {"to", prop("string", "Same forms")}}),
-      tool("hs_verify", "Check policy and run the linked tests of changed definitions. Required before push. "
+      tool("hs_verify", "Check policy and run the linked tests of changed definitions. Required before push. A project "
+           "new to the hub has everything changed, so its whole test suite runs: that can take long, and tests that "
+           "cannot pass on this machine for a reason that is not your change are recorded with hs_tests_known. "
            "It tests the state your commit will take: the last commit plus your own changes (or the named ones), "
            "without other agents' uncommitted changes; left_uncommitted lists what is not part of it.",
            {{"all", prop("boolean", "Check every definition")},
@@ -678,6 +684,25 @@ json McpServer::tool_list() {
       tool("hs_push", "Send verified commits to the hub (run hs_verify and hs_commit first). Your locks travel with it.",
            {{"remote", prop("string", "Remote name (default 'origin')")}}),
       tool("hs_remotes", "Configured hubs (remotes)."),
+      tool("hs_tests_known",
+           "Tests this project knows to fail, and why. For a test that cannot pass where you work for a reason that "
+           "is not your change and that you cannot fix there: it needs another operating system, or files kept out "
+           "of the store, or a service that is not there. hs_verify still runs it; where its rule applies its "
+           "failure is reported as known and does not fail verification, and when it passes again you are told to "
+           "take the rule off. Not for a test your change broke, a package you can install or a wrong [tests] "
+           "command: fix those. list (default); add: tests (names or globs such as \"pipeline/tests/test_win.py:*\") "
+           "or failing: true for every test that failed in the last hs_verify of this state (with tests: only the "
+           "failing ones they match, so each cause gets its own reason), with a reason, and on "
+           "(macos, windows, linux) when it fails only there; remove: tests (the rules as listed) or passing: true "
+           "for rules whose tests passed in the last hs_verify. The rules are one stored file (hs-known-failures.txt), "
+           "committed and pushed like code. Where a test run was already made of this state it counts for the "
+           "changed rules, so the tests need not all run again: the answer says whether verification passes now.",
+           {{"action", prop("string", "list (default) | add | remove")},
+            {"tests", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Test names or globs (add); rules as listed (remove)"}}},
+            {"failing", prop("boolean", "add: every test that failed in the last hs_verify of this state")},
+            {"passing", prop("boolean", "remove: every rule whose tests passed here in the last hs_verify")},
+            {"reason", prop("string", "add: why the test cannot pass, in a sentence someone else can check")},
+            {"on", prop("string", "add: where it is known to fail: macos, windows, linux (commas for several); omit for everywhere")}}),
       tool("hs_git_ignore",
            "Keep paths in hashstash but out of git: list the rules, add one (a path, folder or glob such as "
            "secrets/, *.env, config/local.toml; a reason is required) or remove one. Rules are committed and "
@@ -1075,7 +1100,26 @@ json McpServer::call_tool(const std::string& t, const json& a) {
   if (t == "hs_verify") {
     std::vector<std::string> names;
     for (auto& n : a.value("names", json::array())) names.push_back(n.get<std::string>());
-    return verify(r, a.value("all", false), names);
+    json v = verify(r, a.value("all", false), names);
+    bool test_failed = false;
+    for (auto& f : v["failures"]) test_failed = test_failed || f.value("problem", "") == "test failed";
+    if (test_failed)
+      v["next"] = "Fix what your change broke; install a missing package or correct the [tests] command if that is "
+                  "why tests fail. A test that cannot pass on this machine for another reason (it needs another "
+                  "operating system, or files kept out of the store) is recorded with that reason and then not "
+                  "counted: hs_tests_known add, with tests or failing: true.";
+    return v;
+  }
+  if (t == "hs_tests_known") {
+    std::string act = a.value("action", "list");
+    std::vector<std::string> tests;
+    for (auto& n : a.value("tests", json::array())) tests.push_back(n.get<std::string>());
+    if (act == "list") return known_list(r);
+    if (act == "add")
+      return a.value("failing", false) ? known_add_failing(r, a.value("reason", ""), a.value("on", ""), tests)
+                                       : known_add(r, tests, a.value("reason", ""), a.value("on", ""));
+    if (act == "remove") return a.value("passing", false) ? known_remove_passing(r) : known_remove(r, tests);
+    throw std::runtime_error("unknown action: " + act);
   }
   if (t == "hs_commit") {
     std::vector<long long> resolves;

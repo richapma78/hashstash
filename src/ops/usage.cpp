@@ -103,6 +103,17 @@ Tests (many per definition)
   hs tests autolink                   link suggested tests wherever none are linked
   hs tests missing                    definitions with no tests
   hs tests summary [prefix] [--problems]  results per function: "18/20 passed, 2 failed"
+  hs tests known                      tests this project knows to fail, and why. hs verify runs them and
+                                      does not count their failure; it says when one passes again
+  hs tests known add <test|glob>... --reason "..." [--on macos,windows,linux]
+                                      a test that cannot pass on this machine for a reason that is not
+                                      your change: it needs another system, or files kept out of the
+                                      store. --on: only there (default: everywhere)
+  hs tests known add --failing [glob...] --reason "..."
+                                      every test that failed in the last hs verify (or those of them
+                                      the globs match: one reason per cause)
+  hs tests known remove <rule>... | --passing     take rules off; --passing: those whose tests passed
+                                      here in the last hs verify
 
 Notes and context
   hs note <name> <from>-<to> <text>   comment on a line region (kept beside the code)

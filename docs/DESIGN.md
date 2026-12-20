@@ -266,6 +266,25 @@ path and `{tests}` one test, or empty for the whole file; for C and C++, see bel
 and records the result against the namespace hash. Commits are local; **a push only accepts verified
 commits.**
 
+* **Known failures** (`ops/known.h`). A project that arrives with its tests written
+  is all new before its first push, so its whole suite runs, and some of it cannot
+  pass where the project is worked on (another operating system, files kept out of
+  the store). The project says which and why in one stored text file,
+  `hs-known-failures.txt`: a JSON object per line, `{test, on, reason, by, since}`,
+  where `test` is a qualified name or a glob and `on` is empty (everywhere) or a
+  list of `macos`, `windows`, `linux`. It is an ordinary blob, so locks, commits,
+  merges, sync and diffs need nothing new, and an older hub or client carries it
+  unchanged. Verify reads the rules from the state under test. A failing test with
+  a rule that applies on this platform goes to the report's `known_failures`
+  instead of `failures` (its `test_result` is still `failed`); a passing one goes
+  to `known_now_passing`; a file whose tests are all known failures is run once and
+  not test by test. A file that cannot be parsed is itself a failure. Writing the
+  rules (`hs tests known`) calls `carry_verification`: if the state a commit takes
+  differs from an already verified state only in that file, that run's results are
+  judged by the new rules and kept as the new state's verification (the report
+  carries `carried_from`). The hub takes the client's verification as before; with
+  `verify_on_push` it runs the same code and reads the same file.
+
 * **C and C++ tests.** `[tests] cpp_build` runs once per verify, in the generated
   tree, before any C++ test, e.g. `cmake -S . -B ../build -G Ninja && cmake --build
   ../build`. A build folder outside the tree survives between verifies, and only

@@ -138,6 +138,31 @@ A clone carries the project, not the machine's own settings. `.hs/config.toml` (
 
 `-Agent <name>` puts `HS_AGENT` into the MCP server's entry; `-Deps <folder>` builds with dependency sources already fetched instead of downloading them. How long a lock lasts is not a machine setting: it is set on the hub's copy of the project (see below).
 
+## Bringing an existing project to a hub
+
+A project that was never in hashstash (a folder of source, or a clone from GitHub) goes in like this:
+
+```
+hs init <project>                  in the project's folder
+hs import .                        its files, as definitions; [import] ignore in .hs/config.toml keeps paths out
+hs tests autolink                  link the tests it already has to what they call
+hs commit -m "Import from ..."
+hs remote add origin http://<hub host>:7420/<project>      (create it on the hub first: hshub create, or the hub's page)
+hs verify                          everything is new to the hub, so every test runs
+hs push
+```
+
+`hs verify` has to pass before the push, and for a project with a test suite of its own that is where the work is. Tests run in a generated copy of the stored project (`.hs/verify/tree`), with the command in `[tests]` of `.hs/config.toml`:
+
+1. **Run the tests with the project's own Python** (or build): `[tests] python = "/abs/path/.venv/bin/python -m pytest -q {tests}"`. The default, `python -m pytest`, is whatever `python` the shell finds; *No module named pytest* for every test means it is the wrong one.
+2. **Install what is missing** where the tests run, as the project's own setup says.
+3. **Record what cannot pass on this machine, with the reason**: tests for another operating system, tests that read files kept out of the store (private data, anything under `[import] ignore`), tests that need a service that is elsewhere. `hs tests known add --failing --reason "..."` records every test that failed in the run just made; `hs tests known add <test|glob> --reason "..." --on macos` records some, for one platform. The run already made then counts with the new rules, so nothing runs twice.
+4. `hs commit`, `hs push`.
+
+Do them in that order: once the first two are right, what still fails is what step 3 is for. The rules are stored with the project (`hs-known-failures.txt`), so the next machine, which may be able to run those tests, sees them, runs the tests, and is told which rules it can take off (`hs tests known remove --passing`). See *Tests known to fail* in the [manual](MANUAL.md).
+
+A large suite takes as long in `hs verify` as it does on its own; run it where a long command is not cut off (in the background, or from a terminal).
+
 ## Editing and coordination
 
 Where the project keeps [requirements](REQUIREMENTS.md), work starts with one: `hs req next` (`hs_requirement_claim`) gives a requirement and the piece of it that is next (build it, write the tests of its checks, or evaluate it) and locks it for you while you keep it open. Every step below renews that claim, and the commit in step 4 is recorded under it. With `[requirements] require = "block"` steps 2 to 4 are refused for an agent that holds none, and for one that holds a requirement only to evaluate it. Keep its scratch pad current (`hs req note`). Building or writing tests: commit, name the tests of each check (`hs req tests <n> <test>...`), `hs req done`, push. Evaluating (an agent that did neither): pull, `hs req run`, `hs req check <n>` for every check, then `hs req done` if all passed or `hs req reject --to build|tests|both -m "findings"`.

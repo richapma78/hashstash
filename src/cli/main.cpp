@@ -19,6 +19,7 @@
 #include "ops/import_render.h"
 #include "ops/layout.h"
 #include "ops/locks.h"
+#include "ops/known.h"
 #include "ops/publish.h"
 #include "ops/sync.h"
 #include "ops/query.h"
@@ -70,7 +71,7 @@ const std::vector<std::string> kValueOpts = {"--as", "--prefix", "--out", "--at"
                                              "--test-code", "--reason", "--resolves", "--wait", "--scope",
                                              "--hours", "--retest-in", "--for", "--lock", "--agent", "--project",
                                              "--wait-ms", "--discovery-port", "--path", "--confirm", "--hub", "--export", "--key",
-                                             "--prompt", "--prompt-file", "--author", "--requirements", "--fields",
+                                             "--prompt", "--prompt-file", "--author", "--requirements", "--fields", "--on",
                                              "--evidence", "--max-difficulty", "--min-difficulty", "--status", "--id", "--work", "--to"};
 
 Args parse(int argc, char** argv) {
@@ -831,16 +832,30 @@ int cmd_verify(Repo& repo, const Args& a) {
     label.resize(std::max<size_t>(label.size() + 2, 24), ' ');
     std::cout << "  " << label << f["name"].get<std::string>() << "\n";
   }
-  for (auto& t : r["tests_run"])
-    if (t["status"] != "passed" || a.has("-v")) std::cout << (t["status"] == "passed" ? "  pass  " : "  FAIL  ") << t["test"].get<std::string>() << "\n";
+  size_t known = r.value("known_failures", json::array()).size(), test_failures = 0;
+  for (auto& t : r["tests_run"]) {
+    bool passed = t["status"] == "passed", is_known = t.contains("known");
+    test_failures += !passed && !is_known;
+    // Known failures are counted in one line; each is listed with -v.
+    if ((!passed && !is_known) || a.has("-v"))
+      std::cout << (passed ? "  pass  " : is_known ? "  known " : "  FAIL  ") << t["test"].get<std::string>() << "\n";
+  }
   for (auto& w : r["warnings"]) std::cout << "  warning: " << w["name"].get<std::string>() << ": " << w["problem"].get<std::string>() << "\n";
   for (auto& f : r["failures"]) std::cout << "  failure: " << f["name"].get<std::string>() << ": " << f["problem"].get<std::string>() << "\n";
   size_t n = r["tests_run"].size();
-  std::cout << "Verification " << r["status"].get<std::string>() << " (" << n << (n == 1 ? " test" : " tests") << " run).\n";
+  std::cout << "Verification " << r["status"].get<std::string>() << " (" << n << (n == 1 ? " test" : " tests") << " run"
+            << (known ? ", " + std::to_string(known) + " known failure(s) not counted" : "") << ").\n";
+  if (test_failures)
+    std::cout << "A test that fails because of your change is fixed; so is a missing package or a wrong [tests] command.\n"
+                 "One that cannot pass on this machine for another reason (it needs another operating system, or files\n"
+                 "kept out of the store) is recorded with that reason, and is then not counted:\n"
+                 "  hs tests known add <test|glob>... --reason \"...\" [--on " << host_platform() << "]\n"
+                 "  hs tests known add --failing --reason \"...\"     every test that failed in this run\n";
   return r["status"] == "passed" ? 0 : 1;
 }
 
 int cmd_tests_summary(Repo& repo, const Args& a);
+int cmd_tests_known(Repo& repo, const Args& a);
 
 std::string first_line_of(const json& msg) {
   std::string m = msg.get<std::string>();
@@ -848,8 +863,9 @@ std::string first_line_of(const json& msg) {
 }
 
 int cmd_tests(Repo& repo, const Args& a) {
-  need(a, 2, "tests <name> | link | unlink | suggest | autolink | missing | summary");
+  need(a, 2, "tests <name> | link | unlink | suggest | autolink | missing | summary | known");
   if (a.pos[1] == "summary") return cmd_tests_summary(repo, a);
+  if (a.pos[1] == "known") return cmd_tests_known(repo, a);
   const std::string& sub = a.pos[1];
   auto names = [&](size_t from) { return std::vector<std::string>(a.pos.begin() + from, a.pos.end()); };
   if (sub == "link" || sub == "unlink") {
@@ -1820,6 +1836,57 @@ int cmd_ui(Repo& repo, const Args& a) {
   if (!a.has("--no-open")) spawn_detached({"xdg-open", url});
 #endif
   if (!srv.listen("127.0.0.1", port)) throw std::runtime_error("cannot listen on port " + std::to_string(port) + " (--port to pick another)");
+  return 0;
+}
+
+// hs tests known: the tests this project knows to fail, and why (ops/known.h).
+int cmd_tests_known(Repo& repo, const Args& a) {
+  std::string sub = a.pos.size() > 2 ? a.pos[2] : "list";
+  std::vector<std::string> names(a.pos.begin() + std::min<size_t>(a.pos.size(), 3), a.pos.end());
+  auto where = [](const json& r) { return r.value("on", "").empty() ? std::string("everywhere") : "on " + r.value("on", ""); };
+  auto print_rule = [&](const json& r) {
+    std::cout << "  " << r.value("test", "") << "  (" << where(r);
+    if (r.contains("tests")) std::cout << ", " << r["tests"].get<long long>() << " test(s)";
+    std::cout << ")\n      " << r.value("reason", "") << "  [" << r.value("by", "") << ", " << r.value("since", "") << "]\n";
+  };
+  if (sub == "list") {
+    json j = known_list(repo);
+    if (g_json) return out_json(j), 0;
+    if (j["rules"].empty()) {
+      std::cout << "No test is a known failure: every failing test fails verification.\n";
+      return 0;
+    }
+    std::cout << j["rules"].size() << " rule(s) in " << j["file"].get<std::string>() << " (this machine: " << j["platform"].get<std::string>() << "):\n";
+    for (auto& r : j["rules"]) {
+      print_rule(r);
+      if (!r.value("applies_here", true)) std::cout << "      not on this machine: here these tests must pass\n";
+    }
+    return 0;
+  }
+  json j;
+  if (sub == "add") {
+    std::string reason = a.get("--reason", a.get("-m", ""));
+    j = a.has("--failing") ? known_add_failing(repo, reason, a.get("--on", ""), names) : known_add(repo, names, reason, a.get("--on", ""));
+  } else if (sub == "remove") {
+    if (a.has("--passing") && !names.empty()) throw std::runtime_error("name rules or say --passing, not both");
+    j = a.has("--passing") ? known_remove_passing(repo) : known_remove(repo, names);
+  } else {
+    throw std::runtime_error("usage: hs tests known [list] | add <test|glob>... --reason \"...\" [--on macos,windows,linux] | "
+                             "add --failing [glob...] --reason \"...\" [--on ...] | remove <rule>... | remove --passing");
+  }
+  if (g_json) return out_json(j), 0;
+  if (j.contains("added")) {
+    std::cout << "Known failures: " << j["added"].size() << " rule(s) recorded";
+    if (j.contains("tests")) std::cout << " for " << j["tests"].get<int>() << " failing test(s)";
+    std::cout << ".\n";
+    for (auto& r : j["added"]) print_rule(r);
+  }
+  for (auto& r : j.value("removed", json::array())) std::cout << "Taken off: " << r.value("test", "") << "\n";
+  for (auto& r : j.value("narrowed", json::array()))
+    std::cout << "Passes here; still known " << where(r) << ": " << r.value("test", "") << "\n";
+  if (j.contains("verification") && j["verification"] != "passed")
+    for (auto& f : j["failures"]) std::cout << "  failure: " << f.value("name", "") << ": " << f.value("problem", "") << "\n";
+  std::cout << j.value("next", "") << "\n";
   return 0;
 }
 
