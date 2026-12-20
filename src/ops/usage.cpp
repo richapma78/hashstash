@@ -18,6 +18,12 @@ Project
   hs render [--out dir] [--at ref] [--full]
                                       generate source files (default out: ./out); only files
                                       an update touched are regenerated (--full: all of them)
+  hs build [--at ref]                 generate the source files in .hs/build/tree (only changed
+                                      files are rewritten) and run the [build] command of
+                                      .hs/config.toml there; prints its output
+  hs run [<name> [args...]]           start a program named in [run] of .hs/config.toml in that
+                                      tree, as the last build left it, with these arguments
+                                      (no name: list the programs)
   hs status                           uncommitted changes, locks, open edits
 
 Browse
@@ -102,6 +108,54 @@ Notes and context
   hs note <name> <from>-<to> <text>   comment on a line region (kept beside the code)
   hs note rm <name> <id>
   hs why <name> <text> [--kind origin|design|change|note] [--source ref]
+
+Requirements (what the project was asked to do, as entries its code is built from)
+  hs req [list] [--all] [--status open|claimed|implemented|blocked|dropped]
+                                      the requirements and their state; whether changes need one
+  hs req record --requirements <file.json | -> --prompt "..." [--author name] [--source where]
+                                      record a prompt as it was given and the requirements it breaks
+                                      down into: a JSON array of {title, statement, checks: [{text,
+                                      tests}], brief, difficulty (1-5), difficulty_why, kind, priority,
+                                      depends, scope}. Each is a work order for an agent that never
+                                      saw the conversation; one too thin to work from is refused
+  hs req show [id] | hs req pad [id]  one requirement in full (default: the one you hold); its pad
+  A requirement is three pieces of work, each handed out on its own: build it, write the tests
+  of its checks, and evaluate it - run those tests and judge every check, by an agent that
+  neither built it nor wrote its tests. It is implemented when the evaluation passes.
+  hs req next [--work build,tests,evaluate] [--max-difficulty N] [--min-difficulty N] [--wait S]
+                                      ask for work: take the next piece that can be done (highest
+                                      priority, then nearest to done, then oldest; what it depends
+                                      on landed) and lock the requirement for you; prints which
+                                      piece is yours, what to do, and the whole work order with the
+                                      pad and commits of whoever worked on it before (exit 3: none)
+  hs req claim <id> [--work ...]      take that one
+  hs req keep                         renew your claim. It lasts [requirements] claim_minutes (30)
+                                      and every lock, save, commit and note under it renews it; one
+                                      nobody kept open lapses and goes to the next agent that asks
+  hs req note <text>                  write on its scratch pad: plan, findings, what is done, what is
+                                      next - what an agent with an empty context needs to carry on
+  hs req tests <n> <test>...          building or writing tests: these test definitions prove check n
+  hs req done [-m summary] [--no-change]
+                                      your piece is finished. Building: the code is committed.
+                                      Writing tests: every check names tests that are committed.
+                                      Evaluating: every check passed - the requirement is implemented,
+                                      with the date, who built, tested and evaluated it, and the commit
+  hs req run                          evaluating: run the tests of every check now (only your own
+                                      run counts; exit 1 when one does not pass)
+  hs req check <n> [--evidence "..."] evaluating: check n passes (its tests passed in your run and
+  hs req check <n> --fail --evidence "..."        really show it), or fails, with what you found
+  hs req reject --to build|tests|both -m "findings"
+                                      evaluating: it does not pass; it is handed out again to be
+                                      built or tested again, with your findings on its pad
+  hs req release -m "handoff"         give it up unfinished, with a note for whoever takes it next
+  hs req block -m "question"          nobody can go on until a person answers
+  hs req unblock <id> -m "answer"     the answer: it is open again
+  hs req change [commit]              record a commit as made for the one you hold (commits made
+                                      while you hold one are recorded by themselves)
+  hs req amend <id> --fields <file.json> | drop <id> -m why | reopen <id> -m why
+  With [requirements] require = "block" nothing is locked, saved, moved or committed by an agent
+  that holds no requirement, and a hub refuses a push with a commit not recorded under one.
+  [requirements] evaluator = "any" lets the agent that built it evaluate it (one-agent projects).
 
 Locks and work items (many agents on one codebase)
   hs work start <id> --title "..." [--kind feature|bug|chore] [--priority N] [--link url]

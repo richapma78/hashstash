@@ -282,6 +282,14 @@ commits.**
   Catch2 `..\build\unit_tests.exe {tests}`, doctest `..\build\unit_tests.exe
   -tc={tests}`. On Windows, give the binary with a folder: cmd may be set not to
   search the current one (`NoDefaultCurrentDirectoryInExePath`).
+* **A test build per folder.** A project can hold several C/C++ programs with
+  builds of their own. A section `[tests.path."<folder>"]` with `cpp_build`, `cpp`
+  and `cpp_join` gives the tests of the files under that folder their own build and
+  test command; with several, the longest matching folder wins. Every other C/C++
+  test uses the commands of `[tests]`, or is left out with a warning when those are
+  not set. Each build runs once per verify, before its first test, in the top of
+  the generated tree like the commands of `[tests]`; a failed build fails only the
+  tests that need it (`[tests.path."<folder>"] cpp_build` in the failures).
 * **Impact testing.** Verify also follows the call graph upwards and runs the tests
   of every caller up to `[tests] impact_depth` levels (default 3), so changing
   `add` also runs the tests of `mul`, which calls it.
@@ -652,6 +660,125 @@ A resolved request becomes done only when the requester's tests have passed: wit
 hub, when the hub accepts the verified push; without one, when `hs verify` passes on a
 branch containing the resolving commit. Until then it shows as resolved.
 
+### Requirements: what was asked, as entries the code is built from
+
+Full reference: [REQUIREMENTS.md](REQUIREMENTS.md). The design in short.
+
+A work item says what an agent is doing; a requirement says what the project was
+asked for and whether it is done. `ops/reqs.h` keeps, with the coordination state:
+
+* **`req_prompt`**: a request as given (text, author, source, the recording agent).
+* **`requirement`**: id, the prompt it came from, title, statement, checks (JSON:
+  text, tests, met, evidence, by, time), brief, difficulty and why, kind, priority,
+  depends, scope, status, holder, last holder, claim times, attempts, recorder,
+  implemented (time, builder, commit), landed, the question when blocked, and
+  `stages` (JSON): the piece of work the holder is doing (`work`), `built` and
+  `built_by`, `tested` and `tests_by`, `evaluated_by`, `round`, `since` (the last
+  recorded change before this round), `workers` (who built or tested, ever) and
+  `run` (the evaluator's test results).
+* **`req_note`**: the scratch pad: notes by agents (`note`) and the trail hashstash
+  writes itself (`trail`).
+* **`req_change`**: the commits made for a requirement (commit, agent, time,
+  summary, names changed, landed), unique per requirement and commit.
+
+These are side tables of the store, created when missing; the store format is
+unchanged, and a build from before them ignores them.
+
+**Where they live.** With the locks: the hub when there is one, else the local
+store. They are reached through `Coordination::requirements(call)`, one call
+`{op, ...}` served by `requirements_call` in one transaction (hub: `coord` with
+`method: "req"`). The ops: `policy`, `record`, `list`, `get`, `claim`, `keep`,
+`gate`, `note`, `tests`, `ran`, `check`, `change`, `done`, `reject`, `release`,
+`block`, `unblock`, `drop`, `reopen`, `amend`, `land`, `unlanded`, `push_check`. A hub from before
+requirements answers "unknown coordination call req"; the client then treats the
+project as keeping none (the gate is off) and says so when asked for them.
+
+**Recording** checks every requirement of a call before storing any (title,
+statement, checks, brief, difficulty with its reason; dependencies exist and do not
+go round), so a breakdown is stored whole or not at all.
+
+**Three pieces of work, not three requirements.** A requirement is built, its
+tests are written, and it is evaluated; each is a claim of its own on the same
+record, so the pad, the changes and the history are shared and the record says who
+did which. Making the tests and the evaluation child requirements was considered
+and not done: a child would depend on its parent's code while the parent could not
+finish before its children, every child would need a statement, checks and a brief
+of its own, and "what was asked" would be mixed with "steps of the work". The piece
+an open requirement needs next follows from two marks, `built` and `tested`: neither
+or one missing, that piece; both set, the evaluation.
+
+**Serving.** `claim` without an id looks at open requirements whose dependencies
+are implemented and landed and whose difficulty is within the bounds asked for.
+For each, the piece it would give this agent: `evaluate` when built and tested;
+else `build` if the agent takes builds and it is not built; else `tests` if the
+agent takes tests and they are not written (so a tests-only agent can go first).
+An evaluation is not offered while a recorded change of the requirement has not
+landed, nor, under `evaluator = "other"`, to an identity in `workers`. Of what can
+be given: highest priority, then evaluate before tests before build, then oldest.
+An agent holds one at a time; `claim` while holding one returns it (`resumed`). The
+claimed requirement becomes the agent's work item (same id), so locks, requests and
+events carry it, and an access key issued for that work item makes a replacement
+agent the same identity.
+
+**Who is who.** The identity compared for evaluation is the agent's name, or, with a
+worker key, the key (`key:<id>`): every agent holding a key for REQ-7 acts as REQ-7,
+so the name cannot tell them apart. The hub puts the key id into the call
+(`bind_identity`; through the hub's MCP endpoint, from the request's `Actor`).
+
+**Finishing a piece** is `done`. Build: a change was recorded after `since` (or
+`no_change` with a reason); if every check already names tests the client found in
+its store, the tests are done as well. Tests: every check names tests, and the
+client found each as a test definition in its store. For both the client refuses
+while the agent has uncommitted changes. Evaluate: every check carries a verdict by
+this evaluator and all passed; then it is implemented, `implemented_by` the builder,
+`evaluated_by` the evaluator, and landed (it was evaluated on the shared branch).
+
+**Evaluating.** `run_requirement_tests` runs the checks' tests in the evaluator's
+store through `run_tests` (ops/verify.h: exactly the named tests, on the state the
+agent's commit would take; it records no verification of the state) and reports
+them with `ran`, which keeps them in `run` and on the pad. `check` with `met` is
+refused unless every test of the check is `passed` in `run`; a new evaluation
+claim clears the verdicts and the run, so both are always this evaluator's.
+`reject` (`to`: build, tests, both) clears the marks named, counts the round, sets
+`since`, writes findings and verdicts on the pad and tells the builder and the
+test writer. `change` is refused for an evaluator, and under `require = "block"`
+so are its locks and saves.
+
+**The claim is a lease that work renews.** It lasts `[requirements] claim_minutes`.
+`gate`, asked before every lock, save, move and commit, renews it; so do `note`,
+`check`, `change` and `keep`. Code locks are never renewed because others wait for
+the code; a requirement spans many locks, so it is held by activity and lost by
+silence. Every call first sweeps lapsed claims: the requirement is open again, the
+lapse is written on its pad, and the recorder gets an event. The next claimant is
+given the pad, the changes, the checks and what the last holder left uncommitted
+(`work_changes` by that agent).
+
+**The gate.** `require_requirement` is called by `Repo::set_work_ns` (every step
+but notes and context), `acquire_lock`, `move_blocks` and `commit_work`. Under
+`require = "block"` it throws `RequirementNeeded` when the agent holds none. Against
+a hub the answer is remembered for 20 seconds per store and agent, so a burst of
+writes costs one call; a refusal is never remembered. `commit_work` records the
+commit under the held requirement (`change`); under `"warn"` a commit for none
+carries a warning. On the hub, `push` asks `push_check` for the commits it brings
+and refuses under `"block"` when one is recorded under no requirement.
+
+**Landed.** `land`, called where requests are finished (the hub accepting a
+verified push; locally `land_verified` after a passing verify), marks the recorded
+changes that reached the shared branch. A requirement is offered for evaluation
+only when all of its changes are marked, so an implemented requirement has landed,
+and its dependents are served from then on.
+
+**Events** (to the recorder unless noted): `requirement_implemented` and
+`requirement_rejected` (also to the builder and the test writer),
+`requirement_landed`, `requirement_blocked`, `requirement_lapsed`;
+`requirement_unblocked` and `requirement_released` to the last holder,
+`requirement_amended` to the holder.
+
+**Access keys.** `bind_identity` forces a worker key's `req` calls to its own work
+item: it claims, keeps, tests, evaluates and finishes only the requirement with that id, and
+may note on any pad and record new requirements. The ops that change something need
+a key on a project that requires keys; `list`, `get`, `policy` and `gate` do not.
+
 ### Access keys: who may change what
 
 Agents are replaced and restarted with fresh contexts all the time, so an agent's
@@ -834,6 +961,7 @@ for as long as it changes it:
 | `put_objects` (an upload) | none: the objects are decoded and checked, then stored on a connection of their own (`ProjectStore::sink()`) |
 | an MCP tool | none while it runs (the state lock only to bring the workspace up to date first): each call runs on a connection of its own (`HubService::connect`), as several `hs mcp` processes do on one local store, and saves write different rows. Connections are kept for the next call |
 | MCP `hs_verify` | as any tool; the verification lock in `.hs/verify` keeps runs from sharing the build tree |
+| MCP `hs_build` / `hs_run` | as any tool; the build lock in `.hs/build` is held alone by a build and shared by running programs, so a build waits for them and they for it |
 | MCP `hs_render` / `hs_publish` | also the project's publish lock (one at a time per project) |
 | publish jobs (after a push, or scheduled) | the project's publish lock; the publish itself runs as a separate low-priority process (`hshub publish <project> --background`) |
 | webhooks | the state lock to read due events; posted without it |
@@ -998,6 +1126,7 @@ hs delay --retest-in <seconds> [--lock <name> --agent <a> --project <dir>]
                                  wait for a lock; returns when the time is up, or sooner
                                  once the lock is yours or free; then try again
 hs work start <id> --title ... / work / work list / work done
+hs req [list] / record / show / pad / next [--work build,tests,evaluate] / claim / keep / note / tests / done / run / check / reject / release / block / unblock / change / amend / drop / reopen
 hs request <name> --need ... [--test-file f --test-code file] | --lock
 hs request accept|decline|cancel <id> / hs requests
 hs commit ... --resolves <ids>   commit that makes requested changes
@@ -1009,6 +1138,8 @@ hs key issue <work> --title ... [--scope globs] [--hours N] [--out file]
 hs key list / hs key revoke <id> orchestrator: the project's keys
 hs graph callers|callees|reach|impact|path|unused|cycles|entry
 hs render [--out dir] [--at ref] generate source files
+hs build [--at ref]              generate them in .hs/build/tree and run [build] command there
+hs run [<name> [args...]]        start a [run] program in that tree; no name lists them
 hs mcp [--channel]               MCP server over stdio; --channel pushes events
 hs remote add <name> <url> / hs remotes
 hs clone <url> [dir]             copy a hub project into a new local store
@@ -1065,11 +1196,12 @@ The same tool set is served by `hs mcp` (stdio, local project) and by `hshub`
 (HTTP, hosted projects). Tools describe themselves, so agents need no imported skill:
 
 `hs_version`, `hs_update_check`, `hs_client_setup`, `hs_status`, `hs_find`, `hs_list`, `hs_view`, `hs_context`, `hs_graph`, `hs_lock`,
-`hs_unlock`, `hs_locks`, `hs_work`, `hs_request`, `hs_requests`,
+`hs_unlock`, `hs_locks`, `hs_work`, `hs_requirements_record`, `hs_requirements`, `hs_requirement`,
+`hs_requirement_claim`, `hs_requirement_note`, `hs_requirement_update`, `hs_request`, `hs_requests`,
 `hs_request_respond`, `hs_inbox`, `hs_use_key`, `hs_edit_def`, `hs_add_def`, `hs_delete_def`, `hs_layout`, `hs_move`, `hs_tests`,
 `hs_link_tests`, `hs_unlink_tests`, `hs_missing_tests`, `hs_note`, `hs_why`, `hs_diff`,
 `hs_verify`, `hs_commit`, `hs_show`, `hs_review`, `hs_reviews`, `hs_test_summary`,
-`hs_log`, `hs_history`, `hs_rollback`, `hs_render`, `hs_remotes`, `hs_pull`,
+`hs_log`, `hs_history`, `hs_rollback`, `hs_render`, `hs_build`, `hs_run`, `hs_remotes`, `hs_pull`,
 `hs_push`, `hs_publish`, `hs_git_ignore`, `hs_cleanup_plan`, `hs_cleanup`, `hs_deletions`.
 Coming with later milestones: `hs_fragment`, `hs_merge`.
 

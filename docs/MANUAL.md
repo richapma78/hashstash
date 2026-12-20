@@ -11,6 +11,7 @@ Other documents go deeper into one thing each:
 |---|---|
 | [Install and update](INSTALL.md) | Putting the programs on Windows, macOS and Linux; running a hub; taking a newer version |
 | [Working with hashstash](WORKFLOW.md) | The day-to-day contract: hubs, editing, checkouts, publishing, diagnostics |
+| [Requirements](REQUIREMENTS.md) | Recording what was asked as requirements, serving them to agents, and building only from them |
 | [A store in the file manager](EXPLORER.md) | Opening a store in Explorer or Finder like a folder |
 | [Design](DESIGN.md) | The technical design, in full |
 | [Working state as rows](WORKING-STATE.md) | Why and how the uncommitted state is stored one row per block |
@@ -235,18 +236,75 @@ the matching tools:
 
 | Step | Command | Tool | What happens |
 |---|---|---|---|
-| Say what you are working on | `hs work start` | `hs_work` | Locks and requests show the feature or bug they belong to |
+| Take a requirement (where the project keeps them) | `hs req next` | `hs_requirement_claim` | A piece of work (build, tests or evaluate) with its work order, locked for you while you keep it open; it becomes what you are working on |
+| Say what you are working on (otherwise) | `hs work start` | `hs_work` | Locks and requests show the feature or bug they belong to |
 | Understand | `hs find`, `hs context` | `hs_find`, `hs_context` | Code, notes, tests, callers, history of a block |
 | Lock | `hs edit <name>` | `hs_lock` | The key, the time it lasts, the current text |
 | Write | `hs update` | `hs_edit_def` | Stores the new text under the lock, with a reason |
 | Test | `hs tests link` | `hs_link_tests` | Every function needs test cases linked to it |
 | Verify | `hs verify` | `hs_verify` | Generates the source tree, runs the linked tests, records the result |
+| Build | `hs build` | `hs_build` | Generates the source tree in `.hs/build/tree` and runs the `[build]` command there |
+| Run | `hs run <name> [args]` | `hs_run` | Starts a program named in `[run]` in that tree, with your arguments |
 | Commit | `hs commit -m` | `hs_commit` | Records the agent's own changes, with a description |
 | Push | `hs push` | `hs_push` | Sends the verified commit to the hub; the locks pass on |
 
 A person editing by hand uses a *scratch file*: `hs edit net.parse_header` locks
 the function and writes it to a small file; you edit that file in any editor;
 `hs update` reads it back and stores what changed.
+
+### Requirements: what the code is built from
+
+A project can keep what it was asked to do as **requirements**, and build from them.
+When a person asks an agent for something, the agent records the prompt word for
+word and breaks it into requirements. Each one is a piece of work one agent can
+finish, and carries what that agent needs, since it may never have seen the
+conversation:
+
+* a **statement** of what must be true when it is met,
+* **checks**: things that can be tested to tell that it is met,
+* a **brief**: the work order (where the code is, what to change, what to leave
+  alone, how to test it),
+* a **difficulty** from 1 to 5 with the reason, so the work goes to an agent that
+  can do it,
+* the requirements it **depends** on.
+
+A requirement is then handed out to agents that ask for work (`hs req next`,
+`hs_requirement_claim`) as **three pieces**, each on its own:
+
+| Piece | Who | What |
+|---|---|---|
+| Build | any agent | Writes the code and commits it |
+| Tests | the builder, or any other agent | Writes test definitions that prove each check, and names them for the check |
+| Evaluate | an agent that did **neither** | Runs those tests itself on the shared branch and judges every check |
+
+When the evaluation passes, the requirement is **implemented**: the date, who built
+it, who wrote its tests, who evaluated it and the commit are recorded. When it does
+not, the evaluator sends it back with what it found, and the build or the tests are
+handed out again. Nothing is implemented on the word of the agent that built it.
+
+Whichever piece an agent is given, the requirement is locked for it **for as long as
+the agent keeps it open**: the claim lasts 30 minutes and every lock, save, commit
+and note under it renews it. An agent that stops (a crash, a full context, a
+shutdown) loses the claim when the time runs out, and the next agent that asks is
+given the same piece with everything the first one left: its **scratch pad** of
+notes, its commits, the tests named so far and its uncommitted changes.
+
+| Step | Command | Tool |
+|---|---|---|
+| Record a prompt and its requirements | `hs req record` | `hs_requirements_record` |
+| See them | `hs req`, `hs req show <id>` | `hs_requirements`, `hs_requirement` |
+| Ask for work (any piece, or `--work build,tests,evaluate`) | `hs req next`, `hs req claim <id>` | `hs_requirement_claim` |
+| Keep notes for whoever continues | `hs req note` | `hs_requirement_note` |
+| Name the tests of a check | `hs req tests <n> <test>...` | `hs_requirement_update` `tests` |
+| Finish your piece | `hs req done` | `hs_requirement_update` `done` |
+| Evaluate: run the tests, judge each check, pass it or send it back | `hs req run`, `hs req check <n>`, `hs req done`, `hs req reject` | `hs_requirement_update` `run`, `check`, `done`, `reject` |
+| Hand off, or ask a person | `hs req release`, `hs req block` | `hs_requirement_update` `release`, `block` |
+
+A project can insist on it. With `[requirements] require = "block"` in its settings
+nothing is locked, saved or committed by an agent that holds no requirement, and
+the hub refuses a push with a commit that belongs to none: **changes happen only
+where there is a requirement for them**. `"warn"` only says so; `"off"` (the default)
+records without insisting. All of it is described in [Requirements](REQUIREMENTS.md).
 
 ### What a commit takes
 
@@ -315,6 +373,7 @@ Open `http://<hub>:7420/ui` in a browser.
 | Commits | `/ui/p/<project>/commits` | Each commit: what changed, function by function, with test results and its review flag |
 | Work | `/ui/p/<project>/work` | Work in progress: who holds which locks, who is waiting, open requests |
 | Tests | `/ui/p/<project>/tests` | Test results per function |
+| Requirements | `/ui/p/<project>/requirements` | What was asked: each requirement's state and next piece of work, holder, difficulty, checks passed, who built, tested and evaluated it, date and commit; one in full with its prompt, checks with their tests and verdicts, brief, changes and scratch pad |
 | Access | `/ui/p/<project>/access` | Keys: who may change the project |
 | Help | `/ui/help` | This manual and the other documents, the commands, the tools, the downloads, and a search over all of it |
 
@@ -354,8 +413,38 @@ set time (`nightly`). The hub does the schedule itself; no operating-system task
 needed. A publish runs as a separate process at low priority, and stops at once when
 there is nothing new.
 
-Files that belong in hashstash but not on GitHub are kept out with
-`hs gitignore add <pattern> --reason "…"`.
+### Files kept in hashstash and out of git
+
+Some text files belong with the project but not on GitHub: internal notes, plans,
+requirements documents, local settings, scratch tools, test data. They are stored,
+edited and versioned in hashstash like everything else, and pushed to and pulled
+from the hub like everything else. A rule keeps them out of what is published:
+
+```
+hs gitignore add notes/ --reason "internal notes"          a folder and all in it
+hs gitignore add "*.plan.md" --reason "working plans"      a pattern, at any depth
+hs gitignore add config/local.toml --reason "local"        one file
+hs gitignore                                                the rules
+hs gitignore remove notes/
+```
+
+(Agents: the tool `hs_git_ignore`.) Then commit. The rule is part of the project:
+it is committed, pushed and pulled like code, so every clone and the hub's publisher
+apply the same rules, and the commit pages show when a rule changed.
+
+| | A file under a rule | Any other file |
+|---|---|---|
+| Stored, with its history, in hashstash | yes | yes |
+| Edited under a lock, committed, reviewed | yes | yes |
+| Pushed to the hub, pulled by other clones | yes | yes |
+| Written by `hs render` (a local build may need it) | yes | yes |
+| Published to git (on push, nightly, `hs publish`) | **no** | yes |
+
+Files are brought in with `hs import <path>` or written by an agent with
+`hs_write_blob`; they are changed under a lock on `file:<path>`. A file that was
+published before its rule existed is removed from the branch by the next publish,
+but git history already pushed still has it: change any secret that got out.
+A working copy's own `.gitignore` plays no part in what is published.
 
 ## 6. Agents and the MCP server
 
@@ -371,6 +460,24 @@ tools in two places:
 The tools describe themselves, so an agent needs no extra instructions; **Help →
 MCP tools** on the website lists them all. The main ones follow the cycle in
 section 4.
+
+What an agent is told, without anyone writing a prompt for it:
+
+* **When it connects**, the server's instructions: how code is stored and found, the
+  lock, write, test, verify, commit, push cycle, how to wait for another agent, how
+  requirements are recorded and handed out as three pieces of work (build, tests,
+  evaluate), kept open and finished, and how to set up a local client.
+* **With every tool**, its description and the meaning of each argument: what the
+  tool does, when to call it, and what comes back.
+* **With every answer**, what to do next: a claimed requirement comes with the steps
+  to work the piece it was given (build, tests or evaluate), a refused write says why
+  and how to go on, a lock says how long it lasts.
+* **On request**, everything else: `hs_client_setup` (installing and using a local
+  client against this hub), `hs_requirements` (what there is to do and whether
+  changes need a requirement here), `hs_status`, `hs_inbox`.
+
+An agent that is given only a hub's MCP address can therefore find out what the
+project needs, take a piece of work, do it and hand it in.
 
 ### An agent that wants its own local copy
 
@@ -396,6 +503,21 @@ visible where people and tools expect it:
   build or for a tool that needs files. Only files whose content changed are
   rewritten, so builds stay incremental. Edits to generated files are not picked
   up: change code through hashstash.
+* **Building and running.** `hs build` generates the working state as files in
+  `.hs/build/tree` and runs the `[build]` command of `.hs/config.toml` there,
+  printing its output. `hs run <name> [args...]` starts a program named in `[run]`
+  in that tree, as the last build left it; what follows the name goes to the
+  program as it is, and its exit code is returned. `hs run` alone lists the
+  programs. Keep build output outside the tree (`../out`), which is also where a
+  program should write its results. One build runs at a time and waits for running
+  programs to end; several programs can run at once.
+
+  ```toml
+  [build]
+  command = "cmake -S . -B ../out && cmake --build ../out"
+  [run]
+  app = "../out/app"
+  ```
 * **The file manager.** `hs browse` shows a store in Explorer or Finder as a
   read-only folder, generated as you look, without writing anything to disk. See
   [A store in the file manager](EXPLORER.md).
@@ -490,6 +612,14 @@ Each project keeps logs of what was done to it under its `.hs/logs` folder; the
 | Lock (checkout) | The right to change one block for a fixed time |
 | Key (of a lock) | Proof that a write comes from the current holder |
 | Access key | Proof that an agent may change a project on a hub |
+| Requirement | One thing the project was asked to do, with the checks that tell it is met; the code is built from these |
+| Prompt | A request as a person gave it, recorded word for word with the requirements it was broken into |
+| Brief | A requirement's work order for the agent that takes it |
+| Claim | An agent's hold on a requirement, for one piece of its work; it lasts while the agent keeps it open |
+| Build, tests, evaluate | The three pieces of work a requirement is handed out as: the code, the tests that prove its checks, and the judgement of an agent that did neither |
+| Evaluator | The agent that runs a requirement's tests and judges its checks; not the one that built it or wrote its tests |
+| Scratch pad | The notes kept with a requirement by everyone who worked on it |
+| Landed | A commit, or the requirement implemented by it, that is on the shared branch |
 | Hub | The always-on program holding the shared copy, the locks and the website |
 | Render | Generate ordinary source files from the store |
 | Verify | Check the rules and run the linked tests on a state, and record the result |

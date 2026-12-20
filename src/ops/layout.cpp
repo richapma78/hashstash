@@ -9,6 +9,7 @@
 #include "core/util.h"
 #include "ops/locks.h"
 #include "ops/query.h"
+#include "ops/reqs.h"
 #include "ops/workrows.h"
 
 namespace hs {
@@ -176,6 +177,7 @@ json lock_layout(Repo& repo, const std::string& asked) {
 
 json move_blocks(Repo& repo, const std::vector<LayoutMove>& moves, const std::string& reason, const MoveLock& lock) {
   if (moves.empty()) throw std::runtime_error("nothing to move was named");
+  require_requirement(repo, "to move blocks");  // a change like any other (ops/reqs.h)
   std::vector<WorkMove> list;
   for (auto& m : moves) {
     WorkMove w;

@@ -14,6 +14,7 @@
 #include "hub/workspace.h"
 #include "ops/publish.h"
 #include "ops/repo.h"
+#include "ops/reqs.h"
 #include "ops/tests.h"
 #include "ops/verify.h"
 
@@ -169,6 +170,22 @@ json bind_identity(const std::string& op, json req, const Principal& who) {
       req["actor"] = w;
     } else if (m == "subscribe" || m == "unsubscribe" || m == "events") {
       req["agent"] = w;
+    } else if (m == "req") {
+      // Requirements (ops/reqs.h): a worker key is for one piece of work, so
+      // the requirement it claims, keeps open and finishes is that one. It may
+      // read them all, put a note on any pad and record new ones it found.
+      std::string op = req.value("op", ""), id = req.value("id", "");
+      // Every agent given that work acts under its name, so the key is what
+      // tells the one that evaluates from the ones that built and tested.
+      req["agent"] = w, req["force"] = false, req["key"] = who.key_id;
+      static const std::set<std::string> own = {"claim", "keep", "tests", "ran", "check", "change", "done",
+                                                "implemented", "reject", "release", "block"};
+      if (own.count(op)) {
+        if (!id.empty() && id != w) throw std::runtime_error("your key is for " + w + " only, not " + id);
+        req["id"] = w;
+      } else if (op == "unblock" || op == "drop" || op == "reopen" || op == "amend") {
+        if (id != w) throw std::runtime_error("your key is for " + w + " only: an orchestrator changes other requirements");
+      }
     }
   }
   return req;
@@ -449,6 +466,13 @@ json HubService::push(const std::string& project, ProjectStore& p, const json& r
     if (v["status"] != "passed") throw std::runtime_error("push: hub verification failed: " + v["failures"].dump());
     report = v.dump();
   }
+  // Where the project builds only from requirements, every commit a push
+  // brings is a recorded change of one (ops/reqs.h).
+  try {
+    p.coord().requirements({{"op", "push_check"}, {"commits", landed}});
+  } catch (std::exception& e) {
+    if (std::string(e.what()).find("unknown coordination call") == std::string::npos) throw;  // a home that keeps none
+  }
   // The report carries the test results; workspaces read them from here.
   p.set_verification(new_ns, "passed", report);
 
@@ -474,7 +498,8 @@ json HubService::handle(const std::string& project, const std::string& op, const
                         const std::string& key) {
   if (op == "create") return handle_op(project, op, req_in, {});
   Principal who = access_.authenticate(project, key);
-  bool writes = kWriteOps.count(op) || (op == "coord" && kWriteCoord.count(req_in.value("method", "")));
+  bool writes = kWriteOps.count(op) || (op == "coord" && kWriteCoord.count(req_in.value("method", ""))) ||
+                (op == "coord" && req_in.value("method", "") == "req" && requirement_call_writes(req_in));
   if (writes && who.role.empty() && access_.required(project))
     throw std::runtime_error("project " + project + " needs an access key to change anything: ask your orchestrator "
                              "for one and set HS_WORK_KEY");
@@ -501,6 +526,14 @@ json HubService::handle(const std::string& project, const std::string& op, const
     w.priority = req_in.value("priority", -1);
     {
       auto held = lock_state(project);
+      if (!p->coord().work(w.id) && w.title.empty()) {
+        // A key for a requirement: the work item is that requirement.
+        try {
+          json r = p->coord().requirements({{"op", "get"}, {"id", w.id}}).at("requirement");
+          w.title = r.value("title", ""), w.kind = r.value("kind", ""), w.priority = r.value("priority", -1);
+        } catch (std::exception&) {
+        }
+      }
       if (!p->coord().work(w.id) && w.title.empty())
         throw std::runtime_error("new work item " + w.id + " needs a title (what it is for)");
       p->coord().put_work(w);

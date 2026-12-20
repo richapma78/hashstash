@@ -2,12 +2,14 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "ops/workrows.h"
+#include "lang/lang.h"
 #include "ops/migrate.h"
 #include "ops/cleanup.h"
 #include "ops/context.h"
@@ -21,6 +23,7 @@
 #include "ops/sync.h"
 #include "ops/query.h"
 #include "ops/repo.h"
+#include "ops/reqs.h"
 #include "ops/review.h"
 #include "ops/scope.h"
 #include "ops/tests.h"
@@ -46,6 +49,9 @@
 
 using namespace hs;
 
+
+    #include "ops/program.h"
+
 namespace {
 
 struct Args {
@@ -63,7 +69,9 @@ const std::vector<std::string> kValueOpts = {"--as", "--prefix", "--out", "--at"
                                              "--title", "--priority", "--link", "--need", "--test-file",
                                              "--test-code", "--reason", "--resolves", "--wait", "--scope",
                                              "--hours", "--retest-in", "--for", "--lock", "--agent", "--project",
-                                             "--wait-ms", "--discovery-port", "--path", "--confirm", "--hub", "--export", "--key"};
+                                             "--wait-ms", "--discovery-port", "--path", "--confirm", "--hub", "--export", "--key",
+                                             "--prompt", "--prompt-file", "--author", "--requirements", "--fields",
+                                             "--evidence", "--max-difficulty", "--min-difficulty", "--status", "--id", "--work", "--to"};
 
 Args parse(int argc, char** argv) {
   Args a;
@@ -403,6 +411,55 @@ int cmd_render(Repo& repo, const Args& a) {
             << " unchanged (" << r.reused << " not regenerated), " << r.deleted << " deleted.\n";
   return 0;
 }
+    // The place in argv of the command word: the first argument that is neither an
+    // option nor an option's value. argc when there is none.
+    int command_index(int argc, char** argv) {
+      for (int i = 1; i < argc; ++i) {
+        std::string s = argv[i];
+        if (std::find(kValueOpts.begin(), kValueOpts.end(), s) != kValueOpts.end()) {
+          ++i;
+          continue;
+        }
+        if (starts_with(s, "--") || (s.size() == 2 && s[0] == '-' && !std::isdigit((unsigned char)s[1]))) continue;
+        return i;
+      }
+      return argc;
+    }
+
+    // A program's exit code as this process can return it.
+    int exit_code_of(const json& report) {
+      int code = report.value("exit_code", 1);
+      return code < 0 || code > 255 ? 1 : code;
+    }
+
+    // hs build [--at ref]: the project as source files in .hs/build/tree, then the
+    // [build] command there. Its output is printed as it comes.
+    int cmd_build(Repo& repo, const Args& a) {
+      Hash ns = a.has("--at") ? resolve_ns(repo, a.get("--at")) : "";
+      OutputSink print = [](std::string_view s) { std::cout << s << std::flush; };
+      json r = build_project(repo, ns, g_json ? OutputSink() : print);
+      if (g_json) return out_json(r), exit_code_of(r);
+      std::cout << "Build " << r["status"].get<std::string>() << " (exit code " << r["exit_code"] << ", "
+                << r["written"] << " source files written) in " << r["tree"].get<std::string>() << "\n";
+      return exit_code_of(r);
+    }
+
+    // hs run [<name> [args...]]: a program of [run] in the build tree, with these
+    // arguments. Its output is printed as it comes and its exit code is returned.
+    // No name: the programs there are.
+    int cmd_run(Repo& repo, const Args& a, const std::vector<std::string>& args) {
+      if (a.pos.size() < 2) {
+        json programs = run_programs(repo);
+        if (g_json) return out_json(programs), 0;
+        if (programs.empty()) std::cout << "No programs. Name them in [run] of .hs/config.toml: name = \"command\"\n";
+        for (auto& [name, command] : programs.items()) std::cout << "  " << name << "  " << command.get<std::string>() << "\n";
+        return 0;
+      }
+      OutputSink print = [](std::string_view s) { std::cout << s << std::flush; };
+      json r = run_named(repo, a.pos[1], args, g_json ? OutputSink() : print);
+      if (g_json) out_json(r);
+      return exit_code_of(r);
+    }
 
 int cmd_status(Repo& repo, const Args&) {
   Store& s = repo.store();
@@ -433,6 +490,16 @@ int cmd_status(Repo& repo, const Args&) {
   if (!others.empty())
     std::cout << "Not yours (you are " << repo.agent() << "): hs commit leaves these out.\n" << left_summary(others);
   if (!verified.empty()) std::cout << "Working state verification: " << verified << "\n";
+  try {
+    ReqGate gate = requirement_gate(repo);
+    if (!gate.held.empty())
+      std::cout << "Requirement " << gate.held << " is yours to "
+                << (gate.work == "tests" ? "write its tests" : gate.work == "evaluate" ? "evaluate" : "build") << " until "
+                << format_time(gate.expires) << " (hs req show).\n";
+    else if (gate.require == "block")
+      std::cout << "Changes here need a requirement held open: hs req next (you hold none).\n";
+  } catch (std::exception&) {
+  }
   if (!locks.empty()) {
     std::cout << "Locks:\n";
     for (auto& k : locks)
@@ -675,7 +742,7 @@ int cmd_commit(Repo& repo, const Args& a) {
     for (auto& w : r.left) left.push_back({{"name", w.name}, {"change", w.kind}, {"by", w.by}});
     return out_json({{"commit", r.commit}, {"changes", diff_to_json(repo.store(), r.diff, false)},
                      {"resolved", res}, {"left_open", open}, {"requests_done", wc.landed},
-                     {"left_uncommitted", left}}), 0;
+                     {"left_uncommitted", left}, {"requirement", wc.requirement}, {"warning", wc.warning}}), 0;
   }
   std::cout << "Committed #" << short_hash(r.commit) << " on " << repo.branch() << "\n";
   for (auto& q : wc.resolved)
@@ -684,6 +751,7 @@ int cmd_commit(Repo& repo, const Args& a) {
                                            : " (done once hs verify passes with its tests)") << "\n";
   for (auto& q : wc.left_open) std::cout << "Still open: " << describe_request(q) << "\n";
   if (!wc.warning.empty()) std::cout << "Note: " << wc.warning << "\n";
+  if (!wc.requirement.empty()) std::cout << "Recorded as a change made for " << wc.requirement << ".\n";
   auto lines = split_lines(diff_to_text(repo.store(), r.diff, false));
   for (size_t i = 0; i < lines.size() && i < 25; ++i) std::cout << lines[i];
   if (lines.size() > 25) std::cout << "  ... and " << lines.size() - 25 << " more (hs log --json for all)\n";
@@ -1025,6 +1093,195 @@ int cmd_work(Repo& repo, const Args& a) {
     return 0;
   }
   throw std::runtime_error("usage: hs work [status] | start <id> ... | list [--all] | done [id] | abandon [id]");
+}
+
+// hs req: the requirements the project's code is built from (ops/reqs.h).
+std::string text_arg(const Args& a, size_t from) {
+  std::string text = a.get("-m");
+  for (size_t i = from; i < a.pos.size(); ++i) text += (text.empty() ? "" : " ") + a.pos[i];
+  if (text == "-") text = std::string(std::istreambuf_iterator<char>(std::cin), {});
+  return text;
+}
+
+std::string file_or_stdin(const std::string& path) {
+  if (path == "-") return std::string(std::istreambuf_iterator<char>(std::cin), {});
+  return read_file(from_utf8(path));
+}
+
+int print_requirement(const json& v) {
+  if (g_json) return out_json(v), 0;
+  std::cout << requirement_text(v);
+  if (v.contains("left_uncommitted")) {
+    std::cout << "  left uncommitted by " << v["left_uncommitted"].value("by", "") << ":\n";
+    for (auto& c : v["left_uncommitted"]["changes"])
+      std::cout << "    " << c.value("change", "") << " " << c.value("name", "") << "\n";
+  }
+  if (v.contains("warning")) std::cout << "Note: " << v["warning"].get<std::string>() << "\n";
+  if (v.contains("next")) std::cout << "\n" << v["next"].get<std::string>() << "\n";
+  return 0;
+}
+
+int cmd_req(Repo& repo, const Args& a) {
+  std::string sub = a.pos.size() > 1 ? a.pos[1] : "list";
+  std::string id = a.get("--id", a.pos.size() > 2 ? a.pos[2] : "");
+  if (sub == "list" || sub == "status") {
+    json q = {{"op", "list"}, {"all", a.has("--all")}, {"status", a.get("--status")}};
+    if (a.has("--prompt")) q["prompt"] = std::stoll(a.get("--prompt"));
+    json res = requirements(repo, q);
+    try {
+      ReqGate gate = requirement_gate(repo);
+      if (!gate.held.empty()) res["held"] = {{"id", gate.held}, {"claim_until", format_time(gate.expires)}};
+    } catch (std::exception&) {
+    }
+    if (g_json) return out_json(res), 0;
+    std::string require = res["policy"].value("require", "off");
+    std::cout << "Requirements: changes " << (require == "block" ? "need one held open (require = \"block\")"
+                                              : require == "warn" ? "should be made for one (require = \"warn\")"
+                                                                  : "do not need one (require = \"off\")")
+              << "; a claim lasts " << res["policy"].value("claim_minutes", 30) << " minutes unless kept open; "
+              << (res["policy"].value("evaluator", "other") == "any"
+                      ? "any agent evaluates"
+                      : "evaluated by an agent that did not build it or write its tests")
+              << ".\n";
+    if (res.contains("held"))
+      std::cout << "You hold " << res["held"].value("id", "") << " until " << res["held"].value("claim_until", "")
+                << " (hs req show).\n";
+    for (auto& r : res["requirements"]) std::cout << describe_requirement(r) << "\n";
+    if (res["requirements"].empty())
+      std::cout << (a.has("--all") || a.has("--status") ? "None.\n" : "None open (hs req list --all for the finished ones).\n");
+    return 0;
+  }
+  if (sub == "show") return print_requirement(requirement_view(repo, id));
+  if (sub == "pad") {
+    json v = requirement_view(repo, id);
+    if (g_json) return out_json(v["pad"]), 0;
+    for (auto& p : v["pad"])
+      std::cout << p.value("when", "") << "  " << (p.value("kind", "") == "trail" ? "--" : p.value("agent", "") + ":")
+                << " " << p.value("text", "") << "\n";
+    if (v["pad"].empty()) std::cout << "The pad of " << v["requirement"].value("id", "") << " is empty.\n";
+    return 0;
+  }
+  if (sub == "record") {
+    if (!a.has("--requirements"))
+      throw std::runtime_error("usage: hs req record --requirements <file.json | -> [--prompt \"...\" | --prompt-file f | "
+                               "--prompt P-<n>] [--author name] [--source where]\nThe file holds the requirements "
+                               "as a JSON array (or {prompt, author, source, requirements}). " +
+                               std::string(kRequirementGuide));
+    json doc = json::parse(file_or_stdin(a.get("--requirements")));
+    json items = doc.is_object() ? doc.value("requirements", json::array()) : doc;
+    std::string prompt = a.has("--prompt-file") ? read_file(from_utf8(a.get("--prompt-file"))) : a.get("--prompt");
+    if (prompt.empty() && doc.is_object()) prompt = doc.value("prompt", "");
+    std::string author = a.get("--author", doc.is_object() ? doc.value("author", "") : "");
+    std::string source = a.get("--source", doc.is_object() ? doc.value("source", "") : "");
+    json res = record_requirements(repo, prompt, author, source, items);
+    if (g_json) return out_json(res), 0;
+    std::cout << "Recorded prompt P-" << res.value("prompt", 0LL) << " as " << res["requirements"].size()
+              << " requirement(s):\n";
+    for (auto& r : res["requirements"])
+      std::cout << "  " << r.value("id", "") << "  [difficulty " << r.value("difficulty", 0) << "]  " << r.value("title", "") << "\n";
+    std::cout << res.value("next", "") << "\n";
+    return 0;
+  }
+  if (sub == "next" || sub == "claim") {
+    if (sub == "claim" && id.empty()) throw std::runtime_error("usage: hs req claim <id>   (hs req next takes the next one)");
+    int lo = std::stoi(a.get("--min-difficulty", "0")), hi = std::stoi(a.get("--max-difficulty", "0"));
+    long long until = now_seconds() + std::stoi(a.get("--wait", "0"));
+    std::vector<std::string> work;  // --work build,tests,evaluate
+    {
+      std::string list = a.get("--work") + ",", one;
+      for (char c : list)
+        if (c != ',') one += c;
+        else if (!trim(one).empty()) work.push_back(trim(one)), one.clear();
+    }
+    json res;
+    for (;;) {
+      res = claim_requirement(repo, sub == "claim" ? id : "", lo, hi, work);
+      if (!res.value("none", false) || now_seconds() >= until) break;
+      std::this_thread::sleep_for(std::chrono::seconds(5));
+    }
+    if (res.value("none", false)) {
+      if (g_json) out_json(res);
+      else {
+        std::cout << "Nothing to take: " << res.value("why", "") << ".\n";
+        for (auto& w : res.value("waiting", json::array())) {
+          std::string on;
+          for (auto& x : w["waiting_on"]) on += (on.empty() ? "" : ", ") + x.get<std::string>();
+          std::cout << "  " << w.value("id", "") << " waits: " << on << "\n";
+        }
+      }
+      return 3;
+    }
+    return print_requirement(res);
+  }
+  if (sub == "keep") {
+    json res = requirements(repo, {{"op", "keep"}, {"id", id}});
+    if (g_json) return out_json(res), 0;
+    std::cout << res.value("id", "") << " is yours until " << res.value("until", "") << ".\n";
+    return 0;
+  }
+  if (sub == "note") {
+    json res = requirements(repo, {{"op", "note"}, {"id", a.get("--id")}, {"text", text_arg(a, 2)}});
+    if (g_json) return out_json(res), 0;
+    std::cout << "Noted on the pad of " << res.value("id", "") << ".\n";
+    return 0;
+  }
+  if (sub == "check") {
+    if (a.pos.size() < 3)
+      throw std::runtime_error("usage: hs req check <n> [--evidence \"...\"] | --fail --evidence \"what failed\"  [--id REQ]\n"
+                               "The evaluator's verdict on check n (run the tests first: hs req run)");
+    bool failed = a.has("--fail") || a.has("--unmet");
+    return print_requirement(check_requirement(repo, a.get("--id"), std::stoi(a.pos[2]), !failed, a.get("--evidence", a.get("-m"))));
+  }
+  if (sub == "tests") {
+    if (a.pos.size() < 4)
+      throw std::runtime_error("usage: hs req tests <n> <test>...  [--id REQ]\nThe test definitions that prove check n "
+                               "(e.g. tests/test_ops.py:test_mul_negative); they must be in the store");
+    return print_requirement(set_requirement_tests(repo, a.get("--id"), std::stoi(a.pos[2]),
+                                                   std::vector<std::string>(a.pos.begin() + 3, a.pos.end())));
+  }
+  if (sub == "run") {
+    json res = run_requirement_tests(repo, id);
+    if (g_json) return out_json(res), 0;
+    bool all = true;
+    for (auto& t : res["results"]) {
+      bool ok = t.value("status", "") == "passed";
+      all = all && ok;
+      std::cout << (ok ? "passed  " : t.value("status", "") + "  ") << t.value("test", "") << "\n";
+      if (!ok && !t.value("output", "").empty()) std::cout << indent(trim(t.value("output", "")) + "\n", "    ");
+    }
+    std::cout << res.value("next", "") << "\n";
+    return all ? 0 : 1;
+  }
+  if (sub == "reject") return print_requirement(reject_requirement(repo, id, a.get("--to"), a.get("-m")));
+  if (sub == "done" || sub == "implemented")
+    return print_requirement(finish_requirement(repo, id, a.get("-m"), a.has("--no-change")));
+  if (sub == "release") return print_requirement(release_requirement(repo, id, a.get("-m"), a.has("--force")));
+  if (sub == "change") {
+    json res = requirements(repo, {{"op", "change"}, {"id", a.get("--id")}, {"summary", a.get("-m")},
+                                   {"commit", resolve_commit(repo, a.pos.size() > 2 ? a.pos[2] : "head")}});
+    if (g_json) return out_json(res), 0;
+    std::cout << "Commit #" << short_hash(res.value("commit", "")) << " is recorded as a change made for " << res.value("id", "") << ".\n";
+    return 0;
+  }
+  if (sub == "block" || sub == "unblock" || sub == "drop" || sub == "reopen" || sub == "amend") {
+    json q = {{"op", sub}, {"id", sub == "block" ? id : requirement_id(repo, id)}, {"question", a.get("-m")},
+              {"answer", a.get("-m")}, {"reason", a.get("-m", a.get("--reason"))}};
+    if (sub == "amend") {
+      if (!a.has("--fields")) throw std::runtime_error("usage: hs req amend <id> --fields <file.json | ->   (any of title, statement, brief, checks, difficulty, difficulty_why, kind, priority, depends, scope)");
+      q["fields"] = json::parse(file_or_stdin(a.get("--fields")));
+    }
+    json res = requirements(repo, q);
+    forget_requirement_gate();
+    if (sub == "block") leave_work(repo, res["requirement"].value("id", id));
+    return print_requirement(res);
+  }
+  throw std::runtime_error("usage: hs req [list [--all] [--status s]] | show [id] | pad [id] | record --requirements <file> "
+                           "--prompt \"...\" | next [--work build,tests,evaluate] [--max-difficulty N] [--wait S] | "
+                           "claim <id> | keep | note <text> | tests <n> <test>... | done [-m summary] | run | "
+                           "check <n> [--fail] --evidence \"...\" | reject --to build|tests|both -m \"findings\" | "
+                           "release -m \"handoff\" | block -m "
+                           "\"question\" | unblock <id> -m \"answer\" | change [commit] | amend <id> --fields <file> | "
+                           "drop <id> -m why | reopen <id> -m why");
 }
 
 int cmd_request(Repo& repo, const Args& a) {
@@ -1606,7 +1863,11 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
   SetConsoleOutputCP(CP_UTF8);
 #endif
-  Args a = parse(argc, argv);
+  // hs run <name> [args...]: what follows the name is the program's own, so it
+  // is not read as options of hs.
+  const int at = command_index(argc, argv);
+  const int own = at < argc && std::string(argv[at]) == "run" ? std::min(argc, at + 2) : argc;
+  Args a = parse(own, argv);
   g_json = a.has("--json");
   if ((!a.pos.empty() && a.pos[0] == "help") || a.has("--help") || a.has("-h")) {
     std::cout << hs_usage();
@@ -1638,6 +1899,8 @@ int main(int argc, char** argv) {
     }
     if (cmd == "import") return cmd_import(*repo, a);
     if (cmd == "render") return cmd_render(*repo, a);
+    if (cmd == "build") return cmd_build(*repo, a);
+    if (cmd == "run") return cmd_run(*repo, a, std::vector<std::string>(argv + own, argv + argc));
     if (cmd == "status") return cmd_status(*repo, a);
     if (cmd == "ls") return cmd_ls(*repo, a);
     if (cmd == "view") return cmd_view(*repo, a);
@@ -1660,6 +1923,7 @@ int main(int argc, char** argv) {
     if (cmd == "why") return cmd_why(*repo, a);
     if (cmd == "key") return cmd_key(*repo, a);
     if (cmd == "work") return cmd_work(*repo, a);
+    if (cmd == "req" || cmd == "requirement" || cmd == "requirements") return cmd_req(*repo, a);
     if (cmd == "request") return cmd_request(*repo, a);
     if (cmd == "requests") return cmd_requests(*repo, a);
     if (cmd == "inbox") return cmd_inbox(*repo, a);

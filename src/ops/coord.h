@@ -109,6 +109,12 @@ struct LockTimes {
   int claim_seconds = 120;
   int layout_seconds = 30;
   int retry_seconds = 30;
+  // Requirements (ops/reqs.h) are kept where the locks are, so their settings
+  // are read there with these: [requirements] require (off | warn | block)
+  // and claim_minutes, how long a claim stays open without a sign of work.
+  std::string requirements = "off";
+  int requirement_minutes = 30;
+  std::string requirement_evaluator = "other";
   // The window of a lock on target, in seconds.
   long long window(const std::string& target) const;
   // The first check-back of the agent next in line behind a lock on target.
@@ -217,6 +223,13 @@ class Coordination {
   virtual bool unsubscribe(const std::string& agent, const std::string& url) = 0;
   virtual std::vector<Subscription> subscriptions() = 0;
   virtual void set_subscription_cursor(long long id, long long after) = 0;
+
+  // Requirements (ops/reqs.h): the prompts a project was given, broken down
+  // into entries its code is built from, each claimed and kept open by the
+  // agent that works on it. One call, {op, ...}, as requirements_call takes
+  // it. A home that keeps none (a hub from before them) throws "unknown
+  // coordination call req".
+  virtual nlohmann::json requirements(const nlohmann::json& call);
 };
 
     inline bool checkout_names_overlap(const std::string& a,const std::string& b) {

@@ -371,6 +371,74 @@ CREATE TABLE IF NOT EXISTS subscription (
   created INTEGER NOT NULL,
   UNIQUE(agent, url)
 );
+-- Requirements (ops/reqs.h): what the project was asked to do, as the entries
+-- its code is built from. Kept where the locks are, so on a client with a hub
+-- these stay empty. Side tables: an older hashstash ignores them.
+CREATE TABLE IF NOT EXISTS req_prompt (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  text TEXT NOT NULL,            -- the prompt as it was given
+  author TEXT NOT NULL,          -- who asked
+  recorder TEXT NOT NULL,        -- the agent that recorded it
+  source TEXT NOT NULL,          -- where it was asked: a chat, a ticket
+  created INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS requirement (
+  id TEXT PRIMARY KEY,           -- REQ-12
+  seq INTEGER NOT NULL,          -- the order they were recorded in
+  prompt INTEGER NOT NULL,       -- req_prompt id
+  title TEXT NOT NULL,
+  statement TEXT NOT NULL,       -- what must be true when it is met
+  brief TEXT NOT NULL,           -- the work order for the agent that takes it
+  checks TEXT NOT NULL,          -- JSON: [{text, tests, met, evidence, by, time}]
+  difficulty INTEGER NOT NULL,   -- 1..5
+  difficulty_why TEXT NOT NULL,
+  kind TEXT NOT NULL,            -- feature | bug | chore
+  priority INTEGER NOT NULL,
+  depends TEXT NOT NULL,         -- JSON: ids that must have landed first
+  scope TEXT NOT NULL,           -- JSON: files and definitions it is expected to touch
+  status TEXT NOT NULL,          -- open | claimed | implemented | blocked | dropped
+  holder TEXT NOT NULL,          -- claimed: the agent it is locked for
+  last_holder TEXT NOT NULL,
+  claimed INTEGER NOT NULL,
+  expires INTEGER NOT NULL,      -- claimed: when the claim lapses unless kept open
+  attempts INTEGER NOT NULL,
+  recorder TEXT NOT NULL,
+  implemented INTEGER NOT NULL,  -- when
+  implemented_by TEXT NOT NULL,
+  commit_hash TEXT NOT NULL,     -- the last commit made for it
+  landed INTEGER NOT NULL,       -- when its change reached the shared branch
+  question TEXT NOT NULL,        -- blocked: what a person must answer
+  created INTEGER NOT NULL,
+  updated INTEGER NOT NULL,
+  -- Its pieces of work (build, tests, evaluate), JSON: {work, built, built_by,
+  -- tested, tests_by, evaluated_by, round, since, workers, run}
+  stages TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS requirement_status ON requirement(status, priority);
+-- The scratch pad of a requirement. kind note: written by an agent for
+-- whoever carries on; trail: what happened to it (claimed, lapsed, amended).
+CREATE TABLE IF NOT EXISTS req_note (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  req TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  time INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS req_note_req ON req_note(req, id);
+-- The commits made for a requirement.
+CREATE TABLE IF NOT EXISTS req_change (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  req TEXT NOT NULL,
+  commit_hash TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  time INTEGER NOT NULL,
+  summary TEXT NOT NULL,
+  names TEXT NOT NULL,           -- JSON: what the commit changed
+  landed INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(req, commit_hash)
+);
+CREATE INDEX IF NOT EXISTS req_change_commit ON req_change(commit_hash);
 -- Deletions of stored history (hs cleanup, see ops/cleanup.h): what was removed,
 -- by whom and how that identity was established, when and why. Append-only:
 -- nothing deletes these rows. Side tables like this one need no new store

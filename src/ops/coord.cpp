@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "core/util.h"
+#include "ops/reqs.h"
 #include "ops/sync.h"
 
 namespace hs {
@@ -111,6 +112,8 @@ std::vector<Event> Coordination::events_wait(const std::string& agent, long long
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
   }
 }
+
+json Coordination::requirements(const json&) { throw std::runtime_error("unknown coordination call req"); }
 
 int default_priority(const std::string& kind) {
   if (kind == "bug") return 2;
@@ -569,8 +572,17 @@ class SqlCoordination : public Coordination {
              {{"request", r.to_json()}, {"commit", done_in}, {"resolved_in", resolved_in}});
         ++n;
       }
+      // Requirements whose commits these are have landed.
+      json list = json::array();
+      for (auto& c : commits) list.push_back(c);
+      requirements({{"op", "land"}, {"commits", list}});
     });
     return n;
+  }
+
+  json requirements(const json& call) override {
+    LockTimes t = lock_times();
+    return requirements_call(s_, ReqSettings{t.requirements, t.requirement_minutes, t.requirement_evaluator}, call);
   }
 
   std::vector<Event> events(const std::string& agent, long long after, int limit) override {
@@ -860,6 +872,7 @@ class HubCoordination : public Coordination {
   void set_subscription_cursor(long long, long long) override {
     throw std::runtime_error("subscription cursors are kept by the hub");
   }
+  json requirements(const json& q) override { return call("req", q); }
 
  private:
   json call(const std::string& method, json args) {
@@ -907,6 +920,7 @@ json coord_dispatch(Coordination& c, const json& q) {
     return {{"minutes", t.minutes}, {"claim_seconds", t.claim_seconds}, {"layout_seconds", t.layout_seconds},
             {"retry_seconds", t.retry_seconds}};
   }
+  if (m == "req") return c.requirements(q);
   if (m == "wait_for_lock") return c.wait_for_lock(Request::from_json(q.at("request"))).to_json();
   if (m == "locks") {
     json out = json::array();

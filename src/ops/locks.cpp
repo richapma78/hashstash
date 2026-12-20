@@ -8,6 +8,7 @@
 #include "core/model.h"
 #include "ops/coord.h"
 #include "ops/diff.h"
+#include "ops/reqs.h"
 #include "ops/work.h"
 
 #include "ops/sync.h"
@@ -138,6 +139,9 @@ LockedError::LockedError(const std::string& n, const LockInfo& h)
 static LockedError locked_error(const std::string& name, const LockInfo& b) { return LockedError(name, b); }
 
 LockInfo acquire_lock(Repo& repo, const std::string& target, const std::string& name, std::string* hub_head) {
+  // Refused here, before any work is done under the lock, where the project
+  // builds only from requirements and the agent holds none (ops/reqs.h).
+  require_requirement(repo, "to lock " + lock_shown(target, name));
   std::string work = current_work_id(repo);
   long long now = now_seconds();
   // The end given here is this store's reckoning; the one that counts is the authority's (below).

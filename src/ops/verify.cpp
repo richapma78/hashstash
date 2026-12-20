@@ -163,12 +163,26 @@ std::string signature_of(Store& s, const Hash& def) {
   return signature;
 }
 
-std::string command_for(const Repo& repo, const std::string& lang, const std::vector<std::string>& nodes) {
+    // The [tests.path] test build a C/C++ file belongs to: the one with the
+    // longest folder that holds the file. None: the file uses [tests].
+    const Config::CppSuite* cpp_suite_for(const Config& config, const std::string& file) {
+      const Config::CppSuite* best = nullptr;
+      for (auto& suite : config.cpp_suites) {
+        bool inside = file.size() > suite.path.size() && file[suite.path.size()] == '/' &&
+                      file.compare(0, suite.path.size(), suite.path) == 0;
+        if (inside && (!best || suite.path.size() > best->path.size())) best = &suite;
+      }
+      return best;
+    }
+
+std::string command_for(const Repo& repo, const std::string& lang, const std::vector<std::string>& nodes,
+                        const Config::CppSuite* suite = nullptr) {
   if (lang == "cpp") {
     // nodes: test names as the framework filters them; one quoted argument.
-    std::string tmpl = repo.config().test_command_cpp;
+    // suite: the folder's own test build ([tests.path]), else that of [tests].
+    std::string tmpl = suite ? suite->command : repo.config().test_command_cpp;
     if (tmpl.empty()) return "";
-    std::string join = repo.config().test_join_cpp;
+    std::string join = suite ? suite->join : repo.config().test_join_cpp;
     if (join.empty()) join = tmpl.find("gtest") != std::string::npos ? ":" : ",";
     std::string list;
     for (auto& n : nodes) {
@@ -278,7 +292,12 @@ std::string verification_status(Repo& repo, const Hash& ns) {
   return st.step() ? st.text(0) : "";
 }
 
-nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only, bool whole_state, const Hash& state) {
+nlohmann::json run_tests(Repo& repo, const std::vector<std::string>& tests) {
+  return verify(repo, false, {}, false, {}, &tests);
+}
+
+nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only, bool whole_state, const Hash& state,
+                      const std::vector<std::string>* tests_only) {
   OperationLog audit(repo.hs_dir()/"logs","verify",{{"agent",repo.agent()},{"all",all}});
   VerificationLock verification_lock(repo.hs_dir() / "verify");
   Store& s = repo.store();
@@ -331,7 +350,16 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
 
   // Which definitions are under review.
   std::vector<IndexRow> targets;
-  if (all) {
+  if (tests_only) {
+    // Just these tests, whatever changed.
+    for (auto& name : *tests_only) {
+      auto r = row_of(name);
+      if (!r) r = row_of(resolve_name(repo, name).qname);
+      if (!r) throw std::runtime_error("no test " + name + " in the state under test");
+      if (!is_test_def(r->file, r->qname, &repo.config())) throw std::runtime_error(name + " is not a test definition");
+      targets.push_back(*r);
+    }
+  } else if (all) {
     if (partial)
       for (auto& f : flatten(s, work)) targets.push_back(to_row(f));
     else
@@ -395,7 +423,7 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
     while (defs.step())
       if (is_test_def(defs.text(0), defs.text(1), &repo.config())) { has_tests = true; break; }
   }
-  if (depth > 0 && has_tests) {
+  if (depth > 0 && has_tests && !tests_only) {
       std::vector<std::string> roots;
       for (auto& t : targets)
         if (t.kind != "namespace" && !is_test_def(t.file, t.qname, &repo.config())) roots.push_back(t.qname);
@@ -433,8 +461,9 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
     setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
 #endif
     // Batch per file; if a batch fails, run its tests one by one to attribute.
-    bool cpp_built = false;
-    RunResult cpp_build{0, ""};  // code stays 0 unless the build fails
+    // C/C++ builds done in this run, by the folder of their [tests.path] ("" is
+    // the build of [tests]); code stays 0 unless the build fails.
+    std::map<std::string, RunResult> cpp_builds;
     std::map<std::string, std::vector<const IndexRow*>> by_file;
     for (auto& [q, r] : test_rows) by_file[r.file].push_back(&r);
     for (auto& [file, rows] : by_file) {
@@ -455,28 +484,37 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
       if (gd && rows.size() > 1) nodes.push_back(godot_res_path(tree, file));  // the whole file in one run
       else
         for (auto* r : rows) nodes.push_back(node_of(r));
-      std::string cmd = command_for(repo, rows[0]->lang, nodes);
+      const Config::CppSuite* suite = cpp ? cpp_suite_for(repo.config(), file) : nullptr;
+      std::string cmd = command_for(repo, rows[0]->lang, nodes, suite);
       if (cmd.empty()) {
         warnings.push_back({{"name", file}, {"problem", "no test command for " + rows[0]->lang +
                                                             " (set [tests] " + rows[0]->lang + " in .hs/config.toml)"}});
         continue;
       }
-      // C/C++: build once, before the first C++ test runs; if the build
-      // fails, every C++ test fails with its output.
-      if (cpp && !cpp_built) {
-        cpp_built = true;
-        if (!repo.config().test_build_cpp.empty()) cpp_build = run_in(tree, repo.config().test_build_cpp);
-        if (cpp_build.code != 0) {
-          cpp_build.output = "C++ build failed ([tests] cpp_build):\n" + cpp_build.output;
-          failures.push_back({{"name", "[tests] cpp_build"}, {"problem", "C++ build failed"}});
+      // C/C++: each build runs once, before its first test; if it fails,
+      // every test that needs it fails with its output.
+      RunResult cpp_build{0, ""};
+      if (cpp) {
+        auto built = cpp_builds.find(suite ? suite->path : "");
+        if (built == cpp_builds.end()) {
+          const std::string& build = suite ? suite->build : repo.config().test_build_cpp;
+          std::string label = suite ? "[tests.path.\"" + suite->path + "\"] cpp_build" : "[tests] cpp_build";
+          RunResult b{0, ""};
+          if (!build.empty()) b = run_in(tree, build);
+          if (b.code != 0) {
+            b.output = "C++ build failed (" + label + "):\n" + b.output;
+            failures.push_back({{"name", label}, {"problem", "C++ build failed"}});
+          }
+          built = cpp_builds.emplace(suite ? suite->path : "", b).first;
         }
+        cpp_build = built->second;
       }
       bool build_failed = cpp && cpp_build.code != 0;
       RunResult batch = build_failed ? cpp_build : run_in(dir, cmd);
       for (auto* r : rows) {
         RunResult one = batch;
         if (batch.code != 0 && rows.size() > 1 && !build_failed)
-          one = run_in(dir, command_for(repo, r->lang, {node_of(r)}));
+          one = run_in(dir, command_for(repo, r->lang, {node_of(r)}, suite));
         std::string status = one.code == 0 ? "passed" : "failed";
         nlohmann::json j = {{"test", r->qname}, {"status", status}, {"test_hash", r->hash}};
         {
@@ -524,6 +562,7 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
   report["tests_run"] = ran;
   report["failures"] = failures;
   report["warnings"] = warnings;
+  if (tests_only) return report;  // a run of tests, not a verification of the state
   Stmt st(s.db(),
           "INSERT OR REPLACE INTO verification(ns, status, time, agent, report) VALUES (?, ?, ?, ?, ?)");
   st.bind(1, work_hash).bind(2, status).bind(3, now_seconds()).bind(4, repo.agent()).bind(5, report.dump()).run();

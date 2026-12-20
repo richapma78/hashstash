@@ -48,6 +48,8 @@ inline LockTimes lock_times_of(const Config& c) {
   LockTimes t;
   t.minutes = c.lock_minutes, t.claim_seconds = c.lock_claim_seconds;
   t.layout_seconds = c.lock_layout_seconds, t.retry_seconds = c.lock_retry_seconds;
+  t.requirements = c.requirements_require, t.requirement_minutes = c.requirements_claim_minutes;
+  t.requirement_evaluator = c.requirements_evaluator;
   return t;
 }
 

@@ -437,6 +437,7 @@ const DocInfo kDocs[] = {
     {"manual", "How hashstash works", "The whole system for people: what it stores, how agents and people work with it, the hub, publishing, the pages, the editor extension and the file explorer.", "Start here"},
     {"install", "Install and update", "Windows, macOS and Linux: installing the client and the hub, keeping a hub running, handing clients out from a hub, checking for updates.", "Start here"},
     {"workflow", "Workflow guide", "The work loop step by step: clone, lock, edit, test, verify, commit, push, and how agents wait for each other.", "Start here"},
+    {"requirements", "Requirements: building from what was asked", "Recording a prompt as requirements with checks, a brief and a difficulty; agents asking for work, keeping a claim open, the scratch pad, finishing; refusing changes that belong to no requirement; running agents unattended.", "Start here"},
     {"explorer", "Browse a store as files", "Opening a project's store in Explorer or Finder and moving through it like a folder.", "Start here"},
     {"design", "Design", "How it is built: the object model, the store, sync, locks, the hub, publishing.", "How it is built"},
     {"working-state", "The working state as rows", "Requirements and design of row storage: blocks, placement, moves, migration.", "How it is built"},

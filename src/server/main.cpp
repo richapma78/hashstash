@@ -64,6 +64,7 @@ std::string get(const std::map<std::string, std::string>& o, const std::string& 
 const std::set<std::string> kReadTools = {"hs_status", "hs_state", "hs_files", "hs_read_file", "hs_queue", "hs_find", "hs_list", "hs_view", "hs_context", "hs_graph",
                                           "hs_locks", "hs_tests", "hs_missing_tests", "hs_diff", "hs_show",
                                           "hs_reviews", "hs_test_summary", "hs_log", "hs_history", "hs_requests",
+                                          "hs_requirements", "hs_requirement",
                                           "hs_remotes", "hs_inbox", "hs_cleanup_plan", "hs_deletions",
                                           "hs_version", "hs_update_check", "hs_client_setup"};
 
@@ -101,6 +102,12 @@ std::string mcp_refusal(Access& access, const std::string& project, const Princi
                                     : "";
   if (!who.is_worker()) return "";
   if (tool == "hs_work" && args.value("id", who.work) != who.work) return "your key is for work item " + who.work + " only";
+  // A worker key is for one piece of work: the requirement it claims, keeps
+  // open and finishes is that one. It may note on any pad and record new ones.
+  if (tool == "hs_requirement_claim" && args.value("id", "") != who.work)
+    return "your key is for " + who.work + ": claim that one (id \"" + who.work + "\")";
+  if (tool == "hs_requirement_update" && args.value("id", who.work) != who.work)
+    return "your key is for " + who.work + " only";
   std::vector<std::string> names;
   for (const char* k : {"name", "names"})
     if (args.contains(k)) {
@@ -350,8 +357,11 @@ int serve(const std::map<std::string, std::string>& o) {
   // hs_cleanup_plan and hs_cleanup walk the whole stored history, so they run
   // the same way; hs_cleanup also takes the publish lock, so a publish never
   // renders while objects are being deleted.
-  const std::set<std::string> kLongTools = {"hs_verify", "hs_render", "hs_publish", "hs_cleanup_plan", "hs_cleanup"};
-  const std::set<std::string> kNoPublishLock = {"hs_verify", "hs_cleanup_plan"};
+  // hs_build and hs_run need no hub lock either: they take the lock on the
+  // build tree themselves (ops/program.h).
+  const std::set<std::string> kLongTools = {"hs_verify", "hs_render", "hs_publish", "hs_cleanup_plan", "hs_cleanup",
+                                            "hs_build", "hs_run"};
+  const std::set<std::string> kNoPublishLock = {"hs_verify", "hs_cleanup_plan", "hs_build", "hs_run"};
   srv.Post(R"(/mcp/([A-Za-z0-9._-]+))", [&](const httplib::Request& req, httplib::Response& res) {
     OperationLog audit(from_utf8(root)/"logs","hub.mcp",{{"project",req.matches[1].str()}},req.get_header_value("X-HS-Trace"));
     res.set_header("X-HS-Trace",current_trace_id());

@@ -9,6 +9,8 @@
 //                                summaries, reviews, and the review form
 //   /ui/p/<project>/work         uncommitted changes
 //   /ui/p/<project>/tests        test results per function
+//   /ui/p/<project>/requirements what was asked: state, holder, date and commit
+//   /ui/p/<project>/requirement/<id>  one: prompt, checks, brief, changes, pad
 //   /ui/p/<project>/source       stored file tree and nested region folding (?path=)
 //   /ui/p/<project>/def?name=    one definition: code, tests, notes, history
 //

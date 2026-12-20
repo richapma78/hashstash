@@ -48,6 +48,10 @@ std::optional<WorkItem> current_work(Repo& repo);
 WorkItem start_work(Repo& repo, WorkItem w);
 // Closes a work item: status done or abandoned. Current item by default.
 WorkItem finish_work(Repo& repo, const std::string& id, const std::string& status = "done");
+// The agent stops working on id without closing it (a requirement it gave
+// up, ops/reqs.h): it is no longer its current item, and stays open for the
+// agent that takes it next.
+void leave_work(Repo& repo, const std::string& id);
 
 // Logs a request on a definition another agent holds. kind: change | lock.
 // A change request's text is the whole brief for whoever makes the change,
@@ -93,10 +97,14 @@ struct WorkCommit {
   std::vector<Request> left_open;  // change requests on what was committed, not resolved ([work] requests = "warn")
   int landed = 0;                  // requests done now (never at commit: see land_verified)
   std::string warning;             // e.g. the hub couldn't be asked about requests
+  std::string requirement;         // the requirement the commit was recorded under ("" for none; ops/reqs.h)
 };
 // commit() with the request gate: a commit that changes a definition with open
 // change requests from others must resolve them (resolves = request ids) or is
 // refused ([work] requests = "block", the default).
+// And with the requirement gate (ops/reqs.h): refused when the project builds
+// only from requirements and the agent holds none; otherwise recorded as a
+// change of the requirement the agent holds.
 // names: only these changes of the agent's (see commit()).
 WorkCommit commit_work(Repo& repo, const std::string& message, const std::vector<long long>& resolves = {},
                        bool keep_locks = false, const std::vector<std::string>& names = {});

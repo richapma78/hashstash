@@ -20,7 +20,12 @@ namespace hs {
 // it is, whoever wrote it. state = a stored namespace to check instead of the
 // working state, which is left alone (the hub checking a push it received).
 nlohmann::json verify(Repo& repo, bool all = false, const std::vector<std::string>& only = {},
-                      bool whole_state = false, const Hash& state = {});
+                      bool whole_state = false, const Hash& state = {}, const std::vector<std::string>* tests_only = nullptr);
+// Runs exactly these test definitions on the state a commit by this agent
+// takes (HEAD and its own changes) and records their results. Not a
+// verification: nothing is said about the state as a whole. The report's
+// tests_run has one {test, status, output} each.
+nlohmann::json run_tests(Repo& repo, const std::vector<std::string>& tests);
 // "passed", "failed", or "" if never verified.
 std::string verification_status(Repo& repo, const Hash& ns);
 

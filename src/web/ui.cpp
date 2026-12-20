@@ -14,10 +14,12 @@
 #include "ops/locks.h"
 #include "ops/query.h"
 #include "ops/repo.h"
+#include "ops/reqs.h"
 #include "ops/review.h"
 #include "ops/sync.h"
 #include "ops/tests.h"
 #include "ops/verify.h"
+#include "ops/work.h"
 
 namespace hs {
 
@@ -157,6 +159,7 @@ std::string page(const std::string& title, const std::string& project, const std
     };
     tab("Overview", "", "overview"); tab("Source", "/source", "source");
     tab("Commits", "/commits", "commits"); tab("Uncommitted", "/work", "work"); tab("Tests", "/tests", "tests");
+    tab("Requirements", "/requirements", "requirements");
     if (g_access_nav) tab("Access", "/access", "access");
     nav += "</nav></div>";
   }
@@ -314,6 +317,7 @@ std::string project_home_page(Repo& repo, const std::string& project) {
   shortcut("/commits", "View commits", "Browse this project's history, changes and reviews.");
   shortcut("/work", "Uncommitted changes", "Inspect changes in this project's working state.");
   shortcut("/tests", "Tests", "View test results for this project.");
+  shortcut("/requirements", "Requirements", "What was asked of this project, who is working on it and what is implemented.");
   o += "</div>";
   if (auto head = repo.head_commit()) {
     auto latest = load_commit(repo.store(), *head);
@@ -508,6 +512,121 @@ std::string tests_page(Repo& repo, const std::string& project, const httplib::Re
     o += "<tr><td>" + def_link(project, j["name"]) + "</td><td>" + tests_badge(j) + "</td><td style=\"width:30%\">" + tests_bar(j) + "</td></tr>";
   }
   return page("Tests", project, o + "</table>", "tests");
+}
+
+// What was asked of the project (ops/reqs.h), as this store holds it. Read
+// only: nothing is claimed or changed from the pages.
+std::string requirement_badge(const json& r) {
+  std::string status = r.value("status", "");
+  if (status == "implemented")
+    return "<span class=\"badge good\">" + std::string(r.value("landed", false) ? "implemented" : "implemented, not landed") + "</span>";
+  auto piece = [](const std::string& w) { return w == "tests" ? "tests" : w == "evaluate" ? "evaluation" : "build"; };
+  if (status == "claimed")
+    return "<span class=\"badge warn\">" + std::string(r.value("expires_in_seconds", 0LL) > 0 ? "in work: " : "claim lapsed: ") +
+           piece(r.value("work", "")) + "</span>";
+  if (status == "blocked") return "<span class=\"badge bad\">blocked</span>";
+  if (status == "open")
+    return "<span class=\"badge\">open: " + std::string(piece(r.value("next_work", ""))) + " next</span>" +
+           (r.value("round", 1) > 1 ? " <span class=\"badge bad\">sent back " + std::to_string(r.value("round", 1) - 1) + "x</span>" : "");
+  return "<span class=\"badge\">" + esc(status) + "</span>";
+}
+
+std::string requirements_page(Repo& repo, const std::string& project) {
+  std::string base = "/ui/p/" + url_enc(project);
+  json all = requirements_peek(repo.store());
+  std::string o = "<h1>Requirements</h1><p class=\"meta\">What was asked of this project, as entries its code is built from: "
+                  "recorded from a prompt, then handed out as three pieces of work - built, its tests written, and evaluated "
+                  "by an agent that did neither - and implemented, with a date and a commit, when the evaluation passes.</p>";
+  if (all["requirements"].empty()) {
+    bool elsewhere = false;
+    try {
+      elsewhere = coordinated_by_hub(repo);
+    } catch (std::exception&) {
+    }
+    o += elsewhere ? "<p>This store holds none: this project's requirements are kept by its hub. See them on the hub's pages, or with <code>hs req</code>.</p>"
+                   : "<p>None recorded yet. An agent records them from what it is asked (<code>hs_requirements_record</code>, <code>hs req record</code>).</p>";
+    return page("Requirements", project, o, "requirements");
+  }
+  o += "<p>";
+  for (auto& [status, n] : all["counts"].items()) o += esc(status) + ": " + std::to_string(n.get<int>()) + " &nbsp; ";
+  o += "</p><table><tr><th>Id</th><th>Requirement</th><th>State</th><th>Difficulty</th><th>Checks passed</th><th>Held by</th>"
+       "<th>Built / tests / evaluated by</th><th>Implemented</th><th>Commit</th></tr>";
+  for (auto& r : all["requirements"]) {
+    std::string id = r.value("id", ""), commit = r.value("commit", "");
+    std::string who = r.value("status", "") == "claimed" ? r.value("holder", "") : "";
+    std::string made = r.value("built_by", "") + " / " + r.value("tests_by", "") + " / " + r.value("evaluated_by", "");
+    if (made == " /  / ") made.clear();
+    o += "<tr><td><a href=\"" + base + "/requirement/" + url_enc(id) + "\">" + esc(id) + "</a></td><td>" + esc(r.value("title", ""));
+    if (r.contains("waiting_on")) {
+      std::string on;
+      for (auto& w : r["waiting_on"]) on += (on.empty() ? "" : ", ") + w.get<std::string>();
+      o += "<div class=\"meta\">waits for " + esc(on) + "</div>";
+    }
+    if (r.contains("question")) o += "<div class=\"meta\">question: " + esc(r.value("question", "")) + "</div>";
+    o += "</td><td>" + requirement_badge(r) + "</td><td>" + std::to_string(r.value("difficulty", 0)) + " / 5</td><td>" +
+         esc(r.value("checks", "")) + "</td><td>" + esc(who) + "</td><td>" + esc(made) + "</td><td class=\"meta\">" +
+         esc(r.value("implemented_on", "")) +
+         "</td><td>" + (commit.empty() ? "" : "<a href=\"" + base + "/commit/" + url_enc(commit) + "\">#" + esc(commit) + "</a>") + "</td></tr>";
+  }
+  return page("Requirements", project, o + "</table>", "requirements");
+}
+
+std::string requirement_page(Repo& repo, const std::string& project, const std::string& id) {
+  std::string base = "/ui/p/" + url_enc(project);
+  json v = requirements_peek(repo.store(), id);
+  if (v.contains("absent")) throw std::runtime_error("no requirement " + id);
+  const json& r = v["requirement"];
+  auto para = [](const std::string& text) { return "<p style=\"white-space:pre-wrap\">" + esc(text) + "</p>"; };
+  std::string o = "<p class=\"meta\"><a href=\"" + base + "/requirements\">Requirements</a></p><h1>" + esc(r.value("id", "")) + " " +
+                  esc(r.value("title", "")) + "</h1><p>" + esc(v.value("state", "")) + "</p><p class=\"meta\">" + esc(r.value("kind", "")) +
+                  ", priority " + std::to_string(r.value("priority", 0)) + ", difficulty " + std::to_string(r.value("difficulty", 0)) +
+                  " of 5: " + esc(r.value("difficulty_why", "")) + "</p>";
+  if (v.contains("prompt"))
+    o += "<h2>Prompt</h2><div class=\"card\"><p class=\"meta\">P-" + std::to_string(v["prompt"].value("id", 0LL)) + " from " +
+         esc(v["prompt"].value("author", "")) + ", " + esc(v["prompt"].value("when", "")) + "</p>" + para(v["prompt"].value("text", "")) + "</div>";
+  o += "<h2>Statement</h2>" + para(r.value("statement", "")) +
+       "<h2>Checks</h2><table><tr><th></th><th>Check and its tests</th><th>The evaluator's verdict</th></tr>";
+  int n = 0;
+  json run = r.value("run", json::object());
+  for (auto& c : r["checks"]) {
+    bool met = c.value("met", false), judged = c.value("time", 0LL) != 0;
+    o += "<tr><td>" + std::to_string(++n) + "</td><td>" + esc(c.value("text", ""));
+    for (auto& t : c.value("tests", json::array())) {
+      std::string name = t.get<std::string>(), status = run.contains(name) ? run[name].value("status", "") : "";
+      o += "<div class=\"meta\">test: " + esc(name) +
+           (status.empty() ? "" : " <span class=\"badge " + std::string(status == "passed" ? "good" : "bad") + "\">" + esc(status) + "</span>") + "</div>";
+    }
+    if (c.value("tests", json::array()).empty()) o += "<div class=\"meta\">no tests yet</div>";
+    o += "</td><td>" +
+         (!judged ? std::string("<span class=\"badge\">not judged</span>")
+                  : "<span class=\"badge " + std::string(met ? "good\">passed" : "bad\">failed") + "</span> " +
+                        esc(c.value("evidence", "")) + " <span class=\"meta\">" + esc(c.value("by", "")) + "</span>") +
+         "</td></tr>";
+  }
+  o += "</table><h2>Brief</h2>" + para(r.value("brief", ""));
+  if (!v["depends"].empty()) {
+    o += "<h2>Depends on</h2><ul>";
+    for (auto& d : v["depends"])
+      o += "<li><a href=\"" + base + "/requirement/" + url_enc(d.value("id", "")) + "\">" + esc(d.value("id", "")) + "</a> " +
+           esc(d.value("title", "")) + " " + requirement_badge(d) + "</li>";
+    o += "</ul>";
+  }
+  if (!v["changes"].empty()) {
+    o += "<h2>Changes made for it</h2><table><tr><th>Commit</th><th>By</th><th>When</th><th>Summary</th><th></th></tr>";
+    for (auto& c : v["changes"]) {
+      std::string commit = c.value("commit", "");
+      o += "<tr><td><a href=\"" + base + "/commit/" + url_enc(commit) + "\">#" + esc(short_hash(commit)) + "</a></td><td>" +
+           esc(c.value("agent", "")) + "</td><td class=\"meta\">" + esc(c.value("when", "")) + "</td><td>" + esc(c.value("summary", "")) +
+           "</td><td>" + (c.value("landed", false) ? "<span class=\"badge good\">on the shared branch</span>" : "<span class=\"badge\">not landed</span>") + "</td></tr>";
+    }
+    o += "</table>";
+  }
+  o += "<h2>Scratch pad</h2><table>";
+  for (auto& p : v["pad"])
+    o += "<tr><td class=\"meta\" style=\"white-space:nowrap\">" + esc(p.value("when", "")) + "</td><td>" +
+         (p.value("kind", "") == "trail" ? "" : "<b>" + esc(p.value("agent", "")) + "</b>") + "</td><td style=\"white-space:pre-wrap\">" +
+         esc(p.value("text", "")) + "</td></tr>";
+  return page(r.value("id", "") + " " + r.value("title", ""), project, o + "</table>", "requirements");
 }
 
 std::string def_page(Repo& repo, const std::string& project, const std::string& name) {
@@ -756,6 +875,12 @@ void mount_ui(httplib::Server& srv, const UiSite& site_in) {
   });
   srv.Get(P + "/work", [=](const httplib::Request& req, httplib::Response& res) {
     guarded(res, [&](const UiSite& view) { return work_page(need_repo(view, req.matches[1]), req.matches[1], req); });
+  });
+  srv.Get(P + "/requirements", [=](const httplib::Request& req, httplib::Response& res) {
+    guarded(res, [&](const UiSite& view) { return requirements_page(need_repo(view, req.matches[1]), req.matches[1]); });
+  });
+  srv.Get(P + R"(/requirement/([^/]+))", [=](const httplib::Request& req, httplib::Response& res) {
+    guarded(res, [&](const UiSite& view) { return requirement_page(need_repo(view, req.matches[1]), req.matches[1], req.matches[2]); });
   });
   srv.Get(P + "/tests", [=](const httplib::Request& req, httplib::Response& res) {
     guarded(res, [&](const UiSite& view) { return tests_page(need_repo(view, req.matches[1]), req.matches[1], req); });

@@ -4,7 +4,9 @@
 #include "hub/dist.h"
 #include "web/ui.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -19,6 +21,7 @@
 #include "ops/layout.h"
 #include "ops/locks.h"
 #include "ops/publish.h"
+#include "ops/reqs.h"
 #include "ops/sync.h"
 #include "ops/query.h"
 #include "ops/review.h"
@@ -29,6 +32,9 @@
 
 #include "ops/editor.h"
 #include "core/diagnostics.h"
+
+    #include "ops/program.h"
+
 namespace hs {
 
 using json = nlohmann::json;
@@ -71,6 +77,21 @@ static const char* kInstructions =
     "your requests are answered or done. Keep definitions small: responses "
     "warn when one grows past the review limit, so split it into helpers. Names can be "
     "'file.py:Class.method', 'module.Class.method', or a unique short name. "
+    "Requirements: what the project was asked to do is kept as entries its code is built from. When a person "
+    "asks you for something, record it before you build it: hs_requirements_record takes the prompt as it was "
+    "given and the requirements you break it down into - each small enough for one agent, with checks that can "
+    "be tested, a brief that is a complete work order, and a difficulty from 1 to 5. When you are here to do "
+    "work, ask for it: hs_requirement_claim gives you a requirement and the piece of it that is next, and locks "
+    "it for you. A requirement is three pieces of work, each handed out on its own: BUILD it (write the code, "
+    "commit), write its TESTS (test definitions that prove each check, named for the check), and EVALUATE it - "
+    "an agent that neither built it nor wrote its tests runs those tests and judges every check; it is "
+    "implemented when that passes, and goes back with the findings when it does not. The answer says which "
+    "piece is yours and what to do. It stays yours while you keep it open - every lock, save, commit and note "
+    "under it renews the claim, and a claim nobody kept open lapses to the next agent. Keep its scratch pad "
+    "current (hs_requirement_note): plan, findings, what is done, what is next, so that any agent - or you "
+    "after a restart - can carry on from the pad alone. Finish your piece with hs_requirement_update done; "
+    "release with a handoff note, or block with a question for a person, when you cannot go on. Where the project says so ([requirements] require = \"block\") nothing can "
+    "be locked, saved or committed without a requirement you hold open; the refusal says so. "
     "To work on a machine of your own with a local store that pushes back to this hub, call "
     "hs_client_setup: it gives the command that installs the client program (hs) from this hub and "
     "the steps to clone, work and push. hs_version says what version answers you, and "
@@ -256,6 +277,15 @@ void note_waiting(Repo& r, json& out, const LockInfo& held) {
   out["lock"] = {{"waiting", held.waiting}, {"expires_in_seconds", lock_seconds_left(held)},
                  {"until", format_time(held.expires)}, {"note", lock_terms(r, held)}};
 }
+    // hs_build and hs_run: build the project in its build tree, run one of its
+    // [run] programs there, or (hs_run with no name) say which programs there are.
+    json build_or_run(Repo& r, const std::string& t, const json& a) {
+      if (t == "hs_build") return build_project(r);
+      if (!a.contains("name")) return {{"programs", run_programs(r)}};
+      std::vector<std::string> args;
+      for (auto& x : a.value("args", json::array())) args.push_back(x.get<std::string>());
+      return run_named(r, a["name"].get<std::string>(), args);
+    }
 
 }  // namespace
 
@@ -446,6 +476,128 @@ json McpServer::tool_list() {
             {"priority", prop("integer", "Higher goes first in lock queues (default bug 2, feature 1, chore 0)")},
             {"link", prop("string", "Ticket URL")},
             {"all", prop("boolean", "list: include closed items")}}),
+      tool("hs_requirements_record",
+           (std::string("Record what was asked, and break it down into requirements the code is built from. Call "
+                        "this when a person asks for a feature, a fix or a change, before building it. prompt: their "
+                        "words as given, in full. requirements: the pieces of work, each one something a single "
+                        "agent can finish and prove. They are served to whichever agent asks for work next, which "
+                        "may be an agent that never saw this conversation and has only what you write here. ") +
+            kRequirementGuide + " Difficulty: " + kDifficultyScale).c_str(),
+           {{"prompt", prop("string", "The request as the person gave it, word for word (or 'P-<n>' to add "
+                                      "requirements to a prompt recorded before)")},
+            {"author", prop("string", "Who asked: the person's name")},
+            {"source", prop("string", "Where it was asked: 'chat', a ticket URL, a document")},
+            {"requirements",
+             {{"type", "array"}, {"minItems", 1},
+              {"items",
+               {{"type", "object"},
+                {"properties",
+                 {{"title", prop("string", "What it is, in a few words")},
+                  {"statement", prop("string", "What must be true when it is met, and why it is wanted")},
+                  {"checks",
+                   {{"type", "array"}, {"minItems", 1},
+                    {"description", "How to tell it is met: each something that can be tested"},
+                    {"items",
+                     {{"type", "object"},
+                      {"properties",
+                       {{"text", prop("string", "What to do and what must be seen: an input and its output, an "
+                                                "error for a bad case, a state after a command")},
+                        {"tests", str_array("Test definitions that prove it, when they exist already (e.g. "
+                                            "tests/test_ops.py:test_mul_negative). Usually left out: writing "
+                                            "them is a piece of the work, handed out with the requirement")}}},
+                      {"required", {"text"}}}}}},
+                  {"brief", prop("string", "The work order for the agent that takes it: where the code is (files, "
+                                           "definitions), what exists already, what to add or change, what must "
+                                           "not change, how to test it")},
+                  {"difficulty", {{"type", "integer"}, {"minimum", 1}, {"maximum", 5}, {"description", kDifficultyScale}}},
+                  {"difficulty_why", prop("string", "What makes it that hard, or that easy")},
+                  {"kind", {{"type", "string"}, {"enum", {"feature", "bug", "chore"}}}},
+                  {"priority", prop("integer", "Higher is served first (default bug 2, feature 1, chore 0)")},
+                  {"depends", str_array("Requirements that must be implemented and on the shared branch first: ids, "
+                                        "or '#<n>' for the n-th requirement of this call")},
+                  {"scope", str_array("Files and definitions it is expected to touch")},
+                  {"id", prop("string", "Its id, if it has one elsewhere (default REQ-<n>)")}}},
+                {"required", {"title", "statement", "checks", "brief", "difficulty", "difficulty_why"}}}}}}},
+           {"prompt", "requirements"}),
+      tool("hs_requirements",
+           "The requirements of the project: id, title, state (open, claimed and by whom, implemented with date and "
+           "commit, blocked with its question), difficulty, checks met, what each waits for, and whether changes "
+           "need a requirement here (policy). Without arguments: everything not finished.",
+           {{"status", {{"type", "string"}, {"enum", {"open", "claimed", "implemented", "blocked", "dropped"}}}},
+            {"all", prop("boolean", "Include the finished ones (implemented and landed, dropped)")},
+            {"prompt", prop("integer", "Only those recorded from this prompt")}}),
+      tool("hs_requirement",
+           "One requirement in full: the prompt it came from, statement, checks with their evidence, the brief, "
+           "difficulty, what it depends on, the commits made for it, and its scratch pad. Without id: the one you hold.",
+           {{"id", prop("string", "Requirement id (default: the one you hold open)")}}),
+      tool("hs_requirement_claim",
+           "Ask for work: take a requirement and lock it for you, for the piece of work it needs next. A requirement "
+           "is three pieces, each handed out on its own: build (write the code), tests (write test definitions that "
+           "prove each check; by the builder or anyone else), evaluate (an agent that did neither runs the tests and "
+           "judges every check: passed, it is implemented; not passed, it goes back with the findings). Without id "
+           "you are given the next piece that can be worked on: highest priority, then what is nearest to done, then "
+           "oldest; everything it depends on implemented and on the shared branch; within the difficulty and the "
+           "kinds of work you ask for. The answer's work says which piece is yours, and next what to do; with it "
+           "comes the whole work order: prompt, statement, checks and their tests, brief, the scratch pad and "
+           "commits of whoever worked on it before. It is yours while you keep it open: the claim runs for the "
+           "project's claim time and every lock, save, commit and note under it renews it; one nobody kept open "
+           "lapses and goes to the next agent. An agent holds one requirement at a time; calling this again while "
+           "you hold one gives you that one back (so a restarted agent carries on). It becomes your work item.",
+           {{"id", prop("string", "A requirement to take (default: the next piece of work that can be done)")},
+            {"work", {{"type", "array"}, {"items", {{"type", "string"}, {"enum", {"build", "tests", "evaluate"}}}},
+                      {"description", "The kinds of work you take (default: any). An agent that only evaluates "
+                                      "asks for [\"evaluate\"]; one that only writes tests is given tests even "
+                                      "before the code is there"}}},
+            {"max_difficulty", {{"type", "integer"}, {"minimum", 1}, {"maximum", 5},
+                                {"description", "Take nothing harder than this"}}},
+            {"min_difficulty", {{"type", "integer"}, {"minimum", 1}, {"maximum", 5},
+                                {"description", "Take nothing easier than this"}}},
+            {"wait", prop("integer", "Seconds to wait for one to become available when none is (max 50)")}}),
+      tool("hs_requirement_note",
+           "Write on a requirement's scratch pad. Notes are kept with the requirement in order and given to whoever "
+           "works on it next. Write what an agent starting with an empty context needs: the plan, what you found in "
+           "the code, decisions and why, what is done, what is half done and where, what to do next. Write as you "
+           "go, not at the end: a claim can lapse at any time. A note on the one you hold renews your claim.",
+           {{"text", prop("string", "The note")},
+            {"id", prop("string", "Requirement id (default: the one you hold open)")}},
+           {"text"}),
+      tool("hs_requirement_update",
+           "Act on a requirement (default: the one you hold). done: your piece of the work is finished - building: "
+           "the code is committed (no_change with a summary if nothing had to change); writing tests: every check "
+           "names tests that are committed; evaluating: every check passed, and the requirement is implemented. "
+           "tests: these test definitions prove check n (when building or writing tests). run: evaluating - run "
+           "the tests of every check now, in your store; only your own run counts. check: evaluating - your "
+           "verdict on check n: met true (its tests passed in your run and really show it) or met false with "
+           "evidence of what failed. reject: evaluating - it does not pass; to says what must be done again "
+           "(build, tests or both) and note what you found; it is handed out again. keep: renew your claim when "
+           "you only read or run tests for a long time. release: give it up unfinished, with a handoff note. "
+           "block: nobody can go on until a person answers question. unblock: the answer; it is open again. "
+           "change: record a commit as made for it (commits made while you hold it are recorded by themselves). "
+           "amend: change its fields. drop: not wanted any more. reopen: it was implemented or dropped and is "
+           "wrong or wanted again.",
+           {{"action", {{"type", "string"},
+                        {"enum", {"done", "tests", "run", "check", "reject", "keep", "release", "block", "unblock",
+                                  "change", "amend", "drop", "reopen"}}}},
+            {"id", prop("string", "Requirement id (default: the one you hold open)")},
+            {"check", prop("integer", "tests / check: which check, from 1")},
+            {"tests", str_array("tests: the test definitions that prove that check")},
+            {"met", prop("boolean", "check: passed (default true) or failed")},
+            {"evidence", prop("string", "check: what you saw - required when it failed")},
+            {"to", {{"type", "string"}, {"enum", {"build", "tests", "both"}},
+                    {"description", "reject: what must be done again"}}},
+            {"summary", prop("string", "done: what was done, in a line or two")},
+            {"no_change", prop("boolean", "done (building): nothing had to change (say why in summary)")},
+            {"note", prop("string", "release: the handoff. reject: what you found - what failed, with which "
+                                    "input, what was expected")},
+            {"force", prop("boolean", "release: take it from the agent that holds it")},
+            {"question", prop("string", "block: what a person must answer, what you tried, what the choices are")},
+            {"answer", prop("string", "unblock: the answer")},
+            {"reason", prop("string", "drop / reopen: why")},
+            {"commit", prop("string", "change: the commit (head, head~N or a hash prefix)")},
+            {"fields", {{"type", "object"},
+                        {"description", "amend: any of title, statement, brief, checks, difficulty, difficulty_why, "
+                                        "kind, priority, depends, scope"}}}},
+           {"action"}),
       tool("hs_request",
            "A definition you need is locked by another agent: log what you need instead of waiting. "
            "kind change (default): the holder must make your change (or decline) before committing it; "
@@ -510,6 +662,17 @@ json McpServer::tool_list() {
            {{"id", prop("integer", "History id")}}, {"id"}),
       tool("hs_render", "Generate normal source files into a folder (for building, running, or git).",
            {{"out", prop("string", "Output folder (default 'out')")}}),
+      tool("hs_build", "Build the project: writes the working state as source files into .hs/build/tree (only "
+           "changed files are rewritten) and runs the [build] command of .hs/config.toml there. Answers status "
+           "(passed | failed), exit_code, seconds and the last part of the output. One build at a time; a build "
+           "waits until the programs started with hs_run have ended."),
+      tool("hs_run", "Run a program named in [run] of .hs/config.toml in the build tree, as the last hs_build left "
+           "it, and wait for it to end. Answers status, exit_code, seconds and the last part of its output. With no "
+           "name: the programs there are. A run of many minutes is better started from a shell (hs run <name>), "
+           "which prints the output as it comes.",
+           {{"name", prop("string", "The program's name in [run]")},
+            {"args", {{"type", "array"}, {"items", {{"type", "string"}}},
+                      {"description", "Arguments added to the program's command, in order"}}}}),
       tool("hs_pull", "Fetch from the hub and fast-forward; also receives the hub's locks. Do this before starting work.",
            {{"remote", prop("string", "Remote name (default 'origin')")}}),
       tool("hs_push", "Send verified commits to the hub (run hs_verify and hs_commit first). Your locks travel with it.",
@@ -714,6 +877,61 @@ json McpServer::call_tool(const std::string& t, const json& a) {
       return finish_work(r, a.value("id", ""), action == "done" ? "done" : "abandoned").to_json();
     throw std::runtime_error("unknown hs_work action " + action);
   }
+  if (t == "hs_requirements_record")
+    return record_requirements(r, need_str(a, "prompt"), a.value("author", ""), a.value("source", ""),
+                               a.value("requirements", json::array()));
+  if (t == "hs_requirements") {
+    json q = {{"op", "list"}, {"all", a.value("all", false)}, {"status", a.value("status", "")}};
+    if (a.contains("prompt") && a["prompt"].is_number_integer()) q["prompt"] = a["prompt"];
+    return requirements(r, q);
+  }
+  if (t == "hs_requirement") return requirement_view(r, a.value("id", ""));
+  if (t == "hs_requirement_claim") {
+    // With wait: looks again every few seconds until one can be started.
+    long long until = now_seconds() + std::clamp(a.value("wait", 0), 0, 50);
+    for (;;) {
+      json j = claim_requirement(r, a.value("id", ""), a.value("min_difficulty", 0), a.value("max_difficulty", 0),
+                                 a.contains("work") ? str_list(a, "work") : std::vector<std::string>{});
+      if (!j.value("none", false) || now_seconds() >= until) return j;
+      std::this_thread::sleep_for(std::chrono::seconds(3));
+    }
+  }
+  if (t == "hs_requirement_note") {
+    json q = {{"op", "note"}, {"text", need_str(a, "text")}, {"id", a.value("id", "")}};
+    return requirements(r, q);
+  }
+  if (t == "hs_requirement_update") {
+    std::string action = need_str(a, "action"), id = a.value("id", "");
+    if (action == "keep") return requirements(r, {{"op", "keep"}, {"id", id}});
+    if (action == "check" || action == "tests") {
+      if (!a.contains("check") || !a["check"].is_number_integer())
+        throw std::runtime_error("missing argument: check (which one, from 1)");
+      if (action == "tests") return set_requirement_tests(r, id, a["check"].get<int>(), str_list(a, "tests"));
+      return check_requirement(r, id, a["check"].get<int>(), a.value("met", true), a.value("evidence", ""));
+    }
+    if (action == "run") return run_requirement_tests(r, id);
+    if (action == "reject") return reject_requirement(r, id, a.value("to", ""), a.value("note", ""));
+    if (action == "done" || action == "implemented")
+      return finish_requirement(r, id, a.value("summary", ""), a.value("no_change", false));
+    if (action == "release") return release_requirement(r, id, a.value("note", ""), a.value("force", false));
+    if (action == "block") {
+      json j = requirements(r, {{"op", "block"}, {"id", id}, {"question", a.value("question", "")}});
+      forget_requirement_gate();
+      leave_work(r, j["requirement"].value("id", id));
+      return j;
+    }
+    if (action == "change")
+      return requirements(r, {{"op", "change"}, {"id", id}, {"summary", a.value("summary", "")},
+                              {"commit", resolve_commit(r, a.value("commit", "head"))}});
+    if (action == "unblock" || action == "drop" || action == "reopen" || action == "amend") {
+      json q = {{"op", action}, {"id", requirement_id(r, id)}, {"answer", a.value("answer", "")},
+                {"reason", a.value("reason", "")}, {"fields", a.value("fields", json::object())}};
+      json j = requirements(r, q);
+      forget_requirement_gate();
+      return j;
+    }
+    throw std::runtime_error("unknown hs_requirement_update action " + action);
+  }
   if (t == "hs_request") {
     Request q = make_request(r, need_str(a, "name"), a.value("kind", "change"), a.value("need", ""),
                              a.value("test_file", ""), a.value("test_code", ""));
@@ -874,6 +1092,7 @@ json McpServer::call_tool(const std::string& t, const json& a) {
       j["requests"] = wc.landed ? "done: the requesters are told" : "done when you push: the requesters are told then";
     }
     if (!wc.warning.empty()) j["warning"] = wc.warning;
+    if (!wc.requirement.empty()) j["requirement"] = wc.requirement + ": this commit is recorded as a change made for it";
     if (!wc.left_open.empty()) {
       json open = json::array();
       for (auto& q : wc.left_open) open.push_back(describe_request(q));
@@ -952,6 +1171,7 @@ json McpServer::call_tool(const std::string& t, const json& a) {
     auto e = rollback(r, a.value("id", 0LL));
     return {{"restored", e.id}, {"step", e.step}, {"note", "the previous state is still in hs_history"}};
   }
+  if (t == "hs_build" || t == "hs_run") return build_or_run(r, t, a);
   if (t == "hs_render") {
     auto res = render_to(r, r.root() / from_utf8(a.value("out", "out")));
     return {{"written", res.written}, {"unchanged", res.unchanged}, {"deleted", res.deleted}};

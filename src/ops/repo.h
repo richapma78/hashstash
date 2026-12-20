@@ -36,6 +36,13 @@ struct Config {
   std::string cleanup_who;  // [cleanup] who: anyone | key | orchestrator ("" = the authority's default)
   std::string tests_require = "warn";      // off | warn | block
   std::string requests_on_commit = "block";  // [work] requests: open change requests on what you commit: block | warn
+  // [requirements] (ops/reqs.h). require: whether a change needs a requirement
+  // its agent holds open: off | warn | block. claim_minutes: how long a claim
+  // stays open without a sign of work. As for locks, the settings that count
+  // are the ones where coordination lives: the hub's copy when there is a hub.
+  std::string requirements_require = "off";
+  int requirements_claim_minutes = 30;
+  std::string requirements_evaluator = "other";  // who may evaluate: other (not who built it or wrote its tests) | any
   std::vector<std::string> tests_exempt;   // short-name globs that need no tests
   std::string test_command_python = "python -m pytest -q {tests}";
   // GDScript tests (GUT, gdUnit4): {file} = res:// path of the test script,
@@ -51,6 +58,19 @@ struct Config {
   std::string test_command_cpp, test_build_cpp;
   std::string test_join_cpp;  // "" = ":" when the command mentions gtest, else ","
   std::vector<std::string> cpp_tests;  // short-name globs for tests beside C/C++ production code
+  // A C/C++ test build of its own for one folder: [tests.path."<folder>"] with
+  // the keys cpp, cpp_build and cpp_join. The tests of a file under that folder
+  // use it (the longest matching folder wins); every other C/C++ test uses the
+  // commands of [tests]. Both run in the top of the generated tree.
+  struct CppSuite {
+    std::string path;                  // folder in the project: forward slashes, no slash at its end
+    std::string command, build, join;  // as test_command_cpp, test_build_cpp, test_join_cpp
+  };
+  std::vector<CppSuite> cpp_suites;
+  // [build] command: what "hs build" runs in its generated tree (.hs/build/tree).
+  std::string build_command;
+  // [run]: the programs "hs run <name>" starts in that tree, name = "command".
+  std::map<std::string, std::string> run_commands;
   int tests_impact_depth = 3;              // verify also runs tests of callers this deep (0 = off)
   int history_keep = 500;                  // lifecycle entries kept per branch (0 = all)
   std::string review_approval = "both";    // where unreviewed commits are queued: local | hub | both | off

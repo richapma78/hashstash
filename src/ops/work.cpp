@@ -8,6 +8,7 @@
 #include "ops/edit.h"
 #include "ops/locks.h"
 #include "ops/query.h"
+#include "ops/reqs.h"
 #include "ops/sync.h"
 #include "ops/tests.h"
 
@@ -117,6 +118,10 @@ WorkItem finish_work(Repo& repo, const std::string& id_in, const std::string& st
   return out;
 }
 
+void leave_work(Repo& repo, const std::string& id) {
+  if (repo.store().ref(work_ref(repo)).value_or("") == id) repo.store().delete_ref(work_ref(repo));
+}
+
 const char* const kNeedGuide =
     "Write it so any agent can make the change without your context: what must change and why, the expected "
     "behaviour (inputs and outputs, edge cases, errors), and how to tell it is done. Attach a test "
@@ -214,6 +219,10 @@ std::string request_details(const Request& r) {
 
 int land_verified(Repo& repo) {
   if (coordinated_by_hub(repo)) return 0;  // the hub marks them done when it accepts the push
+  try {  // requirements implemented on this branch have landed too (ops/reqs.h)
+    land_requirements(repo);
+  } catch (std::exception&) {
+  }
   auto head = repo.head_commit();
   if (!head) return 0;
   auto c = coordination(repo);
@@ -297,6 +306,20 @@ std::string describe_request(const Request& r) {
 }
 
 std::string describe_event(const Event& e) {
+  if (starts_with(e.kind, "requirement_")) {
+    json q = e.data.value("requirement", json::object());
+    std::string id = q.value("id", "") + " (" + q.value("title", "") + ")", note = e.data.value("note", "");
+    if (e.kind == "requirement_implemented") return id + ": " + note;
+    if (e.kind == "requirement_landed") return id + " is on the shared branch: what depends on it can be started";
+    if (e.kind == "requirement_blocked")
+      return id + " is blocked and nobody can go on until this is answered (hs req unblock " + q.value("id", "") +
+             " -m \"...\"): " + note;
+    if (e.kind == "requirement_unblocked") return id + " was answered and is open again: " + note;
+    if (e.kind == "requirement_lapsed") return id + ": " + note;
+    if (e.kind == "requirement_released") return id + ": " + note;
+    if (e.kind == "requirement_amended") return id + ", which you hold, was amended (" + note + "): read it again (hs req show)";
+    return id + ": " + e.kind.substr(12) + (note.empty() ? "" : " - " + note);
+  }
   Request r = Request::from_json(e.data.value("request", json::object()));
   std::string id = "R-" + std::to_string(r.id);
   if (e.kind == "request_new")
@@ -328,6 +351,9 @@ WorkCommit commit_work(Repo& repo, const std::string& message, const std::vector
                        const std::vector<std::string>& names) {
   WorkCommit out;
   Store& s = repo.store();
+  // Where the project builds only from requirements, a commit is made for one.
+  ReqGate gate = requirement_gate(repo);
+  if (gate.held.empty() && gate.require == "block") require_requirement(repo, "to commit");
   CommitScope scope = commit_scope(repo, names);  // what this commit takes, not all that is uncommitted
   auto d = diff_namespaces(s, load_namespace(s, scope.base), load_namespace(s, scope.ns));
   std::set<std::string> touched;
@@ -369,6 +395,17 @@ WorkCommit commit_work(Repo& repo, const std::string& message, const std::vector
   // Keep the locks until the requests are resolved, so releasing them doesn't
   // hand a lock to a requester whose change was just made.
   out.result = commit(repo, message, true, names);
+  // The commit is a change of the requirement its agent holds.
+  auto also = [&](const std::string& text) { out.warning += (out.warning.empty() ? "" : "; ") + text; };
+  try {
+    out.requirement = record_requirement_commit(repo, out.result, message);
+  } catch (std::exception& e) {
+    also("committed, but it could not be recorded under your requirement (" + std::string(e.what()) +
+         "): record it with hs req change " + short_hash(out.result.commit));
+  }
+  if (out.requirement.empty() && gate.require == "warn")
+    also("this commit was made for no requirement ([requirements] require = \"warn\"): record what was asked "
+         "(hs req record) and claim it before the next change");
   for (auto& r : to_resolve) out.resolved.push_back(coord->update_request(r.id, "resolve", repo.agent(), "", out.result.commit));
   if (!keep_locks) out.result.locks_released += release_after_commit(repo, &out.result.locks_kept_for_push);
   return out;
@@ -414,6 +451,14 @@ json work_status(Repo& repo) {
   out["requests_for_you"] = for_me;
   out["your_requests"] = mine;
   out["inbox"] = inbox(repo, false).size();
+  try {  // the requirement it holds open, and whether changes need one
+    ReqGate gate = requirement_gate(repo);
+    out["requirements"] = gate.require;
+    if (!gate.held.empty())
+      out["requirement"] = {{"id", gate.held}, {"claim_until", format_time(gate.expires)},
+                            {"claim_seconds_left", std::max(0LL, gate.expires - now_seconds())}};
+  } catch (std::exception&) {
+  }
   return out;
 }
 

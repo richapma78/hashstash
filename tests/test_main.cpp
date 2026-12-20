@@ -32,6 +32,7 @@
 #include "ops/import_render.h"
 #include "ops/index.h"
 #include "ops/repo.h"
+#include "ops/reqs.h"
 #include "ops/review.h"
 #include "ops/scope.h"
 #include "ops/diff.h"
@@ -4986,3 +4987,927 @@ TEST(hub_cleanup_reaches_clients) {
   }
   fs::remove_all(dir);
 }
+
+// ---- requirements: what was asked, as entries the code is built from ----------
+
+namespace {
+// A requirement written fully enough to be recorded.
+json req_item(const std::string& title, int difficulty = 2, json depends = json::array()) {
+  return {{"title", title},
+          {"statement", "The calculator must " + title + ", so that callers get a correct result for every input."},
+          {"checks", json::array({{{"text", "calling it with the documented inputs returns the documented outputs"}}})},
+          {"brief", "The code is in calc/ops.py. To " + title + ": change the function there, keep its signature and "
+                    "the other functions as they are, and run tests/test_ops.py to prove it."},
+          {"difficulty", difficulty},
+          {"difficulty_why", "one function in one file, nothing to decide"},
+          {"depends", depends}};
+}
+bool needs_requirement(const std::function<void()>& f) {
+  try {
+    f();
+  } catch (RequirementNeeded&) {
+    return true;
+  } catch (std::exception&) {
+  }
+  return false;
+}
+std::string refusal(const std::function<void()>& f) {
+  try {
+    f();
+  } catch (std::exception& e) {
+    return e.what();
+  }
+  return "";
+}
+json req_row(const json& list, const std::string& id) {
+  for (auto& r : list["requirements"])
+    if (r["id"] == id) return r;
+  return nullptr;
+}
+bool has_event(const std::vector<Event>& events, const std::string& kind) {
+  for (auto& e : events)
+    if (e.kind == kind) return true;
+  return false;
+}
+}  // namespace
+
+// A prompt is recorded as it was given, with the requirements it breaks down
+// into. One too thin for another agent to work from is refused, whole.
+TEST(requirements_recorded_from_a_prompt) {
+  fs::path dir = temp_dir("req_record");
+  {
+    auto r = Repo::init(dir / "p", "demo");
+    r->set_agent("planner");
+    import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*r, "import");
+    const auto npos = std::string::npos;
+
+    json thin = json::array({{{"title", "mul"}, {"statement", "fix it"}, {"brief", "see chat"}, {"difficulty", 9}}});
+    std::string why = refusal([&] { record_requirements(*r, "make mul faster", "rich", "chat", thin); });
+    CHECK(why.find("nothing was stored") != npos && why.find("checks:") != npos && why.find("brief:") != npos);
+    CHECK(why.find("difficulty: a number from 1 to 5") != npos && why.find("statement:") != npos);
+    CHECK(requirements(*r, {{"op", "list"}, {"all", true}})["requirements"].empty());
+    // One good and one thin: neither is stored.
+    json mixed = json::array({req_item("make mul faster"), thin[0]});
+    CHECK(throws([&] { record_requirements(*r, "make mul faster", "rich", "chat", mixed); }));
+    CHECK(requirements(*r, {{"op", "list"}, {"all", true}})["requirements"].empty());
+    // Every requirement comes from a prompt.
+    CHECK(throws([&] { record_requirements(*r, "", "rich", "chat", json::array({req_item("make mul faster")})); }));
+
+    json items = json::array({req_item("make mul faster"), req_item("let add accept floats", 3, json::array({"#1"})),
+                              req_item("document the calculator", 1)});
+    items[2]["kind"] = "chore";
+    json rec = record_requirements(*r, "Please make mul faster, then let add take floats. Document it.", "rich", "chat", items);
+    CHECK(rec["prompt"] == 1 && rec["requirements"].size() == 3);
+    CHECK(rec["requirements"][0]["id"] == "REQ-1" && rec["requirements"][1]["depends"][0] == "REQ-1");
+    CHECK(rec["requirements"][0]["priority"] == 1 && rec["requirements"][2]["priority"] == 0);  // feature, chore
+
+    json v = requirement_view(*r, "REQ-2");
+    CHECK(v["prompt"]["text"].get<std::string>().find("let add take floats") != npos && v["prompt"]["author"] == "rich");
+    CHECK(v["prompt"]["recorder"] == "planner" && v["requirement"]["recorder"] == "planner");
+    CHECK(v["requirement"]["status"] == "open" && v["requirement"]["difficulty"] == 3);
+    CHECK(v["requirement"]["next_work"] == "build" && v["state"] == "open: to build");
+    CHECK(v["depends"][0]["id"] == "REQ-1" && v["depends"][0]["status"] == "open");
+    CHECK(requirement_text(v).find("depends on: REQ-1") != npos);
+
+    json l = requirements(*r, {{"op", "list"}});
+    CHECK(l["policy"]["require"] == "off" && l["requirements"].size() == 3);
+    CHECK(req_row(l, "REQ-1")["ready"] == true && req_row(l, "REQ-2")["ready"] == false);
+    CHECK(req_row(l, "REQ-2")["waiting_on"][0].get<std::string>().find("REQ-1") != npos);
+    CHECK(describe_requirement(req_row(l, "REQ-2")).find("waits for REQ-1") != npos);
+
+    // Dependencies must exist and must not go round.
+    json cyc = json::array({req_item("first of a circle", 2, json::array({"#2"})),
+                            req_item("second of a circle", 2, json::array({"#1"}))});
+    CHECK(refusal([&] { record_requirements(*r, "P-1", "", "", cyc); }).find("through the others") != npos);
+    CHECK(throws([&] { record_requirements(*r, "P-1", "", "", json::array({req_item("x y", 2, json::array({"REQ-99"}))})); }));
+    CHECK(throws([&] { record_requirements(*r, "P-7", "", "", json::array({req_item("make sub faster")})); }));  // no such prompt
+    // More requirements for a prompt recorded before; an id of one's own.
+    json more = json::array({req_item("make sub faster too")});
+    more[0]["id"] = "FEAT-9";
+    json added = record_requirements(*r, "P-1", "", "", more);
+    CHECK(added["prompt"] == 1 && added["requirements"][0]["id"] == "FEAT-9");
+    CHECK(throws([&] { record_requirements(*r, "P-1", "", "", more); }));  // the id is taken
+    CHECK(requirements(*r, {{"op", "list"}, {"prompt", 1}})["requirements"].size() == 4);
+
+    // Amending: the result must still be a work order; what changed is on the pad.
+    CHECK(throws([&] { requirements(*r, {{"op", "amend"}, {"id", "REQ-3"}, {"fields", {{"brief", "tbd"}}}}); }));
+    CHECK(throws([&] { requirements(*r, {{"op", "amend"}, {"id", "REQ-1"}, {"fields", {{"depends", json::array({"REQ-2"})}}}}); }));
+    json am = requirements(*r, {{"op", "amend"}, {"id", "REQ-3"}, {"fields", {{"difficulty", 2}, {"priority", 5}}}});
+    CHECK(am["requirement"]["difficulty"] == 2 && am["requirement"]["priority"] == 5);
+    CHECK(am["pad"].dump().find("amended by planner: difficulty, priority") != npos);
+    // Dropped ones are finished business: listed only when asked for.
+    CHECK(throws([&] { requirements(*r, {{"op", "drop"}, {"id", "FEAT-9"}}); }));  // a reason is needed
+    requirements(*r, {{"op", "drop"}, {"id", "FEAT-9"}, {"reason", "sub is fast enough already"}});
+    CHECK(requirements(*r, {{"op", "list"}})["requirements"].size() == 3);
+    CHECK(requirements(*r, {{"op", "list"}, {"all", true}})["requirements"].size() == 4);
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// Served to agents asking for work; locked for the one that takes it for as
+// long as it keeps it open; resumed, with its scratch pad, by the next.
+TEST(requirement_claimed_kept_open_and_resumed) {
+  fs::path dir = temp_dir("req_claim");
+  {
+    auto r = Repo::init(dir / "p", "demo");
+    r->set_agent("planner");
+    import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*r, "import");
+    const auto npos = std::string::npos;
+    json items = json::array({req_item("make mul faster"), req_item("let add accept floats", 2, json::array({"#1"})),
+                              req_item("stop div dividing by zero", 4)});
+    items[2]["kind"] = "bug";  // goes first, but it is hard
+    record_requirements(*r, "Make mul faster, let add take floats, and fix the crash in div.", "rich", "chat", items);
+
+    // An agent that takes nothing harder than 3 is given the feature, not the bug.
+    r->set_agent("agent-a");
+    json c = claim_requirement(*r, "", 0, 3);
+    CHECK(c["requirement"]["id"] == "REQ-1" && c["requirement"]["status"] == "claimed");
+    CHECK(c["requirement"]["holder"] == "agent-a" && c["resumed"] == false && c["requirement"]["attempts"] == 1);
+    CHECK(c["work"] == "build" && c["next"].get<std::string>().find("BUILD") != npos);
+    CHECK(c["next"].get<std::string>().find("scratch pad") != npos);
+    CHECK(c["prompt"]["text"].get<std::string>().find("fix the crash in div") != npos);
+    // It is the agent's work item: its locks say what they are for.
+    CHECK(current_work_id(*r) == "REQ-1" && coordination(*r)->work("REQ-1")->title == "make mul faster");
+    IndexRow mul = resolve_name(*r, "mul");
+    CHECK(acquire_lock(*r, mul.lineage, mul.qname).work == "REQ-1");
+    // One requirement at a time; asking again gives the same one back.
+    CHECK(refusal([&] { claim_requirement(*r, "REQ-3"); }).find("one requirement at a time") != npos);
+    json again = claim_requirement(*r, "");
+    CHECK(again["requirement"]["id"] == "REQ-1" && again["resumed"] == true && again["requirement"]["attempts"] == 1);
+
+    // Nobody else is given it, and what depends on it waits.
+    r->set_agent("agent-b");
+    CHECK(refusal([&] { claim_requirement(*r, "REQ-1"); }).find("held by agent-a") != npos);
+    CHECK(refusal([&] { claim_requirement(*r, "REQ-2"); }).find("depends on REQ-1") != npos);
+    json none = claim_requirement(*r, "", 0, 3);
+    CHECK(none["none"] == true && none["waiting"][0]["id"] == "REQ-2");
+    CHECK(none["held_by_others"] == 1 && none["outside_difficulty"] == 1);
+    CHECK(throws([&] { check_requirement(*r, "REQ-1", 1, true, "it works, I saw it myself"); }));  // not the holder
+
+    // The holder works: a change saved (not committed), and the pad kept current.
+    r->set_agent("agent-a");
+    Namespace ns = r->work_ns();
+    auto e = replace_def(*r, ns, mul.qname, "def mul(a, b):\n    return b * a\n", "", "faster");
+    CHECK(e.ok);
+    commit_edits(*r, ns, {&e});
+    requirements(*r, {{"op", "note"}, {"text", "plan: swap the operands in mul. Saved in the store, not committed. "
+                                               "Next: run tests/test_ops.py"}});
+    CHECK(throws([&] { requirements(*r, {{"op", "note"}, {"text", "  "}}); }));
+    // Every sign of work renews the claim: here, what each lock and save asks.
+    r->store().exec("UPDATE requirement SET expires = expires - 1500 WHERE id = 'REQ-1'");
+    long long before = requirement_view(*r, "REQ-1")["requirement"]["expires"].get<long long>();
+    CHECK(requirement_gate(*r).held == "REQ-1");
+    CHECK(requirement_view(*r, "")["requirement"]["expires"].get<long long>() >= before + 1400);
+    r->store().exec("UPDATE requirement SET expires = expires - 1500 WHERE id = 'REQ-1'");
+    CHECK(requirements(*r, {{"op", "keep"}})["expires_in_seconds"] == 1800);
+
+    // The agent goes away. Its claim lapses; the next agent is given the
+    // requirement with all it left.
+    r->store().exec("UPDATE requirement SET expires = 1 WHERE id = 'REQ-1'");
+    r->set_agent("agent-b");
+    json got = claim_requirement(*r, "", 0, 3);
+    CHECK(got["requirement"]["id"] == "REQ-1" && got["requirement"]["attempts"] == 2);
+    CHECK(got["requirement"]["last_holder"] == "agent-a" && got["resumed"] == false);
+    CHECK(got["pad"].dump().find("swap the operands in mul") != npos && got["pad"].dump().find("lapsed") != npos);
+    CHECK(got["left_uncommitted"]["by"] == "agent-a" && got["left_uncommitted"].dump().find("mul") != npos);
+    CHECK(got["next"].get<std::string>().find("worked on before") != npos);
+    CHECK(current_work_id(*r) == "REQ-1" && coordination(*r)->work("REQ-1")->owner == "agent-b");
+    // The one before no longer holds it.
+    r->set_agent("agent-a");
+    CHECK(requirement_gate(*r).held.empty());
+    CHECK(throws([&] { requirements(*r, {{"op", "keep"}}); }));
+    // Whoever recorded it is told.
+    r->set_agent("planner");
+    auto lapsed = inbox(*r, true);
+    CHECK(has_event(lapsed, "requirement_lapsed") && describe_event(lapsed.back()).find("lapsed") != npos);
+
+    // Giving it up needs a handoff note; it is open again and no longer the agent's work item.
+    r->set_agent("agent-b");
+    CHECK(throws([&] { release_requirement(*r, "", "", false); }));
+    json rel = release_requirement(*r, "", "nothing more done: mul is swapped in the store by agent-a, tests not run yet", false);
+    CHECK(rel["requirement"]["status"] == "open" && rel["pad"].dump().find("handoff: nothing more done") != npos);
+    CHECK(r->store().ref("workitem/agent-b").value_or("").empty());
+
+    // Blocked on a question for a person: nobody is given it until it is answered.
+    claim_requirement(*r, "REQ-1");
+    CHECK(throws([&] { requirements(*r, {{"op", "block"}, {"question", "?"}}); }));
+    json bl = requirements(*r, {{"op", "block"}, {"question", "Should mul keep accepting strings (\"ab\" * 2)? The swap changes that."}});
+    CHECK(bl["requirement"]["status"] == "blocked" && bl["requirement"]["holder"] == "");
+    r->set_agent("agent-c");
+    CHECK(claim_requirement(*r, "", 0, 3)["blocked"] == 1);
+    CHECK(refusal([&] { claim_requirement(*r, "REQ-1"); }).find("waiting for an answer") != npos);
+    r->set_agent("planner");
+    auto asked = inbox(*r, true);
+    CHECK(has_event(asked, "requirement_blocked") && describe_event(asked.back()).find("hs req unblock REQ-1") != npos);
+    CHECK(throws([&] { requirements(*r, {{"op", "unblock"}, {"id", "REQ-1"}}); }));  // the answer is needed
+    json ub = requirements(*r, {{"op", "unblock"}, {"id", "REQ-1"}, {"answer", "No: numbers only, strings may fail."}});
+    CHECK(ub["requirement"]["status"] == "open" && ub["pad"].dump().find("numbers only") != npos);
+    r->set_agent("agent-c");
+    CHECK(claim_requirement(*r, "", 0, 3)["requirement"]["attempts"] == 4);
+    // An orchestrator can take it from an agent that is known to be gone.
+    r->set_agent("planner");
+    CHECK(throws([&] { release_requirement(*r, "REQ-1", "", true); }));
+    CHECK(release_requirement(*r, "REQ-1", "agent-c was stopped by its orchestrator before it began", true)["requirement"]["status"] == "open");
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// With [requirements] require = "block" nothing changes the project unless
+// the agent holds a requirement, and what it commits is recorded under it:
+// implemented, by whom, when and in which commit; landed once verified.
+TEST(requirements_gate_changes_and_record_them) {
+  fs::path dir = temp_dir("req_gate");
+  {
+    auto r = Repo::init(dir / "p", "demo");
+    r->set_agent("planner");
+    import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*r, "import");
+    CHECK(read_file(r->hs_dir() / "config.toml").find("[requirements]") != std::string::npos);
+    write_file(r->hs_dir() / "config.toml", read_file(r->hs_dir() / "config.toml") +
+                                                "\n[requirements]\nrequire = \"block\"\nclaim_minutes = 10\n");
+    r = Repo::open(r->root());
+    const auto npos = std::string::npos;
+
+    r->set_agent("agent-a");
+    IndexRow mul = resolve_name(*r, "mul");
+    std::string why = refusal([&] { acquire_lock(*r, mul.lineage, mul.qname); });
+    CHECK(why.find("needs a requirement") != npos && why.find("hs req next") != npos && why.find("Nothing was changed") != npos);
+    CHECK(needs_requirement([&] { acquire_lock(*r, mul.lineage, mul.qname); }));
+    Hash untouched = r->work_ns_hash();
+    {
+      Namespace ns = r->work_ns();
+      auto e = replace_def(*r, ns, mul.qname, "def mul(a, b):\n    return b * a\n", "", "faster");
+      CHECK(e.ok && needs_requirement([&] { commit_edits(*r, ns, {&e}); }));
+    }
+    LayoutMove up;
+    up.blocks = {mul.qname};
+    up.up = 1;
+    CHECK(needs_requirement([&] { move_blocks(*r, {up}, "", MoveLock{}); }));
+    CHECK(needs_requirement([&] { commit_work(*r, "nothing"); }));
+    CHECK(needs_requirement([&] { link_tests(*r, mul.qname, {"tests/test_ops.py:test_mul"}); }));
+    CHECK(r->work_ns_hash() == untouched);
+    {  // a note is kept beside the code and changes none of it
+      Namespace ns = r->work_ns();
+      add_note(*r, ns, mul.qname, 1, 1, "the operands commute");
+      CHECK(!throws([&] { r->set_work_ns(ns, "note", "note on mul"); }));
+    }
+
+    // Recording what was asked is always possible; then an agent takes one.
+    r->set_agent("planner");
+    json items = json::array({req_item("make mul faster"), req_item("let add accept floats", 2, json::array({"#1"}))});
+    items[0]["checks"].push_back({{"text", "the existing test of mul still passes after the change"},
+                                  {"test", "tests/test_ops.py:test_mul"}});
+    record_requirements(*r, "Make mul faster, then let add take floats.", "rich", "chat", items);
+    r->set_agent("agent-a");
+    json c = claim_requirement(*r, "");
+    long long left = c["requirement"]["expires_in_seconds"].get<long long>();
+    CHECK(c["requirement"]["id"] == "REQ-1" && left > 500 && left <= 600);  // claim_minutes = 10
+    LockInfo held = acquire_lock(*r, mul.lineage, mul.qname);
+    CHECK(held.work == "REQ-1");
+    Namespace ns = r->work_ns();
+    auto e = replace_def(*r, ns, mul.qname, "def mul(a, b):\n    return b * a\n", "", "faster");
+    commit_edits(*r, ns, {&e}, "faster mul");
+
+    // What is handed on is what is committed; a build is finished with a commit made for it.
+    CHECK(refusal([&] { finish_requirement(*r, "", "done", false); }).find("uncommitted change") != npos);
+    auto wc = commit_work(*r, "mul: operands swapped");
+    CHECK(wc.requirement == "REQ-1" && wc.warning.empty());
+    json v = requirement_view(*r, "");  // the one it holds
+    CHECK(v["changes"].size() == 1 && v["changes"][0]["commit"] == wc.result.commit);
+    CHECK(v["changes"][0]["names"].dump().find("mul") != npos && v["changes"][0]["summary"] == "mul: operands swapped");
+    // The builder does not judge its own work.
+    CHECK(refusal([&] { check_requirement(*r, "", 1, true, "mul(2, 3) == 6 in a Python shell"); }).find("judged by its evaluator") != npos);
+    json built = finish_requirement(*r, "", "swapped the operands", false);
+    CHECK(built["done"] == "build" && built["requirement"]["status"] == "open" && built["requirement"]["built_by"] == "agent-a");
+    CHECK(built["requirement"]["next_work"] == "tests" && built["requirement"]["implemented"] == 0);
+    CHECK(built["next"].get<std::string>().find("tests are still to be written") != npos);
+    CHECK(r->store().ref("workitem/agent-a").value_or("").empty());
+    // The gate is shut again until it takes the next piece of work.
+    IndexRow add = resolve_name(*r, "add");
+    CHECK(requirement_gate(*r).held.empty() && needs_requirement([&] { acquire_lock(*r, add.lineage, add.qname); }));
+  }
+  {
+    // "warn": the commit goes through and says it was made for no requirement.
+    auto r = Repo::init(dir / "w", "demo");
+    r->set_agent("agent-a");
+    import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+    auto off = commit_work(*r, "import");
+    CHECK(off.warning.empty() && off.requirement.empty());  // "off": nothing said
+    write_file(r->hs_dir() / "config.toml", read_file(r->hs_dir() / "config.toml") + "\n[requirements]\nrequire = \"warn\"\n");
+    r = Repo::open(r->root());
+    r->set_agent("agent-a");
+    IndexRow mul = resolve_name(*r, "mul");
+    acquire_lock(*r, mul.lineage, mul.qname);
+    Namespace ns = r->work_ns();
+    auto e = replace_def(*r, ns, mul.qname, "def mul(a, b):\n    return b * a\n", "", "faster");
+    commit_edits(*r, ns, {&e});
+    auto wc = commit_work(*r, "mul: operands swapped");
+    CHECK(wc.warning.find("for no requirement") != std::string::npos && wc.requirement.empty());
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// A requirement is three pieces of work handed out one by one: it is built,
+// its tests are written (by the builder or another agent), and an agent that
+// did neither runs those tests and judges every check. Not passed: it goes
+// back with the findings. Passed: it is implemented.
+TEST(requirement_built_tested_and_evaluated) {
+  fs::path dir = temp_dir("req_stages");
+  {
+    auto r = Repo::init(dir / "p", "demo");
+    r->set_agent("planner");
+    import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*r, "import");
+    const std::string config = read_file(r->hs_dir() / "config.toml") + "\n[requirements]\nrequire = \"block\"\n";
+    // How the tests of this project "run": every one passes, or every one fails.
+    auto tests_pass = [&](bool pass, const char* agent) {
+      write_file(r->hs_dir() / "config.toml", config + "\n[tests]\npython = \"" + (pass ? "echo {tests}" : "exit 1") + "\"\n");
+      r = Repo::open(r->root());
+      r->set_agent(agent);
+    };
+    tests_pass(true, "planner");
+    const auto npos = std::string::npos;
+    json items = json::array({req_item("make mul faster"), req_item("let add accept floats", 2, json::array({"#1"}))});
+    items[0]["checks"].push_back({{"text", "the existing test of mul still passes after the change"}});
+    record_requirements(*r, "Make mul faster, then let add take floats.", "rich", "chat", items);
+
+    // agent-a builds it.
+    r->set_agent("agent-a");
+    json c = claim_requirement(*r, "");
+    CHECK(c["work"] == "build" && c["requirement"]["id"] == "REQ-1");
+    IndexRow mul = resolve_name(*r, "mul");
+    auto change_mul = [&](const std::string& body, const std::string& message) {
+      IndexRow now = resolve_name(*r, "mul");
+      acquire_lock(*r, now.lineage, now.qname);
+      Namespace ns = r->work_ns();
+      auto e = replace_def(*r, ns, now.qname, "def mul(a, b):\n    return " + body + "\n", "", "faster");
+      commit_edits(*r, ns, {&e}, message);
+      return commit_work(*r, message);
+    };
+    CHECK(refusal([&] { finish_requirement(*r, "", "nothing yet", false); }).find("no change on record") != npos);
+    change_mul("b * a", "mul: operands swapped");
+    json built = finish_requirement(*r, "", "swapped the operands", false);
+    CHECK(built["done"] == "build" && built["requirement"]["next_work"] == "tests");
+
+    // An agent that only evaluates finds nothing yet; the next agent that asks writes the tests.
+    r->set_agent("agent-c");
+    json early = claim_requirement(*r, "", 0, 0, {"evaluate"});
+    CHECK(early["none"] == true && early["other_work"] == 1);
+    CHECK(throws([&] { claim_requirement(*r, "", 0, 0, {"review"}); }));  // no such kind of work
+    r->set_agent("agent-b");
+    json t = claim_requirement(*r, "");
+    CHECK(t["work"] == "tests" && t["requirement"]["id"] == "REQ-1" && t["next"].get<std::string>().find("WRITE ITS TESTS") != npos);
+    CHECK(t["state"].get<std::string>().find("to write its tests") != npos && t["state"].get<std::string>().find("built by agent-a") != npos);
+    CHECK(refusal([&] { finish_requirement(*r, "", "", false); }).find("while a check has none") != npos);
+    CHECK(refusal([&] { set_requirement_tests(*r, "", 1, {"calc/ops.py:mul"}); }).find("not a test definition") != npos);
+    CHECK(refusal([&] { set_requirement_tests(*r, "", 1, {"tests/test_ops.py:test_nothing"}); }).find("not in the store") != npos);
+    CHECK(throws([&] { set_requirement_tests(*r, "", 3, {"test_mul"}); }));  // there is no third check
+    set_requirement_tests(*r, "", 1, {"test_mul"});
+    json named = set_requirement_tests(*r, "", 2, {"tests/test_ops.py:test_mul", "tests/test_ops.py:test_add"});
+    CHECK(named["requirement"]["checks"][0]["tests"][0] == "tests/test_ops.py:test_mul");
+    CHECK(named["requirement"]["checks"][1]["tests"].size() == 2 && named["pad"].dump().find("named the tests of check 2") != npos);
+    CHECK(throws([&] { check_requirement(*r, "", 1, true, ""); }));  // nor does who wrote the tests judge
+    json tested = finish_requirement(*r, "", "the existing tests of mul and add show both checks", false);
+    CHECK(tested["done"] == "tests" && tested["requirement"]["tests_by"] == "agent-b");
+    CHECK(tested["requirement"]["next_work"] == "evaluate" && tested["requirement"]["status"] == "open");
+    CHECK(tested["next"].get<std::string>().find("That cannot be you") != npos);
+
+    // It is evaluated as everyone gets it: once its commits are on the shared branch.
+    r->set_agent("agent-c");
+    json wait = claim_requirement(*r, "");
+    CHECK(wait["none"] == true && wait["waiting"][0]["waiting_on"][0].get<std::string>().find("not on the shared branch") != npos);
+    land_verified(*r);  // what a passing hs verify does (with a hub: an accepted push)
+    // And not by who built it or wrote its tests.
+    for (const char* worker : {"agent-a", "agent-b"}) {
+      r->set_agent(worker);
+      CHECK(refusal([&] { claim_requirement(*r, "REQ-1"); }).find("did neither") != npos);
+      json none = claim_requirement(*r, "");
+      CHECK(none["none"] == true && none["waiting"][0]["waiting_on"][0].get<std::string>().find("did neither") != npos);
+    }
+    tests_pass(false, "agent-c");
+    json e = claim_requirement(*r, "", 0, 0, {"evaluate"});
+    CHECK(e["work"] == "evaluate" && e["next"].get<std::string>().find("EVALUATE") != npos);
+    // An evaluator changes nothing, and judges only what it ran itself.
+    std::string no = refusal([&] { acquire_lock(*r, mul.lineage, mul.qname); });
+    CHECK(no.find("to evaluate it") != npos && needs_requirement([&] { acquire_lock(*r, mul.lineage, mul.qname); }));
+    CHECK(refusal([&] { check_requirement(*r, "", 1, true, ""); }).find("not run by you") != npos);
+    CHECK(refusal([&] { finish_requirement(*r, "", "", false); }).find("no verdict") != npos);
+    CHECK(throws([&] { set_requirement_tests(*r, "", 1, {"test_add"}); }));
+    json ran = run_requirement_tests(*r, "");
+    CHECK(ran["results"].size() == 2 && ran["results"][0]["status"] == "failed" && ran["pad"].dump().find("not passed: ") != npos);
+    CHECK(ran["requirement"]["run"]["tests/test_ops.py:test_mul"]["status"] == "failed");
+    CHECK(refusal([&] { check_requirement(*r, "", 1, true, "looks right to me"); }).find("cannot pass") != npos);
+    CHECK(throws([&] { check_requirement(*r, "", 1, false, ""); }));  // a failure needs what was found
+    check_requirement(*r, "", 1, false, "test_mul fails: mul(4, 3) returned 7, expected 12");
+    json judged = check_requirement(*r, "", 2, false, "test_mul and test_add both fail in my run");
+    CHECK(judged["requirement"]["checks"][0]["met"] == false && judged["requirement"]["checks"][0]["by"] == "agent-c");
+    CHECK(requirement_text(judged).find("[FAILED]") != npos && requirement_text(judged).find("[failed]") != npos);
+    std::string fails = refusal([&] { finish_requirement(*r, "", "", false); });
+    CHECK(fails.find("does not pass") != npos && fails.find("hs req reject") != npos);
+    CHECK(throws([&] { reject_requirement(*r, "", "", "mul(4, 3) returned 7 where 12 is expected"); }));  // back to what?
+    CHECK(throws([&] { reject_requirement(*r, "", "build", "bad"); }));                                // what was found?
+    json back = reject_requirement(*r, "", "build", "mul(4, 3) returns 7 where test_mul expects 12: the swap is not a product");
+    CHECK(back["requirement"]["status"] == "open" && back["requirement"]["next_work"] == "build");
+    CHECK(back["requirement"]["round"] == 2 && back["requirement"]["tests_by"] == "agent-b");
+    CHECK(back["requirement"]["checks"][0].value("time", 0LL) == 0 && back["requirement"]["run"].empty());
+    CHECK(back["pad"].dump().find("evaluation 1 did not pass") != npos && back["pad"].dump().find("[FAILED]") != npos);
+    CHECK(back["state"].get<std::string>().find("after 1 evaluation(s) that did not pass") != npos);
+
+    // The builder is told, and whoever takes it builds from the findings.
+    r->set_agent("agent-a");
+    auto told = inbox(*r, true);
+    CHECK(has_event(told, "requirement_rejected") && describe_event(told.back()).find("returns 7") != npos);
+    json again = claim_requirement(*r, "");
+    CHECK(again["work"] == "build" && again["next"].get<std::string>().find("sent it back") != npos);
+    CHECK(refusal([&] { finish_requirement(*r, "", "it was right", false); }).find("since it was sent back") != npos);
+    change_mul("a * b", "mul: a product again");
+    json rebuilt = finish_requirement(*r, "", "one multiplication", false);
+    CHECK(rebuilt["requirement"]["next_work"] == "evaluate");  // its tests stand
+    land_verified(*r);
+
+    // The same evaluator may look again; this time the tests pass.
+    tests_pass(true, "agent-c");
+    json e2 = claim_requirement(*r, "");
+    CHECK(e2["work"] == "evaluate" && e2["requirement"]["round"] == 2);
+    json ran2 = run_requirement_tests(*r, "");
+    CHECK(ran2["results"].size() == 2 && ran2["results"][0]["status"] == "passed" && ran2["results"][1]["status"] == "passed");
+    check_requirement(*r, "", 1, true, "");
+    json ok = check_requirement(*r, "", 2, true, "test_mul compares mul(4, 3) with 12: it shows the check");
+    CHECK(ok["requirement"]["checks"][0]["evidence"].get<std::string>().find("passed: tests/test_ops.py:test_mul (run by agent-c)") != npos);
+    CHECK(ok["requirement"]["checks"][1]["evidence"].get<std::string>().find("it shows the check") != npos);
+    json done = finish_requirement(*r, "", "both checks hold", false);
+    CHECK(done["done"] == "evaluate" && done["requirement"]["status"] == "implemented");
+    CHECK(done["requirement"]["implemented_by"] == "agent-a" && done["requirement"]["tests_by"] == "agent-b");
+    CHECK(done["requirement"]["evaluated_by"] == "agent-c" && done["requirement"]["landed"].get<long long>() > 0);
+    CHECK(done["requirement"]["implemented"].get<long long>() > 0 && !done["requirement"]["commit"].get<std::string>().empty());
+    CHECK(done["state"].get<std::string>().find("built by agent-a, tests by agent-b, evaluated by agent-c") != npos);
+    CHECK(coordination(*r)->work("REQ-1")->status == "done");
+    r->set_agent("planner");
+    CHECK(has_event(inbox(*r, true), "requirement_implemented"));
+
+    // What depends on it is served from here.
+    r->set_agent("agent-b");
+    json next = claim_requirement(*r, "");
+    CHECK(next["requirement"]["id"] == "REQ-2" && next["work"] == "build" && next["depends"][0]["landed"] == true);
+    // Found wrong later: reopened, to be built, tested and evaluated again.
+    r->set_agent("planner");
+    CHECK(throws([&] { requirements(*r, {{"op", "reopen"}, {"id", "REQ-1"}}); }));
+    json ro = requirements(*r, {{"op", "reopen"}, {"id", "REQ-1"}, {"reason", "mul(\"ab\", 2) now fails; it must not"}});
+    CHECK(ro["requirement"]["status"] == "open" && ro["requirement"]["next_work"] == "build" && ro["requirement"]["landed"] == 0);
+    CHECK(ro["pad"].dump().find("reopened by planner") != npos && ro["changes"].size() == 2);  // the history stays
+  }
+  {
+    // One agent on its own project ([requirements] evaluator = "any") does all
+    // three; having named the tests while building, the tests are done with it.
+    auto r = Repo::init(dir / "solo", "demo");
+    r->set_agent("solo");
+    import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*r, "import");
+    write_file(r->hs_dir() / "config.toml", read_file(r->hs_dir() / "config.toml") +
+                                                "\n[requirements]\nevaluator = \"any\"\n[tests]\npython = \"echo {tests}\"\n");
+    r = Repo::open(r->root());
+    r->set_agent("solo");
+    record_requirements(*r, "Make mul faster.", "rich", "chat", json::array({req_item("make mul faster")}));
+    CHECK(requirements(*r, {{"op", "list"}})["policy"]["evaluator"] == "any");
+    claim_requirement(*r, "");
+    set_requirement_tests(*r, "", 1, {"test_mul"});
+    json built = finish_requirement(*r, "", "mul is one loop of additions already: nothing faster wanted", true);
+    CHECK(built["requirement"]["tests_by"] == "solo" && built["requirement"]["next_work"] == "evaluate");
+    CHECK(built["pad"].dump().find("Its tests are written too") != std::string::npos);
+    CHECK(claim_requirement(*r, "")["work"] == "evaluate");
+    run_requirement_tests(*r, "");
+    check_requirement(*r, "", 1, true, "");
+    CHECK(finish_requirement(*r, "", "", false)["requirement"]["status"] == "implemented");
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// With a hub, the hub keeps the requirements and its setting is the one that
+// counts; it refuses a push that brings a commit recorded under none. A hub
+// from before requirements is worked with as before.
+TEST(requirements_over_hub) {
+  fs::path dir = temp_dir("req_hub");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    HubService svc(*backend);
+    svc.handle("demo", "create", {});
+    InProcessHub hub(svc, "demo");
+    set_lock_transport_override(&hub);
+    struct ClearTransport { ~ClearTransport() { set_lock_transport_override(nullptr); forget_requirement_gate(); } } clear_transport;
+    Repo* shared = backend->project("demo", false)->native_repo();
+    const std::string base_config = read_file(shared->hs_dir() / "config.toml");
+    auto hub_requires = [&](const std::string& mode) {
+      write_file(shared->hs_dir() / "config.toml", base_config + "\n[requirements]\nrequire = \"" + mode + "\"\n# " +
+                                                       new_uuid() + "\n");
+      forget_requirement_gate();
+    };
+    const auto npos = std::string::npos;
+
+    auto a = Repo::init(dir / "a", "demo");
+    a->set_agent("agent-a");
+    set_remote(*a, "origin", "http://unused/demo");
+    import_path(*a, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*a, "import");
+    mark_verified(*a);
+    push(*a, hub);
+    auto b = Repo::init(dir / "b", "demo");
+    // A clone's own setting plays no part.
+    write_file(b->hs_dir() / "config.toml", read_file(b->hs_dir() / "config.toml") + "\n[requirements]\nrequire = \"block\"\n");
+    b = Repo::open(b->root());
+    b->set_agent("agent-b");
+    set_remote(*b, "origin", "http://unused/demo");
+    pull(*b, hub);
+    IndexRow mul = resolve_name(*a, "mul");
+    CHECK(requirement_gate(*b).require == "off");
+
+    // A change made and committed while the hub asked for nothing...
+    acquire_lock(*a, mul.lineage, mul.qname);
+    Namespace ns = a->work_ns();
+    auto e = replace_def(*a, ns, mul.qname, "def mul(a, b):\n    return b * a\n", "", "faster");
+    commit_edits(*a, ns, {&e});
+    auto wc = commit_work(*a, "mul: operands swapped");
+    // ...is refused by the push once the hub builds only from requirements.
+    hub_requires("block");
+    mark_verified(*a);
+    std::string why = refusal([&] { push(*a, hub); });
+    CHECK(why.find("not recorded under a requirement") != npos && why.find(short_hash(wc.result.commit)) != npos);
+    IndexRow addb = resolve_name(*b, "add");
+    CHECK(needs_requirement([&] { acquire_lock(*b, addb.lineage, addb.qname); }));
+
+    // Recorded on the hub, claimed, and the commit recorded under it: accepted.
+    record_requirements(*a, "Make mul faster.", "rich", "chat", json::array({req_item("make mul faster")}));
+    {
+      Stmt on_hub(shared->store().db(), "SELECT COUNT(*) FROM requirement");
+      Stmt here(a->store().db(), "SELECT COUNT(*) FROM requirement");
+      CHECK(on_hub.step() && on_hub.integer(0) == 1 && here.step() && here.integer(0) == 0);
+    }
+    CHECK(requirements(*b, {{"op", "list"}})["policy"]["require"] == "block");
+    claim_requirement(*a, "REQ-1");
+    CHECK(refusal([&] { claim_requirement(*b, "REQ-1"); }).find("held by agent-a") != npos);
+    requirements(*a, {{"op", "change"}, {"commit", wc.result.commit}, {"summary", "mul: operands swapped"}});
+    CHECK(!throws([&] { push(*a, hub); }));
+    // Built by one agent, its tests named by another, and evaluated by a third:
+    // the hub hands each piece out, and knows who did which.
+    json built = finish_requirement(*a, "", "swapped the operands", false);
+    CHECK(built["done"] == "build" && built["next"].get<std::string>().find("hs_push") != npos);
+    json row = req_row(requirements(*b, {{"op", "list"}}), "REQ-1");
+    CHECK(row["next_work"] == "tests" && row["built_by"] == "agent-a" && row["ready"] == true);
+    json t = claim_requirement(*b, "");
+    CHECK(t["work"] == "tests" && t["requirement"]["id"] == "REQ-1");
+    set_requirement_tests(*b, "", 1, {"test_mul"});
+    CHECK(finish_requirement(*b, "", "test_mul shows it", false)["requirement"]["next_work"] == "evaluate");
+    // Its change is on the hub already, so it can be evaluated at once - not by them.
+    CHECK(claim_requirement(*a, "")["none"] == true && claim_requirement(*b, "")["none"] == true);
+    row = req_row(requirements(*a, {{"op", "list"}}), "REQ-1");
+    CHECK(row["ready"] == false && row["waiting_on"][0].get<std::string>().find("did neither") != npos);
+    b->set_agent("agent-c");
+    forget_requirement_gate();
+    json ev = claim_requirement(*b, "");
+    CHECK(ev["work"] == "evaluate" && ev["requirement"]["holder"] == "agent-c");
+    CHECK(needs_requirement([&] { acquire_lock(*b, addb.lineage, addb.qname); }));  // an evaluator changes nothing
+    release_requirement(*b, "", "evaluation not begun: the tests were not run yet", false);
+    b->set_agent("agent-b");
+    forget_requirement_gate();
+
+    // A hub from before requirements: locks and saves work as before, and
+    // asking for requirements says what is missing.
+    struct OldHub : HubTransport {
+      HubTransport& hub;
+      explicit OldHub(HubTransport& h) : hub(h) {}
+      nlohmann::json call(const std::string& op, const nlohmann::json& req) override {
+        if (op == "coord" && req.value("method", "") == "req") throw std::runtime_error("unknown coordination call req");
+        return hub.call(op, req);
+      }
+    } old(hub);
+    hub_requires("off");
+    set_lock_transport_override(&old);
+    forget_requirement_gate();
+    CHECK(requirement_gate(*b).require == "off" && requirement_gate(*b).held.empty());
+    CHECK(!throws([&] { acquire_lock(*b, addb.lineage, addb.qname); }));
+    CHECK(refusal([&] { requirements(*b, {{"op", "list"}}); }).find("does not keep requirements yet") != npos);
+    release_lock(*b, addb.lineage);
+    set_lock_transport_override(&hub);
+    forget_requirement_gate();
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// On a hub with access keys a worker key is for one piece of work: the
+// requirement it claims is that one, and a replacement agent with a new key
+// for it carries on with the claim and the pad.
+TEST(requirements_with_worker_keys) {
+  fs::path dir = temp_dir("req_keys");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    HubService svc(*backend);
+    svc.handle("demo", "create", {});
+    InProcessHub hub(svc, "demo");
+    set_lock_transport_override(&hub);
+    struct Clear { ~Clear() { set_lock_transport_override(nullptr); set_access_key(""); forget_requirement_gate(); } } clear;
+    Access& acc = svc.access();
+    auto a = Repo::init(dir / "a", "demo");
+    a->set_agent("planner");
+    set_remote(*a, "origin", "http://unused/demo");
+    import_path(*a, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*a, "import");
+    mark_verified(*a);
+    push(*a, hub);
+    acc.add_user("rich", "correct horse battery");
+    auto orch = acc.issue_orchestrator("demo", "rich", 30, "ork-1");
+
+    // Recording changes the project's requirements: it needs a key; reading does not.
+    json items = json::array({req_item("make mul faster"), req_item("stop div dividing by zero")});
+    items[1]["kind"] = "bug";  // would be served first
+    CHECK(throws([&] { record_requirements(*a, "Make mul faster; fix div.", "rich", "chat", items); }));
+    CHECK(!throws([&] { requirements(*a, {{"op", "list"}}); }));
+    set_access_key(orch.text);
+    record_requirements(*a, "Make mul faster; fix div.", "rich", "chat", items);
+
+    // A key issued for a requirement needs no title: the work item is the requirement.
+    std::string wkey = svc.handle("demo", "issue_key", {{"work", "REQ-1"}}, orch.text)["text"];
+    CHECK(coordination(*a)->work("REQ-1")->title == "make mul faster");
+    set_access_key(wkey);
+    auto w1 = Repo::init(dir / "w1", "demo");
+    w1->set_agent("claude-7f3a");
+    set_remote(*w1, "origin", "http://unused/demo");
+    pull(*w1, hub);
+    apply_access_key(*w1);
+    forget_requirement_gate();
+    json c = claim_requirement(*w1, "");  // "the next one" is the one its key is for
+    CHECK(c["requirement"]["id"] == "REQ-1" && c["requirement"]["holder"] == "REQ-1");
+    CHECK(refusal([&] { claim_requirement(*w1, "REQ-2"); }).find("your key is for REQ-1 only") != std::string::npos);
+    CHECK(throws([&] { requirements(*w1, {{"op", "drop"}, {"id", "REQ-2"}, {"reason", "not mine to drop"}}); }));
+    requirements(*w1, {{"op", "note"}, {"text", "found: mul is called by square and cube; both have tests"}});
+
+    // The agent is replaced; the new one has a new key for the same work.
+    std::string wkey2 = svc.handle("demo", "issue_key", {{"work", "REQ-1"}}, orch.text)["text"];
+    set_access_key(wkey2);
+    auto w2 = Repo::init(dir / "w2", "demo");
+    w2->set_agent("claude-91bc");
+    set_remote(*w2, "origin", "http://unused/demo");
+    pull(*w2, hub);
+    apply_access_key(*w2);
+    forget_requirement_gate();
+    json c2 = claim_requirement(*w2, "");
+    CHECK(c2["requirement"]["id"] == "REQ-1" && c2["resumed"] == true);
+    CHECK(c2["pad"].dump().find("called by square and cube") != std::string::npos);
+    CHECK(requirement_gate(*w2).held == "REQ-1");
+
+    // Every agent with a key for REQ-1 acts as REQ-1, so it is the key that
+    // tells who built it from who may evaluate it.
+    set_requirement_tests(*w2, "", 1, {"test_mul"});
+    json built = finish_requirement(*w2, "", "mul needs no change: it is as fast as its callers need", true);
+    CHECK(built["requirement"]["built_by"] == "REQ-1" && built["requirement"]["next_work"] == "evaluate");
+    CHECK(refusal([&] { claim_requirement(*w2, ""); }).find("did neither") != std::string::npos);  // the builder's key
+    std::string wkey3 = svc.handle("demo", "issue_key", {{"work", "REQ-1"}}, orch.text)["text"];
+    set_access_key(wkey3);
+    forget_requirement_gate();
+    json ev = claim_requirement(*w2, "");
+    CHECK(ev["work"] == "evaluate" && ev["requirement"]["holder"] == "REQ-1");
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// The same through the MCP tools an agent calls.
+TEST(requirements_mcp_tools) {
+  fs::path dir = temp_dir("req_mcp");
+  {
+    auto r = Repo::init(dir / "p", "demo");
+    import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*r, "import");
+    write_file(r->hs_dir() / "config.toml", read_file(r->hs_dir() / "config.toml") +
+                                                "\n[requirements]\nevaluator = \"any\"\n[tests]\npython = \"echo {tests}\"\n");
+    r = Repo::open(r->root());
+    r->set_agent("agent-m");
+    McpServer mcp(*r);
+    std::set<std::string> listed;
+    for (auto& t : McpServer::tool_list()) listed.insert(t["name"].get<std::string>());
+    for (const char* t : {"hs_requirements_record", "hs_requirements", "hs_requirement", "hs_requirement_claim",
+                          "hs_requirement_note", "hs_requirement_update"})
+      CHECK(listed.count(t));
+
+    auto thin = tool_call(mcp, "hs_requirements_record",
+                          {{"prompt", "make mul faster"}, {"requirements", json::array({{{"title", "mul"}}})}});
+    CHECK(thin.error && thin.says("Write each requirement so an agent that never saw the conversation"));
+    auto rec = tool_call(mcp, "hs_requirements_record",
+                         {{"prompt", "Make mul faster."}, {"author", "rich"}, {"source", "chat"},
+                          {"requirements", json::array({req_item("make mul faster")})}});
+    CHECK(!rec.error && rec.value["requirements"][0]["id"] == "REQ-1" && rec.says("three pieces of work"));
+    CHECK(tool_call(mcp, "hs_requirements", json::object()).value["requirements"][0]["next_work"] == "build");
+    CHECK(tool_call(mcp, "hs_requirement", json::object()).error);  // it holds none yet
+
+    // Build.
+    auto got = tool_call(mcp, "hs_requirement_claim", {{"max_difficulty", 3}, {"work", json::array({"build", "tests"})}});
+    CHECK(!got.error && got.value["work"] == "build" && got.says("stays yours for as long as you keep it open"));
+    CHECK(!tool_call(mcp, "hs_requirement_note", {{"text", "mul has one caller; swapping the operands is safe"}}).error);
+    auto view = tool_call(mcp, "hs_requirement", json::object());
+    CHECK(!view.error && view.says("swapping the operands is safe") && view.value["requirement"]["holder"] == "agent-m");
+    CHECK(tool_call(mcp, "hs_status", json::object()).value["work"]["id"] == "REQ-1");
+    CHECK(!tool_call(mcp, "hs_requirement_update", {{"action", "keep"}}).error);
+    CHECK(tool_call(mcp, "hs_requirement_update", {{"action", "check"}, {"check", 1}}).says("judged by its evaluator"));
+    CHECK(tool_call(mcp, "hs_requirement_update", {{"action", "run"}}).error);  // the evaluator's
+    auto built = tool_call(mcp, "hs_requirement_update",
+                           {{"action", "done"}, {"no_change", true},
+                            {"summary", "mul is one multiplication already: nothing faster to do"}});
+    CHECK(!built.error && built.value["done"] == "build" && built.value["requirement"]["next_work"] == "tests");
+    // Tests.
+    CHECK(tool_call(mcp, "hs_requirement_claim", {{"work", json::array({"evaluate"})}}).value["none"] == true);
+    CHECK(tool_call(mcp, "hs_requirement_claim", json::object()).value["work"] == "tests");
+    CHECK(tool_call(mcp, "hs_requirement_update", {{"action", "done"}}).says("while a check has none"));
+    auto named = tool_call(mcp, "hs_requirement_update",
+                           {{"action", "tests"}, {"check", 1}, {"tests", json::array({"test_mul"})}});
+    CHECK(!named.error && named.value["requirement"]["checks"][0]["tests"][0] == "tests/test_ops.py:test_mul");
+    CHECK(tool_call(mcp, "hs_requirement_update", {{"action", "done"}}).value["requirement"]["next_work"] == "evaluate");
+    // Evaluate.
+    auto ev = tool_call(mcp, "hs_requirement_claim", {{"work", json::array({"evaluate"})}});
+    CHECK(!ev.error && ev.value["work"] == "evaluate" && ev.says("EVALUATE"));
+    CHECK(tool_call(mcp, "hs_requirement_update", {{"action", "check"}, {"check", 1}}).says("not run by you"));
+    auto ran = tool_call(mcp, "hs_requirement_update", {{"action", "run"}});
+    CHECK(!ran.error && ran.value["results"][0]["status"] == "passed");
+    CHECK(tool_call(mcp, "hs_requirement_update", {{"action", "reject"}, {"to", "build"}}).error);  // without findings
+    CHECK(!tool_call(mcp, "hs_requirement_update", {{"action", "check"}, {"check", 1}}).error);
+    auto fin = tool_call(mcp, "hs_requirement_update", {{"action", "done"}, {"summary", "test_mul passes and shows it"}});
+    CHECK(!fin.error && fin.value["requirement"]["status"] == "implemented" && fin.value["requirement"]["evaluated_by"] == "agent-m");
+    auto none = tool_call(mcp, "hs_requirement_claim", json::object());
+    CHECK(!none.error && none.value["none"] == true);
+    auto all = tool_call(mcp, "hs_requirements", {{"all", true}});
+    CHECK(all.value["requirements"][0]["status"] == "implemented" && all.value["requirements"][0]["implemented_by"] == "agent-m");
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+
+#include "ops/program.h"
+
+// [tests.path."<folder>"], [build] and [run] are read from the settings.
+TEST(config_build_run_and_test_paths) {
+  Config c = Repo::parse_config(
+      "[tests]\ncpp = \"./all {tests}\"\n"
+      "[tests.path.\"tools/sim/\"]\ncpp_build = \"make sim\"\ncpp = \"./sim {tests}\"  # its own\ncpp_join = \":\"\n"
+      "[tests.path.\"tools\"]\ncpp = \"./tools {tests}\"\n"
+      "[build]\ncommand = \"make all\"\n"
+      "[run]\napp = \"../out/app --fast\"\ntool = \"../out/tool\"\n"
+      "[history]\nkeep = 7\n");
+  CHECK(c.test_command_cpp == "./all {tests}");
+  CHECK(c.cpp_suites.size() == 2);
+  if (c.cpp_suites.size() == 2) {
+    CHECK(c.cpp_suites[0].path == "tools/sim" && c.cpp_suites[0].build == "make sim");
+    CHECK(c.cpp_suites[0].command == "./sim {tests}" && c.cpp_suites[0].join == ":");
+    CHECK(c.cpp_suites[1].path == "tools" && c.cpp_suites[1].command == "./tools {tests}" && c.cpp_suites[1].build.empty());
+  }
+  CHECK(c.build_command == "make all");
+  CHECK(c.run_commands.size() == 2 && c.run_commands["app"] == "../out/app --fast" && c.run_commands["tool"] == "../out/tool");
+  CHECK(c.history_keep == 7);  // a section after them is still read
+  Config none = Repo::parse_config("[tests]\ncpp = \"x\"\n");
+  CHECK(none.cpp_suites.empty() && none.build_command.empty() && none.run_commands.empty());
+}
+
+// A folder with a [tests.path] of its own builds and runs its C/C++ tests with
+// its own commands. A failed build fails only that folder's tests. A folder
+// with none uses [tests], which is not set here, so its tests are not run.
+TEST(verify_cpp_tests_per_folder) {
+  if (run_command(fs::current_path(), "g++ --version").code != 0) {
+    std::cerr << "  (skipped: g++ not available)\n";
+    return;
+  }
+  fs::path dir = temp_dir("verifycppfolders");
+#ifdef _WIN32
+  std::string run = ".\\one_tests.exe {tests}";  // cmd may not search the current folder
+#else
+  std::string run = "./one_tests.exe {tests}";
+#endif
+  {
+    auto repo = Repo::init(dir, "t");
+    for (const char* folder : {"one", "two", "three"}) import_path(*repo, fs::path(HS_FIXTURES) / "cpp_tests", folder);
+    autolink_tests(*repo);
+    commit(*repo, "import");
+  }
+  std::string cfg = read_file(dir / ".hs" / "config.toml");
+  write_file(dir / ".hs" / "config.toml",
+             cfg + "\n[tests.path.\"one\"]\ncpp_build = \"g++ -std=c++17 -o one_tests.exe one/tests/test_math.cpp\"\ncpp = \"" +
+                 run + "\"\n[tests.path.\"two\"]\ncpp_build = \"g++ -std=c++17 -o two_tests.exe two/tests/no_such_file.cpp\"\ncpp = \"" +
+                 run + "\"\n");
+  auto repo = Repo::open(dir);
+  auto r = verify(*repo, true);
+  std::map<std::string, nlohmann::json> ran;
+  for (auto& t : r["tests_run"]) ran[t["test"].get<std::string>()] = t;
+  if (ran.size() != 6) std::cerr << r.dump(2) << "\n";
+  CHECK(r["status"] == "failed");
+  CHECK(ran.size() == 6);  // three of one, three of two, none of three
+  for (auto& [name, t] : ran) {
+    if (name.rfind("one/", 0) == 0) {
+      CHECK(t["status"] == "passed");
+    } else {
+      CHECK(name.rfind("two/", 0) == 0 && t["status"] == "failed");
+      CHECK(t.value("output", "").find("C++ build failed ([tests.path.\"two\"] cpp_build)") != std::string::npos);
+    }
+  }
+  int build_failures = 0;
+  bool other_build_failed = false;
+  for (auto& f : r["failures"]) {
+    if (f["name"] == "[tests.path.\"two\"] cpp_build") ++build_failures;
+    if (f["name"] == "[tests] cpp_build" || f["name"] == "[tests.path.\"one\"] cpp_build") other_build_failed = true;
+  }
+  CHECK(build_failures == 1 && !other_build_failed);
+  bool warned = false;
+  for (auto& w : r["warnings"])
+    warned = warned || (w["name"] == "three/tests/test_math.cpp" &&
+                        w["problem"].get<std::string>().find("no test command") != std::string::npos);
+  CHECK(warned);
+  fs::remove_all(dir);
+}
+
+// hs build writes the project into .hs/build/tree and runs the [build] command
+// there; hs run starts a [run] program in that tree with its arguments. The
+// same over MCP (hs_build, hs_run).
+TEST(build_and_run_programs) {
+  if (run_command(fs::current_path(), "g++ --version").code != 0) {
+    std::cerr << "  (skipped: g++ not available)\n";
+    return;
+  }
+  fs::path dir = temp_dir("buildrun"), src = temp_dir("buildrunsrc");
+  write_file(src / "app.cpp", "#include <cstdio>\n\nint main(int argc, char** argv) {\n"
+                              "  for (int i = 1; i < argc; ++i) std::printf(\"arg[%s]\\n\", argv[i]);\n"
+                              "  return argc - 1;\n}\n");
+#ifdef _WIN32
+  std::string app = "..\\app.exe";
+#else
+  std::string app = "../app.exe";
+#endif
+  {
+    auto repo = Repo::init(dir, "t");
+    import_path(*repo, src);
+    commit(*repo, "import");
+    bool refused = false;
+    try {
+      build_project(*repo);
+    } catch (std::exception&) {
+      refused = true;
+    }
+    CHECK(refused);  // no [build] command yet
+  }
+  std::string cfg = read_file(dir / ".hs" / "config.toml");
+  auto configure = [&](const std::string& build) {
+    write_file(dir / ".hs" / "config.toml",
+               cfg + "\n[build]\ncommand = \"" + build + "\"\n[run]\napp = \"" + app + "\"\n");
+    return Repo::open(dir);
+  };
+  {
+    auto repo = configure("g++ -std=c++17 -o ../app.exe app.cpp");
+    bool refused = false;
+    try {
+      run_named(*repo, "app", {});
+    } catch (std::exception&) {
+      refused = true;
+    }
+    CHECK(refused);  // nothing is built yet
+    auto built = build_project(*repo);
+    if (built["status"] != "passed") std::cerr << built.dump(2) << "\n";
+    CHECK(built["status"] == "passed" && built["exit_code"] == 0 && built["written"] == 1);
+    CHECK(fs::exists(build_tree(*repo) / "app.cpp") && fs::exists(dir / ".hs" / "build" / "app.exe"));
+    CHECK(build_project(*repo)["written"] == 0);  // nothing changed, so no file is written again
+    std::string seen;
+    auto ran = run_named(*repo, "app", {"two words", "x"}, [&](std::string_view s) { seen += s; });
+    CHECK(ran["status"] == "failed" && ran["exit_code"] == 2);  // the program returns how many arguments it got
+    CHECK(seen == "arg[two words]\narg[x]\n" && ran["output"] == seen);
+    CHECK(run_named(*repo, "app", {})["status"] == "passed");
+    refused = false;
+    try {
+      run_named(*repo, "nothere", {});
+    } catch (std::exception& e) {
+      refused = std::string(e.what()).find("it has: app") != std::string::npos;
+    }
+    CHECK(refused);  // the refusal names the programs there are
+    CHECK(run_programs(*repo).size() == 1 && run_programs(*repo)["app"] == app);
+
+    McpServer mcp(*repo);
+    auto listed = tool_call(mcp, "hs_run", nlohmann::json::object());
+    CHECK(!listed.error && listed.value["programs"]["app"] == app);
+    auto rebuilt = tool_call(mcp, "hs_build", nlohmann::json::object());
+    CHECK(!rebuilt.error && rebuilt.value["status"] == "passed");
+    auto over_mcp = tool_call(mcp, "hs_run", {{"name", "app"}, {"args", {"one"}}});
+    CHECK(!over_mcp.error && over_mcp.value["exit_code"] == 1 && over_mcp.value["output"] == "arg[one]\n");
+    auto unknown = tool_call(mcp, "hs_run", {{"name", "nothere"}});
+    CHECK(unknown.error && unknown.says("no program 'nothere'"));
+    std::string tools = mcp.handle({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/list"}})["result"].dump();
+    CHECK(tools.find("\"hs_build\"") != std::string::npos && tools.find("\"hs_run\"") != std::string::npos);
+  }
+  {
+    auto repo = configure("g++ -std=c++17 -o ../app.exe no_such_file.cpp");
+    auto failed = build_project(*repo);
+    CHECK(failed["status"] == "failed" && failed["exit_code"] != 0);
+    CHECK(failed["output"].get<std::string>().find("no_such_file") != std::string::npos);
+  }
+  fs::remove_all(dir);
+  fs::remove_all(src);
+}
+

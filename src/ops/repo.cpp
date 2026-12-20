@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "ops/index.h"
+#include "ops/reqs.h"
 
 #include "core/diagnostics.h"
 namespace hs {
@@ -56,9 +57,38 @@ python = "python -m pytest -q {tests}"   # how hs verify runs Python tests
 # cpp_join  = ":"   # default ":" if cpp mentions gtest, else ","
 # cpp_tests = ["test_*"]  # plain C/C++ test functions, including those beside production code
 impact_depth = 3  # verify also runs the tests of callers up to this many levels away (0 = off)
+# A folder with a C/C++ test build of its own (its tests use these, not the above):
+# [tests.path."tools/sim"]
+# cpp_build = "make -C tools/sim BUILD=../../../build-sim tests"
+# cpp       = "../build-sim/unit_tests {tests}"
+
+# hs build: generates the source tree in .hs/build/tree and runs this command there.
+# [build]
+# command = "cmake -S . -B ../out && cmake --build ../out"
+# hs run <name> [args...]: starts a program in that tree, as the last build left it.
+# [run]
+# app = "../out/app"
 
 [history]
 keep = 500        # lifecycle steps kept per branch for rollback (0 = keep all)
+
+[requirements]
+# What the project was asked to do, as entries its code is built from (hs req).
+# require: whether a change needs a requirement its agent holds open.
+#   off    requirements are recorded and tracked, and nothing is refused
+#   warn   a commit made without one says so
+#   block  no lock, save, move or commit without one, and a hub refuses a push
+#          that brings a commit not recorded under a requirement
+# With a hub, the hub's setting for the project is the one that counts.
+require = "off"
+claim_minutes = 30  # a claimed requirement is open again unless its agent keeps it open: every
+                    # lock, save, commit and note under it renews the claim
+# A requirement is three pieces of work, each handed out on its own: build it,
+# write the tests of its checks, and evaluate it (run those tests and judge
+# every check). evaluator: who may evaluate.
+#   other  an agent that neither built it nor wrote its tests
+#   any    whoever is given it (a project worked on by one agent)
+evaluator = "other"
 
 [review]
 # Every commit carries a review flag: unreviewed, AI reviewed, or human reviewed.
@@ -173,7 +203,27 @@ Config Repo::parse_config(const std::string& text) {
       } catch (...) {
       }
     };
+    if (starts_with(section, "tests.path.")) {
+      // [tests.path."<folder>"]: a C/C++ test build of its own for that folder.
+      std::string folder = unquote(section.substr(11));
+      while (!folder.empty() && folder.back() == '/') folder.pop_back();
+      if (folder.empty()) continue;
+      auto suite = std::find_if(config_.cpp_suites.begin(), config_.cpp_suites.end(),
+                                [&](const Config::CppSuite& c) { return c.path == folder; });
+      if (suite == config_.cpp_suites.end())
+        suite = config_.cpp_suites.insert(suite, Config::CppSuite{folder, "", "", ""});
+      std::string name = trim(line.substr(0, eq));
+      if (name == "cpp") suite->command = unquote(val);
+      else if (name == "cpp_build") suite->build = unquote(val);
+      else if (name == "cpp_join") suite->join = unquote(val);
+      continue;
+    }
+    if (section == "run") {  // [run]: name = "command", for "hs run <name>"
+      config_.run_commands[trim(line.substr(0, eq))] = unquote(val);
+      continue;
+    }
     if (key == "project.name") config_.project = unquote(val);
+    else if (key == "build.command") config_.build_command = unquote(val);
     else if (key == "user.author") config_.author = unquote(val);
     else if (key == "size.warn_lines") num(config_.warn_lines);
     else if (key == "size.max_lines") num(config_.max_lines);
@@ -184,6 +234,9 @@ Config Repo::parse_config(const std::string& text) {
     else if (key == "locks.retry_seconds") num(config_.lock_retry_seconds);
     else if (key == "tests.require") config_.tests_require = unquote(val);
     else if (key == "work.requests") config_.requests_on_commit = unquote(val);
+    else if (key == "requirements.require") config_.requirements_require = unquote(val);
+    else if (key == "requirements.claim_minutes") num(config_.requirements_claim_minutes);
+    else if (key == "requirements.evaluator") config_.requirements_evaluator = unquote(val);
     else if (key == "tests.python") config_.test_command_python = unquote(val);
     else if (key == "tests.gdscript") config_.test_command_gdscript = unquote(val);
     else if (key == "tests.cpp") config_.test_command_cpp = unquote(val);
@@ -298,6 +351,9 @@ Hash Repo::work_ns_hash() {
 }
 
 void Repo::set_work_ns(const Namespace& ns, const std::string& step, const std::string& message) {
+  // A change to the project is made for a requirement where the project says
+  // so (ops/reqs.h). Notes and context are kept beside the code and change none.
+  if (step != "note" && step != "context") require_requirement(*this, "to save this (" + step + ")");
   OperationLog audit(hs_dir()/"logs","store.update",{{"step",step},{"agent",agent()}});
   auto saved = work_rows_save(*this, ns.base.get(), ns, WorkSaveOptions{step, message, false});
   audit.annotate({{"changed",saved.changed},{"gen",saved.gen},{"files",saved.files.size()},{"plan_ms",saved.plan_ms},
