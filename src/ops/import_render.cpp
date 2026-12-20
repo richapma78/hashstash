@@ -103,7 +103,7 @@ std::vector<SizeWarning> size_warnings(const Repo& repo, const std::vector<FlatD
   return out;
 }
 
-ImportResult import_path(Repo& repo, const fs::path& src_in, const std::string& prefix_in) {
+ImportResult import_path(Repo& repo, const fs::path& src_in, const std::string& prefix_in, bool resplit) {
   ImportResult res;
   Store& s = repo.store();
   fs::path src = fs::absolute(src_in);
@@ -145,8 +145,8 @@ ImportResult import_path(Repo& repo, const fs::path& src_in, const std::string& 
   std::vector<std::string> imported;
   auto take = [&](const fs::path& file, const std::string& rel) {
     std::string bytes = read_file(file);
-    FileEntry e = store_file(s, prefix + rel, bytes);
     auto old = ns.files.find(prefix + rel);
+    FileEntry e = store_file_unless_same(s, prefix + rel, bytes, old == ns.files.end() ? nullptr : &old->second, resplit);
     if (old == ns.files.end() || old->second.kind != e.kind || old->second.hash != e.hash)
       res.changed_files.push_back(prefix + rel);
     ns.files[prefix + rel] = e;

@@ -361,8 +361,8 @@ int cmd_migrate(const Args& a) {
 }
 
 int cmd_import(Repo& repo, const Args& a) {
-  need(a, 2, "import <path> [--prefix dir]");
-  auto r = import_path(repo, a.pos[1], a.get("--prefix"));
+  need(a, 2, "import <path> [--prefix dir] [--resplit]");
+  auto r = import_path(repo, a.pos[1], a.get("--prefix"), a.has("--resplit"));
   int linked = autolink_tests(repo, &r.changed_files);
   auto missing = missing_tests(repo, repo.work_ns(), &r.changed_defs);
   if (g_json) {

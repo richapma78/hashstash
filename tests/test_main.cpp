@@ -30,6 +30,7 @@
 #include "ops/tests.h"
 #include "ops/verify.h"
 #include "ops/import_render.h"
+#include "ops/index.h"
 #include "ops/repo.h"
 #include "ops/review.h"
 #include "ops/scope.h"
@@ -647,6 +648,51 @@ TEST(pull_in_batches_survives_a_failing_hub) {
     commit(*b, "times seven");
     CHECK(render_def(b->store(), resolve_name(*b, "f7").hash) == "def f7(x):\n    return x * 7\n");
     set_lock_transport_override(nullptr);
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// A store made by an older splitter holds other blocks for the same text. Importing
+// that text again keeps them: nothing reads as changed. --resplit takes the new
+// split, and so does any change to the text.
+TEST(import_keeps_the_stored_split_of_unchanged_text) {
+  fs::path dir = temp_dir("resplit");
+  {
+    std::string text = "def f(x):\n    return x + 1\n\n\ndef g(x):\n    return x * 2\n";
+    write_file(dir / "src" / "m.py", text);
+    auto repo = Repo::init(dir / "p", "t");
+    import_path(*repo, dir / "src");
+    CHECK(flatten_file(repo->store(), repo->work_ns(), "m.py").size() == 2);
+    // As an older splitter might have stored it: the whole file as one block of text.
+    Namespace ns = repo->work_ns(), previous = ns;
+    Hash whole = put_file(repo->store(), FileTrail{"python", {Part{Part::Text, text, {}}}});
+    ns.files["m.py"] = FileEntry{"file", whole};
+    fix_lineage(repo->store(), ns, &previous);
+    repo->set_work_ns(ns, "import", "an older split");
+    commit(*repo, "older split");
+    CHECK(flatten_file(repo->store(), repo->work_ns(), "m.py").empty());
+
+    auto again = import_path(*repo, dir / "src");
+    CHECK(again.changed_files.empty() && again.changed_defs.empty());
+    CHECK(repo->work_ns().files.at("m.py").hash == whole);
+    CHECK(repo->work_ns_hash() == load_commit(repo->store(), *repo->store().ref("branch/main")).ns);
+
+    auto resplit = import_path(*repo, dir / "src", "", true);
+    CHECK(resplit.changed_files == std::vector<std::string>{"m.py"});
+    CHECK(flatten_file(repo->store(), repo->work_ns(), "m.py").size() == 2);
+    CHECK(render_entry(repo->store(), repo->work_ns().files.at("m.py")) == text);
+
+    // Back to the older split; then changed text is split anew.
+    ns = repo->work_ns();
+    previous = ns;
+    ns.files["m.py"] = FileEntry{"file", whole};
+    fix_lineage(repo->store(), ns, &previous);
+    repo->set_work_ns(ns, "import", "an older split");
+    write_file(dir / "src" / "m.py", text + "\n\ndef h(x):\n    return x\n");
+    auto changed = import_path(*repo, dir / "src");
+    CHECK(changed.changed_files == std::vector<std::string>{"m.py"});
+    CHECK(flatten_file(repo->store(), repo->work_ns(), "m.py").size() == 3);
   }
   std::error_code ec;
   fs::remove_all(dir, ec);

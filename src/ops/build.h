@@ -19,6 +19,14 @@ Hash build_def(Store& s, const Language& lang, std::string_view src, const Chunk
 // is valid UTF-8, otherwise kept as a raw blob.
 FileEntry store_file(Store& s, const std::string& path, const std::string& bytes);
 
+// store_file for a file the working state may already hold (current): when that
+// entry renders to exactly these bytes it is kept as it is. Unchanged text is
+// never a change, whichever version of a splitter made the stored entry (a
+// re-split would list definitions nobody touched, and credit them to whoever
+// imported). resplit: split it anew all the same.
+FileEntry store_file_unless_same(Store& s, const std::string& path, const std::string& bytes,
+                                 const FileEntry* current, bool resplit = false);
+
 // Recomputes a definition's norm/lines from its parts, stores and analyzes it.
 Hash finish_def(Store& s, const Language& lang, Def d);
 

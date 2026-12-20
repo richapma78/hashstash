@@ -42,7 +42,11 @@ void check_import_allowed(const Repo& repo, const std::string& path);
 // Skips VCS/build/cache folders, .gitignore / .hsignore patterns (relative to
 // the imported folder) and [import] ignore from the config (against the stored
 // path, prefix included). A single file that [import] ignore names is refused.
-ImportResult import_path(Repo& repo, const fs::path& src, const std::string& prefix = "");
+// A file whose text the working state already holds keeps its stored entry
+// (store_file_unless_same): re-importing an unchanged tree changes nothing.
+// resplit: split every file anew (after a splitter upgrade, to take its splits
+// for unchanged files too).
+ImportResult import_path(Repo& repo, const fs::path& src, const std::string& prefix = "", bool resplit = false);
 
 // Deletes whole files from the working namespace: each path is a file, or a folder
 // (every file under it). Their definitions, lineage and test links go with them.

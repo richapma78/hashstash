@@ -292,7 +292,7 @@ json put_blob_text(Repo& repo, const std::string& file, const std::string& key,
       if (old == ns.files.end() ? !base.empty() : old->second.hash != base)
         throw std::runtime_error("stored file changed; read its current hash before importing");
       acquire_lock(repo, "file:" + file, file);
-      FileEntry entry = store_file(s, file, bytes);
+      FileEntry entry = store_file_unless_same(s, file, bytes, old == ns.files.end() ? nullptr : &old->second);
       ns.files[file] = entry;
       fix_lineage(s, ns, &previous);
       repo.set_work_ns(ns, "import", reason);
@@ -389,7 +389,8 @@ json put_blob_text(Repo& repo, const std::string& file, const std::string& key,
         Namespace ns = repo.work_ns(), previous = ns;
         check_import_batch_bases(ns, decoded);
         for (const auto& [file, value] : decoded) {
-          FileEntry entry = store_file(s, file, value.second);
+          auto stored = ns.files.find(file);
+          FileEntry entry = store_file_unless_same(s, file, value.second, stored == ns.files.end() ? nullptr : &stored->second);
           ns.files[file] = entry;
           total += value.second.size();
           receipts.push_back({{"file", file}, {"kind", entry.kind}, {"hash", entry.hash},

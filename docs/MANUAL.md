@@ -122,6 +122,13 @@ A language adapter reads each source file and decides what its blocks are:
 Putting the blocks of a file back together in order gives exactly the file that was
 imported, byte for byte. That is checked for every file on import.
 
+A file whose text is already what the store holds for it keeps its stored blocks when
+it is imported again (also through the MCP import tools): re-importing an unchanged
+tree changes nothing, even when the splitter has changed since the store was made. A
+newer hashstash may split some code differently; its splits apply to a file once its
+text changes. `hs import <path> --resplit` splits every file anew, unchanged ones too,
+for a deliberate commit that takes a new splitter's blocks (the text stays the same).
+
 ### The working state is rows
 
 What has been changed but not yet committed is the **working state**. It is kept as

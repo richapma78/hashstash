@@ -11,7 +11,10 @@ Project
                                       the current format: the project starts again from its current
                                       state as a first commit (keeps a copy of the store as it was;
                                       the commits and history of before are not carried over)
-  hs import <path> [--prefix dir]     bring in existing code: split, index, graph
+  hs import <path> [--prefix dir] [--resplit]
+                                      bring in existing code: split, index, graph (an
+                                      unchanged file keeps its stored split; --resplit
+                                      splits it anew)
   hs render [--out dir] [--at ref] [--full]
                                       generate source files (default out: ./out); only files
                                       an update touched are regenerated (--full: all of them)

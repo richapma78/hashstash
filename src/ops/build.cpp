@@ -179,6 +179,18 @@ void analyze_file(Store& s, const Hash& file_hash, const FileTrail& f) {
   record_analysis(s, file_hash, lang->analyze(glue), nullptr);
 }
 
+FileEntry store_file_unless_same(Store& s, const std::string& path, const std::string& bytes,
+                                 const FileEntry* current, bool resplit) {
+  if (current && !resplit) {
+    try {
+      if (render_entry(s, *current) == bytes) return *current;
+    } catch (const std::exception&) {
+      // Not renderable here (content deleted on purpose): stored anew below.
+    }
+  }
+  return store_file(s, path, bytes);
+}
+
 FileEntry store_file(Store& s, const std::string& path, const std::string& bytes) {
   const Language* lang = language_for_path(path);
   if (!lang || !is_utf8(bytes)) return FileEntry{"blob", s.put("blob", bytes)};
