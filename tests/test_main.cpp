@@ -5823,6 +5823,7 @@ TEST(verify_cpp_tests_per_folder) {
     warned = warned || (w["name"] == "three/tests/test_math.cpp" &&
                         w["problem"].get<std::string>().find("no test command") != std::string::npos);
   CHECK(warned);
+  repo.reset();  // Windows does not remove a folder whose store is still open
   fs::remove_all(dir);
 }
 
