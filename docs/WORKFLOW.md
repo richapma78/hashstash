@@ -10,6 +10,11 @@ same time, so it also finds hubs whose discovery port is not 7420. With
 `--discovery-port <port>` it scans only that port; `--no-mdns` leaves mDNS out.
 `hs discover --json` returns their hostname,
 observed IP address, HTTP URL, project-list URL and per-project MCP URL template.
+A hub is listed once, however many of its addresses answered: a hub on a computer
+with several network adapters (Ethernet and Wi-Fi, a virtual machine switch, a VPN)
+answers on each. The URL shown is the one on the network this computer reaches the
+internet by, when the hub has one there; the hub's other addresses follow as
+`Also at:` (`other_urls` in the JSON).
 Discovery does not send credentials, select a server, clone anything or change
 an existing store's `origin`.
 
@@ -51,8 +56,9 @@ It is announced twice: as `_hashstash._tcp`, and as `_http._tcp` so that anythin
 listing web pages on the network lists it too. The name is `Hashstash hub on
 <computer>`, with `(port N)` added when the HTTP port is not 7420. The TXT record
 carries `path=/ui`, `api=/api/version`, `version`, `auth=token|none` (whether a token
-is needed; never the token), `discovery` (the UDP discovery port) and `name` (the
-advertised hostname).
+is needed; never the token), `discovery` (the UDP discovery port), `name` (the
+advertised hostname) and `id` (made anew each time the hub starts, and the same in
+its UDP discovery answers: by it `hs discover` knows one hub at all its addresses).
 
 mDNS reaches the local network only:
 

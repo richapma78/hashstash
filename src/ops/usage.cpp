@@ -163,7 +163,8 @@ Hub (hshub)
   hs discover [--wait-ms 1500] [--discovery-port 7420] [--no-mdns] [--json]
                                       find advertised hubs on the local network (no credentials sent):
                                       Hashstash discovery on UDP 7420 and multicast DNS; with
-                                      --discovery-port, only that port is scanned
+                                      --discovery-port, only that port is scanned. A hub is
+                                      listed once; its other addresses follow as "Also at"
   hs remote add <name> <url>          e.g. hs remote add origin http://localhost:7420/myproject
   hs clone <url> [dir]                copy a hub project
   hs push [remote] [branch]           send verified commits (and your locks) to the hub

@@ -150,11 +150,15 @@ def mdns_discovery(root, tcp, udp):
             print("SKIP: multicast DNS is not available on this machine")
             return
         found = announced(tcp)
+        # One hub, one row: a machine with several network adapters (a virtual switch,
+        # Ethernet and Wi-Fi) hears it on each, and its other addresses go in other_urls.
         assert len(found) == 1, found
         assert found[0]["hostname"] == "mdns-test", found
         assert found[0]["mdns_name"] == f"Hashstash hub on mdns-test (port {tcp})", found
-        with HTTP.open(found[0]["projects_url"], timeout=3) as reply:
-            assert json.load(reply)["projects"] == ["demo"]
+        assert found[0]["url"] not in found[0]["other_urls"], found
+        for url in [found[0]["url"], *found[0]["other_urls"]]:
+            with HTTP.open(url + "/api/projects", timeout=3) as reply:
+                assert json.load(reply)["projects"] == ["demo"]
     with server(root, tcp, udp, "--name", "mdns-test", "--no-mdns"):
         assert announced(tcp) == [], "--no-mdns must not announce"
     with server(root, tcp, udp, "--name", "mdns-test", env=dict(ENV, HS_HUB_NO_MDNS="1")):
@@ -172,6 +176,7 @@ def main():
             assert len(hubs) == 1, hubs
             hub = hubs[0]
             assert hub["hostname"] == "lan-test" and hub["port"] == tcp
+            assert isinstance(hub["other_urls"], list) and hub["url"] not in hub["other_urls"], hub
             assert hub["mcp_url_template"] == hub["url"] + "/mcp/{project}"
             with HTTP.open(hub["projects_url"], timeout=3) as reply:
                 assert json.load(reply)["projects"] == ["demo"]

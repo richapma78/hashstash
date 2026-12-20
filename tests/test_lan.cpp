@@ -1,5 +1,6 @@
 #include "hub/lan.h"
 #include "hub/mdns.h"
+#include <algorithm>
 #include <iostream>
 static int failed = 0;
 #define CHECK(expr) do { if (!(expr)) { ++failed; std::cerr << "Failed: " #expr "\n"; } } while (0)
@@ -135,10 +136,92 @@ static void mdns_protocol() {
   // A hostile hostname in a reply is refused.
   hs::MdnsHub bad{"bad name", 7420, 7420, false, "1"};
   CHECK(hs::mdns_parse_hubs(hs::mdns_reply(bad, mdns_query("_hashstash._tcp.local", 12), 5353, me, unicast)).empty());
+
+  // The hub's id travels in the TXT record, the same from each of its addresses;
+  // a hub with none, or with something that is not an id, gives "".
+  CHECK(hubs.size() == 1 && hubs[0]["id"] == "");
+  const std::string id = "0123456789abcdef0123456789abcdef";
+  hs::MdnsHub known{"Studio-PC", 7420, 7420, false, "0.2.1", id};
+  for (uint32_t address : {me, uint32_t{0x0a070203}}) {
+    hubs = hs::mdns_parse_hubs(hs::mdns_reply(known, mdns_query("_hashstash._tcp.local", 12), 5353, address, unicast));
+    CHECK(hubs.size() == 1 && hubs[0]["id"] == id);
+  }
+  CHECK(hs::mdns_announcement(known, me, false).find("id=" + id) != std::string::npos);
+  for (const char* not_an_id : {"0123", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdeg"}) {
+    hs::MdnsHub odd{"Studio-PC", 7420, 7420, false, "0.2.1", not_an_id};
+    hubs = hs::mdns_parse_hubs(hs::mdns_reply(odd, mdns_query("_hashstash._tcp.local", 12), 5353, me, unicast));
+    CHECK(hubs.size() == 1 && hubs[0]["id"] == "");
+  }
+  CHECK(hs::valid_hub_instance(id) && !hs::valid_hub_instance("") && !hs::valid_hub_instance(id + "0"));
+}
+
+// A hub on a machine with several network adapters answers from each address, and
+// over UDP discovery and mDNS both: it is one hub, listed once.
+static void a_hub_with_several_addresses_is_one_row() {
+  using json = nlohmann::json;
+  const std::string a = "id:" + std::string(32, 'a'), b = "id:" + std::string(32, 'b');
+  auto seen = [](const std::string& key, const std::string& address, int port, const std::string& mdns_name = "") {
+    json s = {{"key", key}, {"hostname", "studio"}, {"address", address}, {"port", port}, {"token_required", false}};
+    if (!mdns_name.empty()) s["mdns_name"] = mdns_name;
+    return s;
+  };
+  const hs::LanInterface lan{0xc0a8012c, 0xffffff00}, vm{0xac1d7001, 0xfffff000};  // 192.168.1.44/24, 172.29.112.1/20
+
+  // The machine's own hub: the LAN adapter, a virtual switch and loopback, both ways.
+  json sightings = json::array({seen(a, "127.0.0.1", 7420), seen(a, "172.29.112.1", 7420, "Hashstash hub on studio"),
+                                seen(a, "192.168.1.44", 7420, "Hashstash hub on studio"), seen(a, "192.168.1.44", 7420)});
+  auto hubs = hs::hubs_from_sightings(sightings, lan);
+  CHECK(hubs.size() == 1);
+  if (hubs.size() == 1) {
+    CHECK(hubs[0]["url"] == "http://192.168.1.44:7420" && hubs[0]["address"] == "192.168.1.44" && hubs[0]["port"] == 7420);
+    CHECK(hubs[0]["other_urls"] == json::array({"http://172.29.112.1:7420"}));  // loopback is not said beside real addresses
+    CHECK(hubs[0]["hostname"] == "studio" && hubs[0]["hostname_url"] == "http://studio:7420");
+    CHECK(hubs[0]["projects_url"] == "http://192.168.1.44:7420/api/projects");
+    CHECK(hubs[0]["mcp_url_template"] == "http://192.168.1.44:7420/mcp/{project}");
+    CHECK(hubs[0]["mdns_name"] == "Hashstash hub on studio" && hubs[0]["token_required"] == false);
+  }
+  // The network this machine prefers decides the address; with none it is the lowest. Order does not matter.
+  hubs = hs::hubs_from_sightings(sightings, vm);
+  CHECK(hubs.size() == 1 && hubs[0]["url"] == "http://172.29.112.1:7420" &&
+        hubs[0]["other_urls"] == json::array({"http://192.168.1.44:7420"}));
+  std::reverse(sightings.begin(), sightings.end());
+  CHECK(hs::hubs_from_sightings(sightings, lan) == hs::hubs_from_sightings(json::array({sightings[3], sightings[0], sightings[2], sightings[1]}), lan));
+  hubs = hs::hubs_from_sightings(sightings);
+  CHECK(hubs.size() == 1 && hubs[0]["url"] == "http://172.29.112.1:7420");
+
+  // Only loopback answered: that is the address.
+  hubs = hs::hubs_from_sightings(json::array({seen(a, "127.0.0.1", 7420), seen(a, "127.0.0.1", 7420)}), lan);
+  CHECK(hubs.size() == 1 && hubs[0]["url"] == "http://127.0.0.1:7420" && hubs[0]["other_urls"].empty());
+
+  // Two hubs stay two: other ids, or one machine's two hub processes on two ports.
+  hubs = hs::hubs_from_sightings(json::array({seen(a, "192.168.1.44", 7420), seen(b, "192.168.1.50", 7420),
+                                              seen(b, "192.168.1.44", 7421), seen(a, "192.168.1.44", 7421)}), lan);
+  CHECK(hubs.size() == 3);
+  // Two hubs of one name on two networks are two hubs: their ids differ.
+  hubs = hs::hubs_from_sightings(json::array({seen(a, "192.168.1.60", 7420, "Hashstash hub on studio"),
+                                              seen(b, "172.29.112.9", 7420, "Hashstash hub on studio")}), lan);
+  CHECK(hubs.size() == 2);
+
+  // An earlier hub gives no id over mDNS: known there by its announced name, and by
+  // an address it shares with the UDP answer, so it is still one row.
+  hubs = hs::hubs_from_sightings(json::array({seen("mdns:hashstash hub on studio", "172.29.112.1", 7420, "Hashstash hub on studio"),
+                                              seen("mdns:hashstash hub on studio", "192.168.1.44", 7420, "Hashstash hub on studio"),
+                                              seen(a, "192.168.1.44", 7420)}), lan);
+  CHECK(hubs.size() == 1 && hubs[0]["url"] == "http://192.168.1.44:7420" && hubs[0]["other_urls"].size() == 1);
+  // No key at all: only a shared address makes two sightings one hub.
+  hubs = hs::hubs_from_sightings(json::array({seen("", "192.168.1.44", 7420), seen("", "192.168.1.44", 7420), seen("", "192.168.1.45", 7420)}), lan);
+  CHECK(hubs.size() == 2);
+
+  // Untrusted input: rows without a usable address or port are left out, not thrown on.
+  hubs = hs::hubs_from_sightings(json::array({seen(a, "not an address", 7420), seen(a, "192.168.1.44", 0),
+                                              seen(a, "192.168.1.44", 70000), json::object()}), lan);
+  CHECK(hubs.empty());
+  CHECK(hs::hubs_from_sightings(json::array()).empty());
 }
 
 int main() {
   lan_subnet_policy(); lan_hostname_validation(); mdns_only_answers_the_local_network(); mdns_protocol();
+  a_hub_with_several_addresses_is_one_row();
   std::cout << "LAN policy tests: " << failed << " failures\n";
   return failed ? 1 : 0;
 }

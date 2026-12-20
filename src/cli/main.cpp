@@ -286,6 +286,9 @@ int cmd_discover(const Args& a) {
       << "\n    Projects: " << hub["projects_url"].get<std::string>()
       << "\n    Clone: hs clone " << hub["url"].get<std::string>() << "/<project>"
       << "\n    MCP: " << hub["mcp_url_template"].get<std::string>() << "\n";
+    // The same hub at its other addresses (a machine on several networks answers on each).
+    for (const auto& other : hub.value("other_urls", nlohmann::json::array()))
+      std::cout << "    Also at: " << other.get<std::string>() << "\n";
   }
   std::cout << "Choose a hub by URL. Remote hubs also work with an explicit URL; discovery never changes your origin.\n";
   return 0;

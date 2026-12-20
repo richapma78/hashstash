@@ -19,6 +19,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -71,6 +72,26 @@ bool parse_ip(const std::string& text, uint32_t& out) {
   out = ntohl(addr.s_addr); return true;
 }
 bool loopback(uint32_t address) { return (address >> 24) == 127; }
+// The interface this machine reaches the rest of the world by, or {0, 0}. Nothing
+// is sent: connecting a UDP socket only makes the system choose the route.
+LanInterface default_route_interface(const std::vector<LanInterface>& interfaces) {
+  try {
+    UdpSocket probe;
+    auto elsewhere = endpoint(0xC0000201, 9);  // 192.0.2.1, an address kept for documentation
+    if (connect(probe.value, reinterpret_cast<sockaddr*>(&elsewhere), sizeof(elsewhere)) != 0) return {0, 0};
+    sockaddr_in local{};
+#ifdef _WIN32
+    int size = sizeof(local);
+#else
+    socklen_t size = sizeof(local);
+#endif
+    if (getsockname(probe.value, reinterpret_cast<sockaddr*>(&local), &size) != 0) return {0, 0};
+    uint32_t address = ntohl(local.sin_addr.s_addr);
+    for (const auto& i : interfaces)
+      if (i.address == address && !loopback(address)) return i;
+  } catch (const std::exception&) { /* no preference */ }
+  return {0, 0};
+}
 }
 
 std::vector<LanInterface> lan_interfaces() {
@@ -156,9 +177,11 @@ struct LanAdvertisement::Impl {
   std::atomic<bool> running{true};
   std::thread thread;
   Impl(const std::string& hostname, int http_port, int discovery_port,
-       const std::string& bind_host, bool token_required) {
+       const std::string& bind_host, bool token_required, std::string instance) {
     check_port(http_port); check_port(discovery_port);
     if (!valid_lan_hostname(hostname)) throw std::runtime_error("invalid advertised hostname (--name)");
+    if (instance.empty()) instance = new_uuid();
+    if (!valid_hub_instance(instance)) throw std::runtime_error("invalid hub instance id");
     // Deliberately exclusive: one advertiser per discovery port on a machine.
 #ifdef _WIN32
     BOOL exclusive = TRUE;
@@ -179,7 +202,7 @@ struct LanAdvertisement::Impl {
         allowed.insert(ntohl(reinterpret_cast<sockaddr_in*>(a->ai_addr)->sin_addr.s_addr));
       freeaddrinfo(addresses);
     }
-    thread = std::thread([this, hostname, http_port, token_required, allowed, instance = new_uuid()] {
+    thread = std::thread([this, hostname, http_port, token_required, allowed, instance] {
       std::map<uint32_t, std::chrono::steady_clock::time_point> recent;
       while (running) {
         if (!readable(socket.value, 100)) continue;
@@ -218,9 +241,70 @@ struct LanAdvertisement::Impl {
   ~Impl() { running = false; if (thread.joinable()) thread.join(); }
 };
 LanAdvertisement::LanAdvertisement(const std::string& hostname, int http_port, int discovery_port,
-                                   const std::string& bind_host, bool token_required)
-    : impl_(std::make_unique<Impl>(hostname, http_port, discovery_port, bind_host, token_required)) {}
+                                   const std::string& bind_host, bool token_required, const std::string& instance)
+    : impl_(std::make_unique<Impl>(hostname, http_port, discovery_port, bind_host, token_required, instance)) {}
 LanAdvertisement::~LanAdvertisement() = default;
+
+bool valid_hub_instance(const std::string& instance) {
+  return instance.size() == 32 && instance.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+nlohmann::json hubs_from_sightings(const nlohmann::json& sightings, LanInterface preferred) {
+  struct Seen { uint32_t address; int port; const json* row; };
+  std::vector<Seen> seen;
+  for (const auto& s : sightings) {
+    uint32_t address = 0; int port = s.value("port", 0);
+    if (parse_ip(s.value("address", ""), address) && port >= 1 && port <= 65535) seen.push_back({address, port, &s});
+  }
+  // Sightings that share a name for the hub, or an address, are of one hub.
+  std::vector<size_t> group(seen.size());
+  std::iota(group.begin(), group.end(), size_t{0});
+  auto root = [&](size_t n) { while (group[n] != n) n = group[n] = group[group[n]]; return n; };
+  std::map<std::string, size_t> first;
+  for (size_t n = 0; n < seen.size(); ++n) {
+    std::string port = ":" + std::to_string(seen[n].port), key = seen[n].row->value("key", "");
+    for (const auto& tag : {key.empty() ? std::string() : "key " + key + port, "at " + ip_string(seen[n].address) + port}) {
+      if (tag.empty()) continue;
+      auto known = first.emplace(tag, n);
+      if (!known.second) group[root(n)] = root(known.first->second);
+    }
+  }
+  std::map<size_t, std::vector<size_t>> members;
+  for (size_t n = 0; n < seen.size(); ++n) members[root(n)].push_back(n);
+  json hubs = json::array();
+  for (const auto& [unused, of_hub] : members) {
+    (void)unused;
+    std::set<uint32_t> addresses;
+    for (auto n : of_hub) addresses.insert(seen[n].address);
+    // This machine's own hub also answers on loopback: said only when nothing else is.
+    if (std::any_of(addresses.begin(), addresses.end(), [](uint32_t a) { return !loopback(a); }))
+      for (auto it = addresses.begin(); it != addresses.end();) it = loopback(*it) ? addresses.erase(it) : std::next(it);
+    uint32_t chosen = *addresses.begin();
+    if (preferred.address && preferred.mask)
+      for (auto a : addresses)
+        if ((a & preferred.mask) == (preferred.address & preferred.mask)) { chosen = a; break; }
+    const json* row = nullptr; std::string mdns_name;
+    for (auto n : of_hub) {
+      if (seen[n].address == chosen && !row) row = seen[n].row;
+      if (mdns_name.empty() || seen[n].address == chosen) {
+        auto name = seen[n].row->value("mdns_name", "");
+        if (!name.empty()) mdns_name = name;
+      }
+    }
+    int port = seen[of_hub.front()].port;
+    auto url_of = [&](uint32_t a) { return "http://" + ip_string(a) + ":" + std::to_string(port); };
+    std::string name = row->value("hostname", ""), url = url_of(chosen);
+    json hub = {{"hostname", name}, {"address", ip_string(chosen)}, {"port", port},
+      {"url", url}, {"hostname_url", "http://" + name + ":" + std::to_string(port)},
+      {"projects_url", url + "/api/projects"}, {"mcp_url_template", url + "/mcp/{project}"},
+      {"token_required", row->value("token_required", false)}, {"other_urls", json::array()}};
+    for (auto a : addresses) if (a != chosen) hub["other_urls"].push_back(url_of(a));
+    if (!mdns_name.empty()) hub["mdns_name"] = mdns_name;
+    hubs.push_back(std::move(hub));
+  }
+  std::sort(hubs.begin(), hubs.end(), [](const auto& a, const auto& b) { return a["url"] < b["url"]; });
+  return hubs;
+}
 
 nlohmann::json discover_hubs(int wait_ms, int port, bool mdns) {
   check_port(port);
@@ -244,7 +328,8 @@ nlohmann::json discover_hubs(int wait_ms, int port, bool mdns) {
     if (!loopback(i.address) && i.mask && i.mask != UINT32_MAX) targets.insert(i.address | ~i.mask);
   std::string nonce = new_uuid(); nonce.erase(std::remove(nonce.begin(), nonce.end(), '-'), nonce.end());
   auto query = json{{"service", "hashstash-discover"}, {"version", 1}, {"nonce", nonce}}.dump();
-  json hubs = json::array(); std::map<std::string, size_t> seen;
+  // Every address a hub answers from is noted; hubs_from_sightings makes one row per hub.
+  json sightings = json::array(); std::set<std::string> seen;
   auto started = std::chrono::steady_clock::now(), next_send = started;
   while (std::chrono::steady_clock::now() - started < std::chrono::milliseconds(wait_ms)) {
     auto now = std::chrono::steady_clock::now();
@@ -272,26 +357,14 @@ nlohmann::json discover_hubs(int wait_ms, int port, bool mdns) {
       auto name = reply.value("hostname", ""); int http_port = reply.value("port", 0);
       if (!valid_lan_hostname(name) || http_port < 1 || http_port > 65535) continue;
       auto instance = reply.value("instance", "");
-      if (instance.size() != 32 || instance.find_first_not_of("0123456789abcdef") != std::string::npos) continue;
-      auto url = "http://" + address + ":" + std::to_string(http_port);
-      auto key = instance + ":" + std::to_string(http_port);
-      auto previous = seen.find(key);
-      if (previous != seen.end() && (hubs[previous->second]["address"] != "127.0.0.1" || loopback(ntohl(sender.sin_addr.s_addr)))) continue;
-      json hub = {{"hostname", name}, {"address", address}, {"port", http_port},
-        {"url", url}, {"hostname_url", "http://" + name + ":" + std::to_string(http_port)},
-        {"projects_url", url + "/api/projects"}, {"mcp_url_template", url + "/mcp/{project}"},
-        {"token_required", reply.value("token_required", false)}};
-      if (previous != seen.end()) hubs[previous->second] = std::move(hub);
-      else { seen[key] = hubs.size(); hubs.push_back(std::move(hub)); }
+      if (!valid_hub_instance(instance)) continue;
+      if (!seen.insert(instance + " " + address + ":" + std::to_string(http_port)).second) continue;
+      sightings.push_back({{"key", "id:" + instance}, {"hostname", name}, {"address", address}, {"port", http_port},
+        {"token_required", reply.value("token_required", false)}});
     } catch (const std::exception&) { /* Discovery is untrusted input. */ }
   }
   if (announced.valid())
-    for (auto& hub : announced.get()) {
-      auto same = std::find_if(hubs.begin(), hubs.end(), [&](const json& h) { return h["url"] == hub["url"]; });
-      if (same == hubs.end()) hubs.push_back(std::move(hub));
-      else (*same)["mdns_name"] = hub["mdns_name"];
-    }
-  std::sort(hubs.begin(), hubs.end(), [](const auto& a, const auto& b) { return a["url"] < b["url"]; });
-  return hubs;
+    for (auto& sighting : announced.get()) sightings.push_back(std::move(sighting));
+  return hubs_from_sightings(sightings, default_route_interface(interfaces));
 }
 }  // namespace hs

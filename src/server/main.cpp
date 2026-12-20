@@ -455,6 +455,9 @@ int serve(const std::map<std::string, std::string>& o) {
   // Do not advertise an HTTP listener until its bind has succeeded.
   if (!srv.bind_to_port(host, port)) throw std::runtime_error("cannot listen on " + host + ":" + std::to_string(port));
   std::unique_ptr<LanAdvertisement> advertisement;
+  // One id for this hub process in both announcements: a client that hears the hub
+  // at several of its addresses, or both ways, lists it once.
+  const std::string instance = new_uuid();
   // Best effort: a machine whose 5353 cannot be shared still serves and still answers hs discover.
   // Started before any other thread, so that a stop signal says goodbye first.
   std::shared_ptr<MdnsAdvertisement> mdns;
@@ -462,14 +465,14 @@ int serve(const std::map<std::string, std::string>& o) {
   if (announce) {
     try {
       mdns = std::make_shared<MdnsAdvertisement>(
-          MdnsHub{hostname, port, advertise ? discovery_port : 0, !token.empty(), build_info().version}, host);
+          MdnsHub{hostname, port, advertise ? discovery_port : 0, !token.empty(), build_info().version, instance}, host);
       mdns_goodbye_on_exit_signal(mdns);
       mdns_status = "\"" + mdns_instance_name({hostname, port}) + "\" as _hashstash._tcp and _http._tcp" + mdns_firewall;
     } catch (const std::exception& e) {
       mdns_status = std::string("not available (") + e.what() + ")";
     }
   }
-  if (advertise) advertisement = std::make_unique<LanAdvertisement>(hostname, port, discovery_port, host, !token.empty());
+  if (advertise) advertisement = std::make_unique<LanAdvertisement>(hostname, port, discovery_port, host, !token.empty(), instance);
 
   // Background work runs off the request path, each kind on its own thread and
   // outside any request's lock: a long publish delays neither webhooks nor

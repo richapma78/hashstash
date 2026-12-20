@@ -118,6 +118,7 @@ std::vector<std::string> txt_items(const MdnsHub& hub) {
                                  std::string("auth=") + (hub.token_required ? "token" : "none")};
   if (hub.discovery_port) items.push_back("discovery=" + std::to_string(hub.discovery_port));
   if (hub.hostname.size() <= 250) items.push_back("name=" + hub.hostname);
+  if (valid_hub_instance(hub.id)) items.push_back("id=" + hub.id);
   items.erase(std::remove_if(items.begin(), items.end(), [](const std::string& i) { return i.size() > 255; }), items.end());
   return items;
 }
@@ -395,7 +396,8 @@ json mdns_parse_hubs(const std::string& packet) {
     hubs.push_back({{"instance", name[0]}, {"hostname", hostname}, {"port", s.port},
                     {"discovery_port", discovery >= 1 && discovery <= 65535 ? discovery : 0},
                     {"token_required", s.txt.count("auth") && s.txt.at("auth") == "token"},
-                    {"version", s.txt.count("version") ? s.txt.at("version") : ""}});
+                    {"version", s.txt.count("version") ? s.txt.at("version") : ""},
+                    {"id", s.txt.count("id") && valid_hub_instance(s.txt.at("id")) ? s.txt.at("id") : ""}});
   }
   return hubs;
 }
@@ -549,7 +551,7 @@ json mdns_browse_hubs(int wait_ms) {
     auto query = mdns_browse_query(0);
     for (const auto& i : interfaces) { socket.multicast_from(i.address); socket.send(query, kGroup, kMdnsPort); }
   };
-  json hubs = json::array(); std::set<std::string> seen;
+  json sightings = json::array(); std::set<std::string> seen;
   auto started = Clock::now(), second_ask = started + std::chrono::milliseconds(wait_ms / 3);
   bool asked_twice = false;
   ask();
@@ -563,17 +565,20 @@ json mdns_browse_hubs(int wait_ms) {
     if (!lan_peer(address, interfaces) && !loopback(from)) continue;
     for (const auto& found : mdns_parse_hubs(packet)) {
       int port = found["port"];
-      std::string url = "http://" + address + ":" + std::to_string(port);
-      if (!seen.insert(url).second) continue;
-      std::string name = found["hostname"];
-      hubs.push_back({{"hostname", name}, {"address", address}, {"port", port}, {"url", url},
-                      {"hostname_url", "http://" + name + ":" + std::to_string(port)},
-                      {"projects_url", url + "/api/projects"}, {"mcp_url_template", url + "/mcp/{project}"},
-                      {"token_required", found["token_required"]}, {"mdns_name", found["instance"]}});
+      // A hub with several addresses answers from each: the same hub, known by its id.
+      // One that gives no id (an earlier hub) is known by the name it announces.
+      std::string id = found["id"], instance = found["instance"];
+      std::string key = "id:" + id;
+      if (id.empty()) {
+        key = "mdns:" + instance;
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
+      }
+      if (!seen.insert(key + " " + address + ":" + std::to_string(port)).second) continue;
+      sightings.push_back({{"key", key}, {"hostname", found["hostname"]}, {"address", address}, {"port", port},
+                           {"token_required", found["token_required"]}, {"mdns_name", instance}});
     }
   }
-  std::sort(hubs.begin(), hubs.end(), [](const json& a, const json& b) { return a["url"] < b["url"]; });
-  return hubs;
+  return sightings;
 }
 
 }  // namespace hs

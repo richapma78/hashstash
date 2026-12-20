@@ -30,6 +30,9 @@ struct MdnsHub {
   int discovery_port = 7420;    // the Hashstash UDP discovery port; 0 when that is off
   bool token_required = false;  // said in the TXT record; the token itself never is
   std::string version;
+  // This hub process's id, the one its UDP discovery answers with (LanAdvertisement):
+  // by it a client knows the hub again at each of its addresses. "" says none.
+  std::string id;
 };
 
 // "Hashstash hub on <label>", with " (port N)" when the HTTP port is not 7420.
@@ -49,7 +52,8 @@ std::string mdns_reply(const MdnsHub& hub, const std::string& packet, int from_p
 std::string mdns_announcement(const MdnsHub& hub, uint32_t address, bool goodbye);
 // A one-shot query for _hashstash._tcp.local, sent from an ephemeral port.
 std::string mdns_browse_query(uint16_t id);
-// The hubs a reply describes: [{instance, hostname, port, discovery_port, token_required, version}].
+// The hubs a reply describes: [{instance, hostname, port, discovery_port, token_required, version, id}]
+// (id: "" when the hub gives none, or not a valid one).
 // Malformed or unrelated packets give an empty array.
 nlohmann::json mdns_parse_hubs(const std::string& packet);
 
@@ -80,7 +84,10 @@ class MdnsAdvertisement {
 void mdns_goodbye_on_exit_signal(std::shared_ptr<MdnsAdvertisement> mdns);
 
 // Asks the directly connected IPv4 subnets for Hashstash hubs over mDNS and returns
-// them in the shape of discover_hubs (hub/lan.h). No HTTP request is made.
+// what answered as sightings for hubs_from_sightings (hub/lan.h): one for each
+// address a hub answered from (a hub answers on every network it shares with this
+// machine), each with the hub's key: its id, or for a hub that gives none the name
+// it is announced under. No HTTP request is made.
 nlohmann::json mdns_browse_hubs(int wait_ms);
 
 }  // namespace hs
