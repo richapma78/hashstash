@@ -44,6 +44,9 @@ struct Config {
   int requirements_claim_minutes = 30;
   std::string requirements_evaluator = "other";  // who may evaluate: other (not who built it or wrote its tests) | any
   std::vector<std::string> tests_exempt;   // short-name globs that need no tests
+  // What this machine has besides its operating system, by name ("private-data",
+  // "gpu"): tests flagged with a name run only where it is declared (ops/known.h).
+  std::vector<std::string> tests_environments;
   std::string test_command_python = "python -m pytest -q {tests}";
   // GDScript tests (GUT, gdUnit4): {file} = res:// path of the test script,
   // {tests} = the test function when run one at a time ("" for the whole file).

@@ -71,7 +71,7 @@ const std::vector<std::string> kValueOpts = {"--as", "--prefix", "--out", "--at"
                                              "--test-code", "--reason", "--resolves", "--wait", "--scope",
                                              "--hours", "--retest-in", "--for", "--lock", "--agent", "--project",
                                              "--wait-ms", "--discovery-port", "--path", "--confirm", "--hub", "--export", "--key",
-                                             "--prompt", "--prompt-file", "--author", "--requirements", "--fields", "--on",
+                                             "--prompt", "--prompt-file", "--author", "--requirements", "--fields", "--on", "--env",
                                              "--evidence", "--max-difficulty", "--min-difficulty", "--status", "--id", "--work", "--to"};
 
 Args parse(int argc, char** argv) {
@@ -840,22 +840,34 @@ int cmd_verify(Repo& repo, const Args& a) {
     if ((!passed && !is_known) || a.has("-v"))
       std::cout << (passed ? "  pass  " : is_known ? "  known " : "  FAIL  ") << t["test"].get<std::string>() << "\n";
   }
+  // Tests not performed because they are for another environment: each is named, with why.
+  json elsewhere = r.value("other_environments", json::array());
+  for (size_t i = 0; i < elsewhere.size(); ++i) {
+    if (i == 20 && !a.has("-v")) {
+      std::cout << "  ...and " << elsewhere.size() - i << " more not performed here (hs verify -v names them all; hs tests env)\n";
+      break;
+    }
+    std::cout << "  not run  " << elsewhere[i].value("name", "") << "  (" << elsewhere[i].value("why", "") << ")\n";
+  }
   for (auto& w : r["warnings"]) std::cout << "  warning: " << w["name"].get<std::string>() << ": " << w["problem"].get<std::string>() << "\n";
   for (auto& f : r["failures"]) std::cout << "  failure: " << f["name"].get<std::string>() << ": " << f["problem"].get<std::string>() << "\n";
   size_t n = r["tests_run"].size();
   std::cout << "Verification " << r["status"].get<std::string>() << " (" << n << (n == 1 ? " test" : " tests") << " run"
-            << (known ? ", " + std::to_string(known) + " known failure(s) not counted" : "") << ").\n";
+            << (known ? ", " + std::to_string(known) + " known failure(s) not counted" : "")
+            << (elsewhere.empty() ? "" : ", " + std::to_string(elsewhere.size()) + " not performed here: for other environments") << ").\n";
   if (test_failures)
     std::cout << "A test that fails because of your change is fixed; so is a missing package or a wrong [tests] command.\n"
-                 "One that cannot pass on this machine for another reason (it needs another operating system, or files\n"
-                 "kept out of the store) is recorded with that reason, and is then not counted:\n"
-                 "  hs tests known add <test|glob>... --reason \"...\" [--on " << host_platform() << "]\n"
-                 "  hs tests known add --failing --reason \"...\"     every test that failed in this run\n";
+                 "A test that is for another operating system, or needs what only some machines have, is flagged with\n"
+                 "the environments it should pass in; here it is then not run, and the result says so:\n"
+                 "  hs tests env set <test|glob>... --env windows          (or --failing [glob...] for those that failed)\n"
+                 "A test that should pass here and cannot yet is recorded with the reason, and is then not counted:\n"
+                 "  hs tests known add <test|glob>... --reason \"...\"     (or --failing [glob...])\n";
   return r["status"] == "passed" ? 0 : 1;
 }
 
 int cmd_tests_summary(Repo& repo, const Args& a);
 int cmd_tests_known(Repo& repo, const Args& a);
+int cmd_tests_env(Repo& repo, const Args& a);
 
 std::string first_line_of(const json& msg) {
   std::string m = msg.get<std::string>();
@@ -863,8 +875,9 @@ std::string first_line_of(const json& msg) {
 }
 
 int cmd_tests(Repo& repo, const Args& a) {
-  need(a, 2, "tests <name> | link | unlink | suggest | autolink | missing | summary | known");
+  need(a, 2, "tests <name> | link | unlink | suggest | autolink | missing | summary | env | known");
   if (a.pos[1] == "summary") return cmd_tests_summary(repo, a);
+  if (a.pos[1] == "env") return cmd_tests_env(repo, a);
   if (a.pos[1] == "known") return cmd_tests_known(repo, a);
   const std::string& sub = a.pos[1];
   auto names = [&](size_t from) { return std::vector<std::string>(a.pos.begin() + from, a.pos.end()); };
@@ -1836,6 +1849,56 @@ int cmd_ui(Repo& repo, const Args& a) {
   if (!a.has("--no-open")) spawn_detached({"xdg-open", url});
 #endif
   if (!srv.listen("127.0.0.1", port)) throw std::runtime_error("cannot listen on port " + std::to_string(port) + " (--port to pick another)");
+  return 0;
+}
+
+// hs tests env: the environments tests are flagged to pass in (ops/known.h).
+int cmd_tests_env(Repo& repo, const Args& a) {
+  std::string sub = a.pos.size() > 2 ? a.pos[2] : "list";
+  std::vector<std::string> names(a.pos.begin() + std::min<size_t>(a.pos.size(), 3), a.pos.end());
+  auto machine_of = [](const json& j) {
+    std::string out;
+    for (auto& m : j["machine"]) out += (out.empty() ? "" : ", ") + m.get<std::string>();
+    return out;
+  };
+  auto print_rule = [&](const json& r) {
+    std::cout << "  " << r.value("test", "") << "  for " << r.value("env", "") << "  (" << r.value("tests", 0LL) << " test(s))";
+    if (!r.value("reason", "").empty()) std::cout << "\n      " << r.value("reason", "");
+    std::cout << "  [" << r.value("by", "") << ", " << r.value("since", "") << "]\n";
+  };
+  if (sub == "list") {
+    json j = env_list(repo);
+    if (g_json) return out_json(j), 0;
+    std::cout << "This machine: " << machine_of(j) << ".\n";
+    if (j["rules"].empty()) {
+      std::cout << "No test is flagged for an environment: every test must pass on every machine.\n";
+      return 0;
+    }
+    std::cout << j["rules"].size() << " rule(s) in " << j["file"].get<std::string>() << "; tests with no flag must pass everywhere:\n";
+    for (auto& r : j["rules"]) {
+      print_rule(r);
+      std::cout << (r.value("here", true) ? "      runs here and must pass\n" : "      not run here: " + r.value("why_not", "") + "\n");
+    }
+    std::cout << j["not_run_here"].get<long long>() << " test(s) are not run on this machine.\n";
+    return 0;
+  }
+  json j;
+  if (sub == "set") j = env_set(repo, names, a.get("--env", ""), a.get("--reason", a.get("-m", "")), a.has("--failing"));
+  else if (sub == "clear") j = env_clear(repo, names);
+  else
+    throw std::runtime_error("usage: hs tests env [list] | set <test|glob>... --env macos,windows,linux,<name> [--reason \"...\"] | "
+                             "set --failing [glob...] --env ... | clear <rule>...");
+  if (g_json) return out_json(j), 0;
+  if (j.contains("added")) {
+    std::cout << j["added"].size() << " rule(s): " << j["tests"].get<int>() << " test(s) flagged for " << j["env"].get<std::string>()
+              << " (this machine: " << machine_of(j) << ").\n";
+    for (auto& r : j["added"]) print_rule(r);
+    std::cout << j.value("effect", "") << "\n";
+  }
+  for (auto& r : j.value("removed", json::array())) std::cout << "Flag taken off: " << r.value("test", "") << " (must pass everywhere again)\n";
+  if (j.contains("verification") && j["verification"] != "passed")
+    for (auto& f : j["failures"]) std::cout << "  failure: " << f.value("name", "") << ": " << f.value("problem", "") << "\n";
+  std::cout << j.value("next", "") << "\n";
   return 0;
 }
 

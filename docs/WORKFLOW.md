@@ -156,10 +156,11 @@ hs push
 
 1. **Run the tests with the project's own Python** (or build): `[tests] python = "/abs/path/.venv/bin/python -m pytest -q {tests}"`. The default, `python -m pytest`, is whatever `python` the shell finds; *No module named pytest* for every test means it is the wrong one.
 2. **Install what is missing** where the tests run, as the project's own setup says.
-3. **Record what cannot pass on this machine, with the reason**: tests for another operating system, tests that read files kept out of the store (private data, anything under `[import] ignore`), tests that need a service that is elsewhere. `hs tests known add --failing --reason "..."` records every test that failed in the run just made; `hs tests known add <test|glob> --reason "..." --on macos` records some, for one platform. The run already made then counts with the new rules, so nothing runs twice.
-4. `hs commit`, `hs push`.
+3. **Flag the tests that are not for this machine** with the environments they should pass in: tests for another operating system (`hs tests env set "<glob>" --env windows`), and tests that need what only some machines have, such as files kept out of the store (`--env private-data`; a machine that has them declares `[tests] environments = ["private-data"]` in its `.hs/config.toml`). `--failing "<glob>"` flags the tests that failed in the run just made. Here they are then not performed, and every `hs verify` names them and says why; they run, and must pass, on a machine they are for.
+4. **Record what should pass here and cannot yet**, with the reason: `hs tests known add --failing "<glob>" --reason "..."`. Not a test your change broke.
+5. `hs commit`, `hs push`. The run already made counts with the new rules, so nothing runs twice.
 
-Do them in that order: once the first two are right, what still fails is what step 3 is for. The rules are stored with the project (`hs-known-failures.txt`), so the next machine, which may be able to run those tests, sees them, runs the tests, and is told which rules it can take off (`hs tests known remove --passing`). See *Tests known to fail* in the [manual](MANUAL.md).
+Do them in that order: once the first two are right, what still fails is what the rules are for. They are stored with the project (`hs-test-environments.txt`, `hs-known-failures.txt`), so every machine reads the same ones. On the machine the other tests are for, `hs verify --all` runs every test that is for it. See *Tests and the environments they pass in* and *Tests known to fail* in the [manual](MANUAL.md).
 
 A large suite takes as long in `hs verify` as it does on its own; run it where a long command is not cut off (in the background, or from a terminal).
 

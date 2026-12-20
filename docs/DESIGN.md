@@ -266,10 +266,29 @@ path and `{tests}` one test, or empty for the whole file; for C and C++, see bel
 and records the result against the namespace hash. Commits are local; **a push only accepts verified
 commits.**
 
+* **Environments** (`ops/known.h`). A test can be flagged with the environments it
+  should pass in, in one stored text file, `hs-test-environments.txt`: a JSON object
+  per line, `{test, env, reason, by, since}`, `test` a qualified name or a glob,
+  `env` a comma list of operating systems (`macos`, `windows`, `linux`) and other
+  names. A machine's environment is its operating system (`host_platform`) plus
+  the names in its `[tests] environments` (and `HS_TEST_ENV`); naming another
+  system there is an error. A flagged test is for a machine that runs one of the
+  systems it names (any, if none) and has every other name; the most specific
+  matching rule is a test's flag (its own name, else the longest glob). Verify
+  takes the tests that are not for this machine out of the run, drops their older
+  results here, and lists each in the report's `other_environments` (`name`, `env`,
+  `why`) beside `environment`, the machine's own; a test run by name (`run_tests`)
+  gets the status `skipped`. Nothing else is left out: an unflagged test, or one
+  whose flag includes this machine, runs and must pass. A file that cannot be
+  parsed is a failure and leaves nothing out. Like the known failures it is an
+  ordinary blob, and `carry_verification` judges an earlier run by changed flags,
+  unless a test that run left out is for this machine now: then there is no result
+  for it and only a run will do. The verification a push carries therefore says
+  what the pushing machine could not perform; nothing yet makes another machine
+  run those tests except `hs verify --all` there.
 * **Known failures** (`ops/known.h`). A project that arrives with its tests written
-  is all new before its first push, so its whole suite runs, and some of it cannot
-  pass where the project is worked on (another operating system, files kept out of
-  the store). The project says which and why in one stored text file,
+  is all new before its first push, so its whole suite runs, and some of what is for this machine may not pass on it
+  yet. The project says which and why in one stored text file,
   `hs-known-failures.txt`: a JSON object per line, `{test, on, reason, by, since}`,
   where `test` is a qualified name or a glob and `on` is empty (everywhere) or a
   list of `macos`, `windows`, `linux`. It is an ordinary blob, so locks, commits,

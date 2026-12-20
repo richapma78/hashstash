@@ -315,6 +315,35 @@ void note_known(nlohmann::json& report, nlohmann::json& warnings, const nlohmann
   }
 }
 
+// What the report says about tests that are for other environments (ops/known.h): each one that was
+// not performed on this machine, and why.
+void note_elsewhere(nlohmann::json& report, nlohmann::json& warnings, const nlohmann::json& elsewhere,
+                    const std::set<std::string>& machine) {
+  report["environment"] = machine;
+  report.erase("other_environments");
+  if (elsewhere.empty()) return;
+  report["other_environments"] = elsewhere;
+  std::map<std::string, int> by_env;
+  for (auto& e : elsewhere) ++by_env[e.value("env", "")];
+  std::string counts, here;
+  for (auto& [env, n] : by_env) counts += (counts.empty() ? "" : "; ") + std::to_string(n) + " for " + env;
+  for (auto& m : machine) here += (here.empty() ? "" : ", ") + m;
+  warnings.push_back({{"name", kTestEnvironmentsFile},
+                      {"problem", std::to_string(elsewhere.size()) + " test(s) were not performed: they are for other "
+                                  "environments than this machine's (" + here + "): " + counts + ". They are still to be "
+                                  "run where they are for (hs tests env lists them)"}});
+}
+
+// A test not performed here has no result here: an older one, from before it was flagged, would
+// show in the summaries as this machine's.
+void forget_results(Repo& repo, const nlohmann::json& elsewhere) {
+  Stmt del(repo.store().db(), "DELETE FROM test_result WHERE test = ?");
+  for (auto& e : elsewhere) {
+    del.bind(1, e.value("name", "")).run();
+    del.reset();
+  }
+}
+
 // Keeps a verification as the result for a state, and does what a passing one does.
 void keep_verification(Repo& repo, const Hash& scope_work, const Hash& ns, nlohmann::json& report, const std::string& note = "") {
   std::string status = report["status"];
@@ -324,7 +353,10 @@ void keep_verification(Repo& repo, const Hash& scope_work, const Hash& ns, nlohm
   size_t known = report.value("known_failures", nlohmann::json::array()).size();
   repo.record("verify", scope_work, "", status + ": " + std::to_string(report["tests_run"].size()) + " tests, " +
                                             std::to_string(report["failures"].size()) + " failures" +
-                                            (known ? ", " + std::to_string(known) + " known failures not counted" : "") + note);
+                                            (known ? ", " + std::to_string(known) + " known failures not counted" : "") +
+                                            (report.contains("other_environments")
+                                                 ? ", " + std::to_string(report["other_environments"].size()) + " not performed here (for other environments)"
+                                                 : "") + note);
   if (status == "passed") {
     try {  // no hub: requests resolved on this branch are done now their tests passed
       if (int n = land_verified(repo)) report["requests_done"] = n;
@@ -350,26 +382,47 @@ nlohmann::json carry_verification(Repo& repo, const Hash& from) {
   // Only where nothing but the rules differs: the same code and the same tests gave these results.
   Namespace a = load_namespace(s, from), b = load_namespace(s, scope.ns);
   std::vector<KnownFailure> known = known_failures(s, b);
-  a.files.erase(kKnownFailuresFile), b.files.erase(kKnownFailuresFile);
+  std::vector<TestEnvironment> envs = test_environments(s, b);
+  const std::set<std::string> machine = machine_environments(repo.config());
+  for (const char* rules : {kKnownFailuresFile, kTestEnvironmentsFile}) a.files.erase(rules), b.files.erase(rules);
   if (hash_namespace(a) != hash_namespace(b)) return nullptr;
   nlohmann::json report = nlohmann::json::parse(old);
   if (!report.contains("tests_run")) return nullptr;
   const std::string platform = host_platform();
   nlohmann::json failures = nlohmann::json::array(), warnings = nlohmann::json::array(),
-                 known_failed = nlohmann::json::array(), fixed = nlohmann::json::array();
+                 known_failed = nlohmann::json::array(), fixed = nlohmann::json::array(),
+                 elsewhere = nlohmann::json::array(), ran = nlohmann::json::array();
+  // A test that run left out for its environment and that is for this machine now has no result
+  // to judge: that takes a run.
+  for (auto& e : report.value("other_environments", nlohmann::json::array())) {
+    const TestEnvironment* flag = environment_of(envs, e.value("name", ""));
+    if (!flag || flag->passes_in(machine)) return nullptr;
+    elsewhere.push_back({{"name", e.value("name", "")}, {"env", flag->env}, {"why", flag->why_not(machine)}});
+  }
   for (auto& f : report.value("failures", nlohmann::json::array()))
-    if (f.value("problem", "") != "test failed" && f.value("name", "") != kKnownFailuresFile) failures.push_back(f);
+    if (f.value("problem", "") != "test failed" && f.value("name", "") != kKnownFailuresFile &&
+        f.value("name", "") != kTestEnvironmentsFile)
+      failures.push_back(f);
   for (auto& t : report["tests_run"]) {
     std::string name = t.value("test", "");
+    // Run then, and not for this machine by the rules as they are now: its result here says nothing.
+    if (const TestEnvironment* flag = environment_of(envs, name); flag && !flag->passes_in(machine)) {
+      elsewhere.push_back({{"name", name}, {"env", flag->env}, {"why", flag->why_not(machine)}});
+      continue;
+    }
     bool failed = t.value("status", "") != "passed";
     const KnownFailure* k = known_failure_of(known, name, platform);
     t.erase("known");
     if (failed && k) t["known"] = k->reason, known_failed.push_back({{"name", name}, {"reason", k->reason}});
     else if (failed) failures.push_back({{"name", name}, {"problem", "test failed"}});
     else if (k) fixed.push_back(name);
+    ran.push_back(t);
   }
+  report["tests_run"] = ran;
+  forget_results(repo, elsewhere);
   for (auto& w : report.value("warnings", nlohmann::json::array()))
-    if (w.value("name", "") != kKnownFailuresFile) warnings.push_back(w);
+    if (w.value("name", "") != kKnownFailuresFile && w.value("name", "") != kTestEnvironmentsFile) warnings.push_back(w);
+  note_elsewhere(report, warnings, elsewhere, machine);
   note_known(report, warnings, known_failed, fixed);
   report["namespace"] = short_hash(scope.ns);
   report["carried_from"] = short_hash(from);
@@ -445,6 +498,18 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
   }
   const std::string platform = host_platform();
   nlohmann::json known_failed = nlohmann::json::array(), known_fixed = nlohmann::json::array();
+  // The environments tests are flagged for, and this machine's. A test for another environment is
+  // not performed here, and the report says so for each; one for this machine, or with no flag, runs.
+  std::vector<TestEnvironment> envs;
+  std::set<std::string> machine{platform};
+  try {
+    envs = test_environments(s, work);
+    machine = machine_environments(repo.config());
+  } catch (std::exception& e) {
+    failures.push_back({{"name", kTestEnvironmentsFile}, {"problem", e.what()}});
+    envs.clear();
+  }
+  nlohmann::json elsewhere = nlohmann::json::array();
 
   // Which definitions are under review.
   std::vector<IndexRow> targets;
@@ -539,6 +604,21 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
   report["impacted"] = impacted;
 
   nlohmann::json ran = nlohmann::json::array();
+  for (auto it = test_rows.begin(); it != test_rows.end();) {
+    const TestEnvironment* flag = environment_of(envs, it->first);
+    if (!flag || flag->passes_in(machine)) {
+      ++it;
+      continue;
+    }
+    std::string why = flag->why_not(machine);
+    elsewhere.push_back({{"name", it->first}, {"env", flag->env}, {"why", why}});
+    // Asked for by name (a requirement's evaluator): it has a result, and the result is that it was not run.
+    if (tests_only)
+      ran.push_back({{"test", it->first}, {"status", "skipped"}, {"test_hash", it->second.hash}, {"suites", nlohmann::json::array()},
+                     {"output", "not performed on this machine: " + why}});
+    it = test_rows.erase(it);
+  }
+  forget_results(repo, elsewhere);
   if (!test_rows.empty()) {
     fs::path tree = repo.hs_dir() / "verify" / "tree";
     render_to(repo, tree, work_hash);
@@ -663,6 +743,7 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
   }
 
   note_known(report, warnings, known_failed, known_fixed);
+  note_elsewhere(report, warnings, elsewhere, machine);
   std::string status = failures.empty() ? "passed" : "failed";
   report["status"] = status;
   report["tests_run"] = ran;

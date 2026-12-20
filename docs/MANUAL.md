@@ -243,7 +243,8 @@ the matching tools:
 | Write | `hs update` | `hs_edit_def` | Stores the new text under the lock, with a reason |
 | Test | `hs tests link` | `hs_link_tests` | Every function needs test cases linked to it |
 | Verify | `hs verify` | `hs_verify` | Generates the source tree, runs the linked tests, records the result |
-| Record a test that cannot pass here | `hs tests known add` | `hs_tests_known` | The test with its reason; verification runs it and does not count its failure |
+| Say where a test should pass | `hs tests env set` | `hs_tests_env` | The environments (operating systems, and what only some machines have) a test is for; elsewhere it is not performed, and the result says so |
+| Record a test that cannot pass here yet | `hs tests known add` | `hs_tests_known` | The test with its reason; verification runs it and does not count its failure |
 | Build | `hs build` | `hs_build` | Generates the source tree in `.hs/build/tree` and runs the `[build]` command there |
 | Run | `hs run <name> [args]` | `hs_run` | Starts a program named in `[run]` in that tree, with your arguments |
 | Commit | `hs commit -m` | `hs_commit` | Records the agent's own changes, with a description |
@@ -340,19 +341,88 @@ import and the push, and they are handled differently:
 |---|---|
 | The tests are run with the wrong program (the default is `python -m pytest`, whichever `python` that is) | Set the command in `.hs/config.toml`: `[tests] python = "/path/to/venv/bin/python -m pytest -q {tests}"` |
 | A package is missing | Install it where the tests run |
-| The test needs something this machine does not have and cannot get: another operating system, files that are deliberately kept out of the store, a service that is only on another machine | Record it as a **known failure**, with the reason |
+| The test is for another operating system, or needs something only some machines have (private data, a device, a service) | Flag it with the **environments** it should pass in |
+| The test should pass on this machine and does not, for a reason that is not your change and cannot be fixed here | Record it as a **known failure**, with the reason |
 
 Tests run in a generated copy of the stored project (`.hs/verify/tree`), not in the
 folder you work in. A file that was never stored (because it is private, or
 ignored on import) is not there, so a test that reads it cannot pass in `hs verify`
 on any machine.
 
+### Tests and the environments they pass in
+
+A test can carry the environments it should pass in. A change then has to pass
+the tests that are for the machine it is verified on, and only those:
+
+```
+hs tests env set "pipeline/tests/test_jobs.py:*" --env windows --reason "uses Job Objects"
+hs tests env set test_browser_path --env macos,windows
+hs tests env set "pipeline/tests/test_reference_*.py:*" --env private-data
+hs tests env set --failing "pipeline/tests/win/**" --env windows     those that failed in the last hs verify
+hs tests env                              this machine's environments, the rules, what is not run here
+hs tests env clear "pipeline/tests/test_jobs.py:*"                    must pass everywhere again
+```
+
+(Agents: the tool `hs_tests_env`.) An environment is an operating system
+(`macos`, `windows`, `linux`), which hashstash knows for the machine it runs on,
+or a name of your own for what only some machines have (`private-data`, `gpu`,
+`lab-network`). A machine says which of those it has in its own
+`.hs/config.toml`:
+
+```
+[tests]
+environments = ["private-data"]
+```
+
+| A test flagged | Must pass on | Elsewhere |
+|---|---|---|
+| (no flag) | every machine | |
+| `windows` | Windows | not performed |
+| `macos,windows` | macOS and Windows | not performed on Linux |
+| `private-data` | any machine that declares `private-data` | not performed |
+| `windows,private-data` | Windows machines that declare `private-data` | not performed |
+
+So: one of the operating systems it names (any, if it names none), and every
+other name it carries.
+
+**A test that is not performed is named.** `hs verify` lists each one with the
+reason, and the last line counts them:
+
+```
+  not run  pipeline/tests/test_jobs.py:JobTests.test_kill_tree  (for windows; this machine is macos)
+Verification passed (212 tests run, 31 not performed here: for other environments).
+```
+
+The same list is in the verification that travels with the push
+(`other_environments`, with the machine's `environment`), so the hub's record of a
+commit says which tests the machine that pushed it could not run. Those tests are
+still to be run where they are for: on such a machine `hs verify --all` runs
+every test that is for it.
+
+**No flag excuses a test on a machine it is for.** A test flagged `macos` and
+verified on a Mac runs and must pass; a test with no flag runs everywhere. The
+operating system is what the machine is: it cannot be claimed in a setting.
+
+The flags are one stored text file, `hs-test-environments.txt`: changed under a
+lock, committed, pushed and pulled like code, so every clone and the hub read the
+same flags and a commit that changes one shows it. Where several rules match a
+test, the most specific is its flag: its own name before a glob, a longer glob
+before a shorter. Changing the flags does not mean running everything again when
+the run already made covers it; flagging a test *for* this machine does, because
+there is no result for it yet.
+
+### Tests known to fail
+
+A known failure is for a test that **should pass on this machine** and cannot
+yet. A test for another system, or one that needs what this machine lacks, is
+flagged with its environments instead (above): it is then not run here at all.
+
 ### Tests known to fail
 
 ```
 hs verify                                             run everything; see what fails
 hs tests known add --failing --reason "reads sensitive/sequences, which is kept out of the store"
-hs tests known add "pipeline/tests/test_jobs.py:*" --reason "needs the Windows Job Object API" --on macos,linux
+hs tests known add "pipeline/tests/test_layout.py:*" --reason "expects the 2023 kit catalogue; being rewritten in REQ-12"
 hs tests known                                        the rules, and how many tests each covers
 hs commit -m "..."      hs push
 ```
@@ -650,7 +720,8 @@ Each project keeps logs of what was done to it under its `.hs/logs` folder; the
 | A write is refused: *the lock ran out* | Your five minutes passed. Lock again and merge your change into the text you are given |
 | A write is refused: *the original changed* | The text is no longer what you started from. Lock again, read what changed, merge |
 | A push is refused: *not verified* | Run `hs verify` and fix what fails, then push |
-| A project brought in with its tests cannot pass `hs verify`, so it cannot be pushed | Point `[tests]` at the right test program, install what is missing, and record the tests that cannot pass on this machine with their reason: `hs tests known` (see *Bringing in a project that already has tests*) |
+| A project brought in with its tests cannot pass `hs verify`, so it cannot be pushed | Point `[tests]` at the right test program, install what is missing, flag the tests that are for other systems or need what this machine lacks (`hs tests env`), and record what should pass here and cannot yet with its reason (`hs tests known`). See *Bringing in a project that already has tests* |
+| `hs verify` says *not run … (for windows; this machine is macos)* | The test is flagged for another environment, so it was not performed here. Nothing to do on this machine; it is run where it is for (`hs tests env`) |
 | `hs verify` fails with *No module named pytest*, or every test fails the same way | The test command runs the wrong program: set `[tests] python` in `.hs/config.toml` to the Python that has the project's packages |
 | A push is refused: *not a fast-forward* | The hub moved on. `hs pull`, then push |
 | *store format N, this program reads M* | The program is older than the store (update it: `hs version --check`) or the store is older (`hs migrate`) |

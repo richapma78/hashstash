@@ -50,10 +50,11 @@ static const char* kInstructions =
     "refused unless the key is the key of your lock and the original is still the stored text; the "
     "refusal says what to do (wait, lock again, or merge with a change made without you). Then add or "
     "link test cases (every function and method needs its own tests); "
-    "hs_verify (a test that cannot pass on this machine for a reason that is not your change, because "
-    "it needs another operating system or files kept out of the store, is recorded with that reason "
-    "and then not counted: hs_tests_known; a project new to the hub runs its whole test suite before "
-    "its first push); hs_commit with a description of what changed, check the diff it returns, then "
+    "hs_verify (tests must pass in the environments they are for: a test for another operating system, "
+    "or one that needs what only some machines have, is flagged with hs_tests_env, is then not performed "
+    "on other machines, and the result lists it as not run; a test with no flag must pass everywhere; a "
+    "test that should pass here and cannot yet is recorded with its reason by hs_tests_known; a project "
+    "new to the hub runs its whole test suite before its first push); hs_commit with a description of what changed, check the diff it returns, then "
     "hs_review your commit. A commit takes only what you wrote: other agents' uncommitted changes "
     "stay out of it, and hs_verify tests that same state. Give hs_verify and hs_commit names to "
     "commit only the definitions or files you consider final; the rest of yours stays uncommitted. "
@@ -684,10 +685,28 @@ json McpServer::tool_list() {
       tool("hs_push", "Send verified commits to the hub (run hs_verify and hs_commit first). Your locks travel with it.",
            {{"remote", prop("string", "Remote name (default 'origin')")}}),
       tool("hs_remotes", "Configured hubs (remotes)."),
+      tool("hs_tests_env",
+           "The environments tests should pass in. A test can be flagged with operating systems (macos, windows, "
+           "linux) and with names of your own for what only some machines have (private-data, gpu; a machine "
+           "declares those in [tests] environments of its .hs/config.toml). A flagged test must pass on a machine "
+           "that runs one of the systems it names (any, if it names none) and has every other name; anywhere else "
+           "hs_verify does not perform it and lists it in other_environments with why (\"for windows; this "
+           "machine is macos\"), so the result of a push says which tests were not run. A test with no flag must "
+           "pass everywhere, and no flag excuses a test on a machine it is for. list (default): this machine's "
+           "environments and the rules; set: tests (names or globs such as \"pipeline/tests/test_win.py:*\"), or "
+           "failing: true for the tests that failed in the last hs_verify (with tests: those of them they match), "
+           "and env; clear: tests (the rules as listed). The rules are one stored file (hs-test-environments.txt), "
+           "committed and pushed like code. Where a test run was already made of this state it counts for the "
+           "changed rules: the answer says whether verification passes now.",
+           {{"action", prop("string", "list (default) | set | clear")},
+            {"tests", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Test names or globs (set); rules as listed (clear)"}}},
+            {"failing", prop("boolean", "set: the tests that failed in the last hs_verify of this state")},
+            {"env", prop("string", "set: where the tests should pass, with commas: macos, windows, linux, and other names")},
+            {"reason", prop("string", "set: why, when it is not plain from the environment")}}),
       tool("hs_tests_known",
-           "Tests this project knows to fail, and why. For a test that cannot pass where you work for a reason that "
-           "is not your change and that you cannot fix there: it needs another operating system, or files kept out "
-           "of the store, or a service that is not there. hs_verify still runs it; where its rule applies its "
+           "Tests this project knows to fail, and why. For a test that should pass where you work and cannot, for a "
+           "reason that is not your change and that you cannot fix there (a test for another operating system, or "
+           "one that needs what only some machines have, is flagged with hs_tests_env instead). hs_verify still runs it; where its rule applies its "
            "failure is reported as known and does not fail verification, and when it passes again you are told to "
            "take the rule off. Not for a test your change broke, a package you can install or a wrong [tests] "
            "command: fix those. list (default); add: tests (names or globs such as \"pipeline/tests/test_win.py:*\") "
@@ -1105,10 +1124,20 @@ json McpServer::call_tool(const std::string& t, const json& a) {
     for (auto& f : v["failures"]) test_failed = test_failed || f.value("problem", "") == "test failed";
     if (test_failed)
       v["next"] = "Fix what your change broke; install a missing package or correct the [tests] command if that is "
-                  "why tests fail. A test that cannot pass on this machine for another reason (it needs another "
-                  "operating system, or files kept out of the store) is recorded with that reason and then not "
-                  "counted: hs_tests_known add, with tests or failing: true.";
+                  "why tests fail. A test that is for another operating system, or needs what only some machines "
+                  "have, is flagged with the environments it should pass in (hs_tests_env set): here it is then not "
+                  "performed, and the result says so. A test that should pass here and cannot yet is recorded with "
+                  "the reason and then not counted (hs_tests_known add).";
     return v;
+  }
+  if (t == "hs_tests_env") {
+    std::string act = a.value("action", "list");
+    std::vector<std::string> tests;
+    for (auto& n : a.value("tests", json::array())) tests.push_back(n.get<std::string>());
+    if (act == "list") return env_list(r);
+    if (act == "set") return env_set(r, tests, a.value("env", ""), a.value("reason", ""), a.value("failing", false));
+    if (act == "clear") return env_clear(r, tests);
+    throw std::runtime_error("unknown action: " + act);
   }
   if (t == "hs_tests_known") {
     std::string act = a.value("action", "list");

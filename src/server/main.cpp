@@ -95,7 +95,8 @@ std::string mcp_refusal(Access& access, const std::string& project, const Princi
   bool reads = kReadTools.count(tool) ||
                (tool == "hs_work" && (args.value("action", "status") == "status" || args.value("action", "") == "list")) ||
                (tool == "hs_git_ignore" && args.value("action", "list") == "list") ||
-               (tool == "hs_tests_known" && args.value("action", "list") == "list");
+               (tool == "hs_tests_known" && args.value("action", "list") == "list") ||
+               (tool == "hs_tests_env" && args.value("action", "list") == "list");
   if (reads) return "";
   if (who.role.empty())
     return access.required(project) ? "project " + project + " needs an access key to change anything: send your "

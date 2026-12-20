@@ -57,6 +57,9 @@ python = "python -m pytest -q {tests}"   # how hs verify runs Python tests
 # cpp_join  = ":"   # default ":" if cpp mentions gtest, else ","
 # cpp_tests = ["test_*"]  # plain C/C++ test functions, including those beside production code
 impact_depth = 3  # verify also runs the tests of callers up to this many levels away (0 = off)
+# Tests can be flagged for the environments they should pass in (hs tests env). The operating
+# system (macos, windows, linux) is known; anything else this machine has is named here.
+# environments = ["private-data"]
 # A folder with a C/C++ test build of its own (its tests use these, not the above):
 # [tests.path."tools/sim"]
 # cpp_build = "make -C tools/sim BUILD=../../../build-sim tests"
@@ -252,8 +255,8 @@ Config Repo::parse_config(const std::string& text) {
     else if (key == "publish.branch") config_.publish_branch = unquote(val);
     else if (key == "publish.on_push") config_.publish_on_push = unquote(val) == "true";
     else if (key == "publish.nightly") config_.publish_nightly = unquote(val);
-    else if ((key == "import.ignore" || key == "tests.exempt" || key == "tests.cpp_tests" || key == "publish.alias_branches") && val.size() >= 2 && val.front() == '[') {
-      auto& list = key == "publish.alias_branches" ? config_.publish_alias_branches : key == "import.ignore" ? config_.ignore : key == "tests.cpp_tests" ? config_.cpp_tests : config_.tests_exempt;
+    else if ((key == "import.ignore" || key == "tests.exempt" || key == "tests.cpp_tests" || key == "tests.environments" || key == "publish.alias_branches") && val.size() >= 2 && val.front() == '[') {
+      auto& list = key == "publish.alias_branches" ? config_.publish_alias_branches : key == "import.ignore" ? config_.ignore : key == "tests.cpp_tests" ? config_.cpp_tests : key == "tests.environments" ? config_.tests_environments : config_.tests_exempt;
       list.clear();
       std::string body = val.substr(1, val.rfind(']') - 1);
       size_t i = 0;

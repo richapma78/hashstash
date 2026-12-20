@@ -6058,3 +6058,145 @@ TEST(known_failures_do_not_fail_verification) {
   std::error_code ec;
   fs::remove_all(dir, ec);
 }
+
+// Tests carry the environments they should pass in. A machine performs the
+// tests that are for it, which must pass; the others it does not perform, and
+// its verification names each of them and says why.
+TEST(tests_pass_in_the_environments_they_are_for) {
+  fs::path dir = temp_dir("testenv");
+  {
+    auto r = Repo::init(dir / "p", "demo");
+    r->set_agent("agent-a");
+    import_path(*r, fs::path(HS_FIXTURES) / "sample_project");
+    commit(*r, "import");
+    const std::string config = read_file(r->hs_dir() / "config.toml");
+    auto set_up = [&](const std::string& command, const std::string& more = "") {
+      write_file(r->hs_dir() / "config.toml", config + "\n[tests]\npython = \"" + command + "\"\n" + more);
+      r = Repo::open(r->root());
+      r->set_agent("agent-a");
+    };
+    const auto npos = std::string::npos;
+    const std::string mul = "tests/test_ops.py:test_mul", here = host_platform();
+    const std::string other = here == "windows" ? "macos" : "windows", third = here == "linux" ? "macos" : "linux";
+    auto names_of = [](const json& list, const char* key) {
+      std::set<std::string> out;
+      for (auto& e : list) out.insert(e.value(key, ""));
+      return out;
+    };
+
+    // No flags: this machine is its operating system, and every test must pass on it.
+    set_up(fails_tests_named("test_mul"));
+    json listed = env_list(*r);
+    CHECK(listed["rules"].empty() && listed["machine"].size() == 1 && listed["machine"][0] == here);
+    json v = verify(*r);
+    CHECK(v["status"] == "failed" && v["tests_run"].size() == 4 && !v.contains("other_environments"));
+    CHECK(v["environment"].size() == 1 && v["environment"][0] == here);
+
+    // What a flag is: tests that exist, and environments by name.
+    CHECK(refusal([&] { env_set(*r, {mul}, ""); }).find("say which environments") != npos);
+    CHECK(refusal([&] { env_set(*r, {mul}, "win dows!"); }).find("not an environment name") != npos);
+    CHECK(refusal([&] { env_set(*r, {mul}, "macos,windows,linux"); }).find("every operating system") != npos);
+    CHECK(refusal([&] { env_set(*r, {"calc/ops.py:mul"}, other); }).find("not a test definition") != npos);
+    CHECK(refusal([&] { env_set(*r, {"tests/none_*.py:*"}, other); }).find("matches no test") != npos);
+    CHECK(!r->work_ns().files.count(kTestEnvironmentsFile));
+
+    // A test for another system is not performed here, and the verification says so, with why.
+    json set = env_set(*r, {"test_mul"}, other == "windows" ? "win" : "mac", "uses that system's accelerator");
+    CHECK(set["added"][0]["test"] == mul && set["env"] == other && set["here"] == false && set["tests"] == 1);
+    CHECK(set["effect"].get<std::string>().find("for " + other + "; this machine is " + here) != npos);
+    CHECK(set["verification"] == "passed" && set["other_environments"] == 1);  // the run already made counts
+    CHECK(verification_status(*r, r->work_ns_hash()) == "passed");
+    commit(*r, "test_mul is for " + other);
+    v = verify(*r);
+    CHECK(v["status"] == "passed" && v["tests_run"].size() == 3 && v["failures"].empty());
+    CHECK(v["other_environments"].size() == 1 && v["other_environments"][0]["name"] == mul && v["other_environments"][0]["env"] == other);
+    CHECK(v["other_environments"][0]["why"] == "for " + other + "; this machine is " + here);
+    CHECK(v["warnings"].dump().find("1 test(s) were not performed") != npos && v["warnings"].dump().find("1 for " + other) != npos);
+    CHECK(!names_of(v["tests_run"], "test").count(mul));
+    listed = env_list(*r);
+    CHECK(listed["rules"].size() == 1 && listed["rules"][0]["here"] == false && listed["rules"][0]["tests"] == 1 && listed["not_run_here"] == 1);
+    // A flag excuses nothing else: another test that fails still fails it.
+    set_up(fails_tests_named("test_add"));
+    v = verify(*r);
+    CHECK(v["status"] == "failed" && v["failures"].size() == 2 && v["other_environments"].size() == 1);
+
+    // A test that is for this machine is performed and must pass, whatever else it is for.
+    set_up(fails_tests_named("test_mul"));
+    json both = env_set(*r, {mul}, other + "," + here);
+    CHECK(both["here"] == true && !both.contains("verification"));  // it was not run: that takes a run
+    CHECK(both["next"].get<std::string>().find("Run hs verify") != npos && verification_status(*r, r->work_ns_hash()).empty());
+    v = verify(*r);
+    CHECK(v["status"] == "failed" && v["tests_run"].size() == 4 && v["failures"][0]["name"] == mul && !v.contains("other_environments"));
+    CHECK(env_set(*r, {mul}, here)["here"] == true && verify(*r)["status"] == "failed");
+
+    // What only some machines have, by a name: needed on top of the system.
+    json needs = env_set(*r, {mul}, here + ",lab-data");
+    CHECK(needs["here"] == false && needs["verification"] == "passed");
+    v = verify(*r);
+    CHECK(v["status"] == "passed" && v["other_environments"][0]["why"].get<std::string>().find("needs lab-data") != npos);
+    set_up(fails_tests_named("test_mul"), "environments = [\"lab-data\"]\n");  // this machine declares it
+    CHECK(env_list(*r)["machine"].size() == 2 && env_list(*r)["rules"][0]["here"] == true);
+    v = verify(*r);
+    CHECK(v["status"] == "failed" && v["tests_run"].size() == 4 && v["environment"].size() == 2);
+    // The system is not a setting.
+    set_up(fails_tests_named("test_mul"), "environments = [\"" + other + "\"]\n");
+    CHECK(refusal([&] { env_list(*r); }).find("not a setting") != npos);
+    v = verify(*r);
+    CHECK(v["status"] == "failed" && v["failures"].dump().find("not a setting") != npos);
+    set_up(fails_tests_named("test_mul"));
+
+    // The most specific rule is a test's flag: its own before a glob.
+    json whole = env_set(*r, {"tests/test_ops.py:*"}, other + "," + third);
+    CHECK(whole["tests"] == 4 && whole["here"] == false);
+    listed = env_list(*r);  // mul keeps its own rule (this system, with lab-data): 3 are the glob's
+    CHECK(listed["rules"].size() == 2 && listed["not_run_here"] == 4);
+    CHECK(env_set(*r, {mul}, here)["here"] == true);
+    v = verify(*r);
+    CHECK(v["status"] == "failed" && v["tests_run"].size() == 1 && v["tests_run"][0]["test"] == mul && v["other_environments"].size() == 3);
+    // Asked for by name (the evaluator of a requirement): it is not performed either, and that is its result.
+    json asked = run_tests(*r, {"test_add", "test_mul"});
+    CHECK(asked["tests_run"].size() == 2);
+    for (auto& t : asked["tests_run"])
+      CHECK(t["status"] == (t["test"] == mul ? "failed" : "skipped") &&
+            (t["test"] == mul || t["output"].get<std::string>().find("not performed on this machine") != npos));
+
+    // The failing tests of a run, flagged in one go; then no flag at all again.
+    env_clear(*r, {"tests/test_ops.py:*", "test_mul"});
+    CHECK(env_list(*r)["rules"].empty() && throws([&] { env_clear(*r, {"test_mul"}); }));
+    CHECK(verify(*r)["failures"].size() == 1);
+    json failing = env_set(*r, {}, other, "", true);
+    CHECK(failing["added"].size() == 1 && failing["added"][0]["test"] == mul && failing["verification"] == "passed");
+    CHECK(refusal([&] { env_set(*r, {"calc/**"}, other, "", true); }).find("nothing to record") != npos);  // none fails now
+
+    // Both kinds of rule together: one test is for elsewhere, one cannot pass here yet.
+    set_up(fails_tests_named("test_"));
+    v = verify(*r);
+    CHECK(v["failures"].size() == 3 && v["other_environments"].size() == 1);
+    json kn = known_add_failing(*r, "needs the calibration files, which are not in the store", "", {"tests/test_ops.py:test_add*"});
+    CHECK(kn["tests"] == 2 && kn["verification"] == "failed" && kn["failures"].size() == 1 && kn["other_environments"] == 1);
+
+    // The same through the tools an agent calls.
+    {
+      McpServer mcp(*r);
+      CHECK(McpServer::tool_list().dump().find("\"hs_tests_env\"") != npos);
+      auto l = tool_call(mcp, "hs_tests_env", json::object());
+      CHECK(!l.error && l.value["rules"].size() == 1 && l.value["machine"][0] == here);
+      CHECK(tool_call(mcp, "hs_tests_env", {{"action", "set"}, {"tests", json::array({"test_mul"})}}).error);  // no env
+      auto s2 = tool_call(mcp, "hs_tests_env", {{"action", "set"}, {"tests", json::array({"TestCalculator.test_apply"})}, {"env", other}});
+      CHECK(!s2.error && s2.value["here"] == false && s2.value["verification"] == "passed");
+      auto vr = tool_call(mcp, "hs_verify", json::object());
+      CHECK(!vr.error && vr.value["status"] == "passed" && vr.value["other_environments"].size() == 2 && vr.value["known_failures"].size() == 2);
+      auto c2 = tool_call(mcp, "hs_tests_env", {{"action", "clear"}, {"tests", json::array({"TestCalculator.test_apply"})}});
+      CHECK(!c2.error && c2.value["removed"].size() == 1 && !c2.value.contains("verification"));
+    }
+
+    // A list that cannot be read leaves no test out.
+    std::string text = r->store().must_get(r->work_ns().files.at(kTestEnvironmentsFile).hash).body;
+    LockInfo lock = acquire_lock(*r, std::string("file:") + kTestEnvironmentsFile, kTestEnvironmentsFile);
+    put_blob_text(*r, kTestEnvironmentsFile, lock_key(lock), text, text + "{\"test\": \"tests/**\"}\n", "written by hand");
+    v = verify(*r);
+    CHECK(v["status"] == "failed" && v["failures"].dump().find("names no environment") != npos && v["tests_run"].size() == 4);
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}

@@ -14,11 +14,16 @@
 // pushed, pulled, merged and shown in a commit's diff, so every clone and the
 // hub read the same rules and a reviewer sees each one arrive.
 //
+// This is for a test that should pass on this machine and does not. A test
+// that is for another operating system, or needs something only some machines
+// have, is flagged with its environments instead (below).
+//
 // hs verify (ops/verify.h) still runs these tests. One that fails where its
 // rule applies is reported as a known failure and does not fail the
 // verification; one that passes there is reported, so the rule gets taken
 // off. Every other failing test fails the verification as before.
 #include <nlohmann/json.hpp>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -39,6 +44,61 @@ struct KnownFailure {
   bool applies(const std::string& platform) const;
   nlohmann::json to_json() const;
 };
+
+// ---- Environments: where a test should pass --------------------------------
+//
+// A test can be flagged with the environments it should pass in: operating
+// systems (macos, windows, linux) and anything else a machine can have, by a
+// name the project chooses ("private-data", "gpu"). A machine's environment
+// is its operating system, which hashstash knows, plus the names declared in
+// its own .hs/config.toml ([tests] environments).
+//
+// A flagged test must pass on a machine that runs one of the operating
+// systems it names (any, if it names none) and has every other name it
+// carries. Anywhere else hs verify does not run it and says so, test by test,
+// with the reason: the report of a push from a Mac lists the Windows tests it
+// could not perform. A test with no flag must pass everywhere, and no flag
+// excuses a test on a machine it is for.
+//
+// The flags are one stored text file, hs-test-environments.txt, with a rule
+// per line as for known failures: the most specific rule that matches a test
+// (its own name before a glob, a longer glob before a shorter) is its flag.
+inline constexpr const char* kTestEnvironmentsFile = "hs-test-environments.txt";
+
+struct TestEnvironment {
+  std::string test;    // a test's qualified name, or a glob
+  std::string env;     // comma list: macos, windows, linux, and other names
+  std::string reason;  // optional
+  std::string by;
+  std::string since;
+  bool matches(const std::string& test_name) const;
+  // Whether the test must pass on a machine with these environments.
+  bool passes_in(const std::set<std::string>& machine) const;
+  // Why not: "for windows; this machine is macos".
+  std::string why_not(const std::set<std::string>& machine) const;
+  nlohmann::json to_json() const;
+};
+
+// This machine's environments: its operating system and what its settings
+// declare ([tests] environments; HS_TEST_ENV adds to them). Naming another
+// operating system there is an error: that is not a setting.
+std::set<std::string> machine_environments(const Config& config);
+std::vector<TestEnvironment> parse_test_environments(const std::string& text);
+std::string format_test_environments(const std::vector<TestEnvironment>& rules);
+std::vector<TestEnvironment> test_environments(const Store& s, const Namespace& ns);
+// The flag of a test: the most specific rule that matches it, if any.
+const TestEnvironment* environment_of(const std::vector<TestEnvironment>& rules, const std::string& test);
+
+// {machine: [...], file, rules: [{test, env, reason, by, since, here, tests}]}; here = whether such
+// tests must pass on this machine.
+nlohmann::json env_list(Repo& repo);
+// Flags tests (names or globs) with the environments they should pass in.
+// failing: instead, the tests that failed in the verification of the state as
+// it is now, all of them or those the names match.
+nlohmann::json env_set(Repo& repo, const std::vector<std::string>& tests, const std::string& env,
+                       const std::string& reason = "", bool failing = false);
+// Takes flags off, by their test text as listed: those tests must pass everywhere again.
+nlohmann::json env_clear(Repo& repo, const std::vector<std::string>& tests);
 
 // "macos", "windows" or "linux": where this program runs.
 std::string host_platform();

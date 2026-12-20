@@ -103,12 +103,21 @@ Tests (many per definition)
   hs tests autolink                   link suggested tests wherever none are linked
   hs tests missing                    definitions with no tests
   hs tests summary [prefix] [--problems]  results per function: "18/20 passed, 2 failed"
+  hs tests env                        the environments tests should pass in, and this machine's. A test
+                                      for another environment is not performed here, and hs verify names
+                                      it and says why; a test with no flag must pass everywhere
+  hs tests env set <test|glob>... --env macos,windows,linux,<name> [--reason "..."]
+                                      where these tests should pass: operating systems (any of them),
+                                      and names of your own for what only some machines have (all of
+                                      them; a machine declares them in [tests] environments)
+  hs tests env set --failing [glob...] --env ...  the tests that failed in the last hs verify
+  hs tests env clear <rule>...        take flags off: those tests must pass everywhere again
   hs tests known                      tests this project knows to fail, and why. hs verify runs them and
                                       does not count their failure; it says when one passes again
   hs tests known add <test|glob>... --reason "..." [--on macos,windows,linux]
-                                      a test that cannot pass on this machine for a reason that is not
-                                      your change: it needs another system, or files kept out of the
-                                      store. --on: only there (default: everywhere)
+                                      a test that should pass on this machine and cannot yet, for a
+                                      reason that is not your change (for another system or missing
+                                      data: hs tests env). --on: known to fail only there
   hs tests known add --failing [glob...] --reason "..."
                                       every test that failed in the last hs verify (or those of them
                                       the globs match: one reason per cause)

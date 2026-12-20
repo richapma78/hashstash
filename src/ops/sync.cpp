@@ -293,9 +293,10 @@ json push(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
   }
   if (status != "passed")
     throw std::runtime_error("head #" + short_hash(*head) + " is " + (status.empty() ? "not verified" : "failing verification") +
-                             ": run hs verify (it must pass) before pushing. A test that cannot pass on this "
-                             "machine for a reason that is not your change (it needs another operating system, or "
-                             "files kept out of the store) is recorded with that reason, not skipped: hs tests known");
+                             ": run hs verify (it must pass) before pushing. A test for another operating system, or "
+                             "one that needs what only some machines have, is flagged with where it should pass (hs "
+                             "tests env); one that should pass here and cannot yet is recorded with the reason (hs "
+                             "tests known)");
 
   json refs = hub.call("refs", json::object());
   std::string theirs = refs["branches"].value(branch, "");
