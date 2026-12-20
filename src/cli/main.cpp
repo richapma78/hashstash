@@ -20,6 +20,7 @@
 #include "ops/layout.h"
 #include "ops/locks.h"
 #include "ops/known.h"
+#include "ops/owed.h"
 #include "ops/publish.h"
 #include "ops/sync.h"
 #include "ops/query.h"
@@ -492,6 +493,12 @@ int cmd_status(Repo& repo, const Args&) {
     std::cout << "Not yours (you are " << repo.agent() << "): hs commit leaves these out.\n" << left_summary(others);
   if (!verified.empty()) std::cout << "Working state verification: " << verified << "\n";
   try {
+    json owed = pending_runs(repo);
+    if (owed.value("here", 0) > 0)
+      std::cout << owed.value("here", 0) << " test run(s) are owed to this machine's environment: hs verify runs them (hs tests pending).\n";
+  } catch (std::exception&) {
+  }
+  try {
     ReqGate gate = requirement_gate(repo);
     if (!gate.held.empty())
       std::cout << "Requirement " << gate.held << " is yours to "
@@ -834,11 +841,12 @@ int cmd_verify(Repo& repo, const Args& a) {
   }
   size_t known = r.value("known_failures", json::array()).size(), test_failures = 0;
   for (auto& t : r["tests_run"]) {
-    bool passed = t["status"] == "passed", is_known = t.contains("known");
-    test_failures += !passed && !is_known;
+    bool passed = t["status"] == "passed", is_known = t.contains("known"), owed = t.value("owed", false);
+    test_failures += !passed && !is_known && !owed;
     // Known failures are counted in one line; each is listed with -v.
     if ((!passed && !is_known) || a.has("-v"))
-      std::cout << (passed ? "  pass  " : is_known ? "  known " : "  FAIL  ") << t["test"].get<std::string>() << "\n";
+      std::cout << (passed ? "  pass  " : is_known ? "  known " : owed ? "  FAIL (owed run, not counted)  " : "  FAIL  ")
+                << t["test"].get<std::string>() << "\n";
   }
   // Tests not performed because they are for another environment: each is named, with why.
   json elsewhere = r.value("other_environments", json::array());
@@ -868,6 +876,7 @@ int cmd_verify(Repo& repo, const Args& a) {
 int cmd_tests_summary(Repo& repo, const Args& a);
 int cmd_tests_known(Repo& repo, const Args& a);
 int cmd_tests_env(Repo& repo, const Args& a);
+int cmd_tests_pending(Repo& repo, const Args& a);
 
 std::string first_line_of(const json& msg) {
   std::string m = msg.get<std::string>();
@@ -875,9 +884,10 @@ std::string first_line_of(const json& msg) {
 }
 
 int cmd_tests(Repo& repo, const Args& a) {
-  need(a, 2, "tests <name> | link | unlink | suggest | autolink | missing | summary | env | known");
+  need(a, 2, "tests <name> | link | unlink | suggest | autolink | missing | summary | env | pending | known");
   if (a.pos[1] == "summary") return cmd_tests_summary(repo, a);
   if (a.pos[1] == "env") return cmd_tests_env(repo, a);
+  if (a.pos[1] == "pending") return cmd_tests_pending(repo, a);
   if (a.pos[1] == "known") return cmd_tests_known(repo, a);
   const std::string& sub = a.pos[1];
   auto names = [&](size_t from) { return std::vector<std::string>(a.pos.begin() + from, a.pos.end()); };
@@ -1488,6 +1498,9 @@ int cmd_push(Repo& repo, const Args& a) {
   else
     std::cout << "Pushed " << r["branch"].get<std::string>() << " #" << short_hash(r["head"]) << " to " << remote
               << " (" << r["uploaded"] << " objects uploaded).\n";
+  if (r.contains("owed") && r["owed"].value("owed", 0) > 0)
+    std::cout << r["owed"].value("owed", 0) << " test(s) this push called for are for other environments and were not "
+                 "performed here: their runs are owed where they are for (hs tests pending).\n";
   if (r.contains("commits") && r["commits"].get<int>() > 0) {
     int n = r["commits"], human = r["human_reviewed"], ai = r["ai_reviewed_only"], none = r["unreviewed"];
     std::cout << "Reviews: " << human << " of " << n << " commit(s) reviewed by a person";
@@ -1849,6 +1862,33 @@ int cmd_ui(Repo& repo, const Args& a) {
   if (!a.has("--no-open")) spawn_detached({"xdg-open", url});
 #endif
   if (!srv.listen("127.0.0.1", port)) throw std::runtime_error("cannot listen on port " + std::to_string(port) + " (--port to pick another)");
+  return 0;
+}
+
+// hs tests pending: the runs pushes left out, by the environment the tests are for (ops/owed.h).
+int cmd_tests_pending(Repo& repo, const Args&) {
+  json j = pending_runs(repo);
+  if (g_json) return out_json(j), 0;
+  std::string machine;
+  for (auto& m : j["machine"]) machine += (machine.empty() ? "" : ", ") + m.get<std::string>();
+  if (j["total"].get<size_t>() > 0)
+    std::cout << j["total"].get<size_t>() << " test run(s) still owed, by the environment the tests are for (this machine: "
+              << machine << "):\n";
+  for (auto& e : j["environments"]) {
+    std::cout << "  " << e["env"].get<std::string>() << ": " << e["count"].get<size_t>() << " test(s)"
+              << (e.value("this_machine", false) ? "  <- this machine" : "") << "\n";
+    for (auto& t : e["tests"]) {
+      std::cout << "    " << (t.value("status", "") == "failed" ? "FAILED  " : "pending ") << t.value("test", "") << "\n"
+                << "            since " << t.value("since_on", "") << ": left out by " << t.value("by", "") << "'s push #"
+                << short_hash(t.value("commit", "")) << " from " << t.value("from", "")
+                << (t.value("pushes", 1LL) > 1 ? " (and " + std::to_string(t.value("pushes", 1LL) - 1) + " before it)" : "") << "\n";
+      if (t.contains("run"))
+        std::cout << "            failed on " << t["run"].value("machine", "") << ", " << t["run"].value("on", "") << ", run by "
+                  << t["run"].value("by", "") << ": " << first_line_of(t["run"]["output"]) << "\n";
+      if (t.value("needs_pull", false)) std::cout << "            this machine can run it after hs pull\n";
+    }
+  }
+  std::cout << j.value("next", "") << "\n";
   return 0;
 }
 

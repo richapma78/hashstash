@@ -371,6 +371,24 @@ CREATE TABLE IF NOT EXISTS subscription (
   created INTEGER NOT NULL,
   UNIQUE(agent, url)
 );
+-- Runs still owed (ops/owed.h): tests a push left out because they are for another
+-- environment than the machine it was verified on. Kept where the locks are. A side
+-- table: an older hashstash ignores it.
+CREATE TABLE IF NOT EXISTS test_owed (
+  test TEXT PRIMARY KEY,          -- qualified name
+  env TEXT NOT NULL,              -- the environments it is for
+  status TEXT NOT NULL,           -- pending | failed (run where it is for, and failed)
+  since INTEGER NOT NULL,
+  commit_hash TEXT NOT NULL,      -- the push that last left it out
+  agent TEXT NOT NULL,            -- who pushed
+  machine TEXT NOT NULL,          -- the environment it was pushed from
+  pushes INTEGER NOT NULL DEFAULT 1,
+  run_time INTEGER NOT NULL DEFAULT 0,
+  run_agent TEXT NOT NULL DEFAULT '',
+  run_machine TEXT NOT NULL DEFAULT '',
+  run_commit TEXT NOT NULL DEFAULT '',
+  output TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
 -- Requirements (ops/reqs.h): what the project was asked to do, as the entries
 -- its code is built from. Kept where the locks are, so on a client with a hub
 -- these stay empty. Side tables: an older hashstash ignores them.

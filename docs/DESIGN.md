@@ -284,8 +284,26 @@ commits.**
   ordinary blob, and `carry_verification` judges an earlier run by changed flags,
   unless a test that run left out is for this machine now: then there is no result
   for it and only a run will do. The verification a push carries therefore says
-  what the pushing machine could not perform; nothing yet makes another machine
-  run those tests except `hs verify --all` there.
+  what the pushing machine could not perform.
+* **Owed runs** (`ops/owed.h`). The home of a project's shared work keeps a side
+  table, `test_owed` (one row per test: the environments it is for, `pending` or
+  `failed`, since when, the push that last left it out, by whom, from what
+  machine, and the last failing run), behind one coordination call, `owed`
+  (`{op, ...}`; a home from before it throws "unknown coordination call owed" and
+  nothing is known to be owed). `pushed`, called by the hub when it accepts a push
+  (without a hub: by a passing verify), takes the push's verification report: every
+  entry of `other_environments` is owed; every passed entry of `tests_run` is
+  settled, and a failed one marked `owed` is recorded as failed. Verify asks for
+  the list and adds to its run each owed test whose push is in this branch's
+  history, that exists, and that is for this machine by the flags of the state
+  under test. A test added only for that reason is marked `owed` in `tests_run` and
+  its failure is not put among the failures; one that is among the change's own
+  tests counts as always. If the state under test is the shared one (the hub's
+  head as last seen; without a hub, the last commit), verify reports the results
+  itself (`ran`); otherwise they reach the hub in the report of the push that
+  shares the state. A first failure emits `test_failed_elsewhere` to the agent that
+  pushed. Not tracked: a test that ran and passed where the push was made, for the
+  other systems its flag names.
 * **Known failures** (`ops/known.h`). A project that arrives with its tests written
   is all new before its first push, so its whole suite runs, and some of what is for this machine may not pass on it
   yet. The project says which and why in one stored text file,

@@ -112,6 +112,10 @@ Tests (many per definition)
                                       them; a machine declares them in [tests] environments)
   hs tests env set --failing [glob...] --env ...  the tests that failed in the last hs verify
   hs tests env clear <rule>...        take flags off: those tests must pass everywhere again
+  hs tests pending                    the runs pushes left out, by the environment the tests are for:
+                                      each test not performed where a push was verified is owed a run
+                                      where it is for. hs verify there runs them (after hs pull):
+                                      passed settles it; failed marks it and tells whoever pushed
   hs tests known                      tests this project knows to fail, and why. hs verify runs them and
                                       does not count their failure; it says when one passes again
   hs tests known add <test|glob>... --reason "..." [--on macos,windows,linux]

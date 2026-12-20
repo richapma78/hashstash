@@ -306,6 +306,13 @@ std::string describe_request(const Request& r) {
 }
 
 std::string describe_event(const Event& e) {
+  if (e.kind == "test_failed_elsewhere") {
+    std::string out = e.data.value("output", "");
+    return e.data.value("test", "") + " failed on " + e.data.value("machine", "") + " (run by " + e.data.value("by", "") +
+           "). Your push #" + short_hash(e.data.value("commit", "")) + " left it out: it is for " + e.data.value("env", "") +
+           " and could not be run where you verified. hs tests pending shows it; fix it, or ask an agent on a machine it "
+           "is for" + (out.empty() ? "" : ". It said: " + out.substr(0, out.find('\n')));
+  }
   if (starts_with(e.kind, "requirement_")) {
     json q = e.data.value("requirement", json::object());
     std::string id = q.value("id", "") + " (" + q.value("title", "") + ")", note = e.data.value("note", "");

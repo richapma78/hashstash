@@ -243,6 +243,7 @@ the matching tools:
 | Write | `hs update` | `hs_edit_def` | Stores the new text under the lock, with a reason |
 | Test | `hs tests link` | `hs_link_tests` | Every function needs test cases linked to it |
 | Verify | `hs verify` | `hs_verify` | Generates the source tree, runs the linked tests, records the result |
+| See the runs pushes left out | `hs tests pending` | `hs_tests_pending` | By environment: each test still owed a run where it is for, whose push left it out, and whether it failed there |
 | Say where a test should pass | `hs tests env set` | `hs_tests_env` | The environments (operating systems, and what only some machines have) a test is for; elsewhere it is not performed, and the result says so |
 | Record a test that cannot pass here yet | `hs tests known add` | `hs_tests_known` | The test with its reason; verification runs it and does not count its failure |
 | Build | `hs build` | `hs_build` | Generates the source tree in `.hs/build/tree` and runs the `[build]` command there |
@@ -395,9 +396,8 @@ Verification passed (212 tests run, 31 not performed here: for other environment
 
 The same list is in the verification that travels with the push
 (`other_environments`, with the machine's `environment`), so the hub's record of a
-commit says which tests the machine that pushed it could not run. Those tests are
-still to be run where they are for: on such a machine `hs verify --all` runs
-every test that is for it.
+commit says which tests the machine that pushed it could not run. Each of those is
+then **owed a run** where it is for (below).
 
 **No flag excuses a test on a machine it is for.** A test flagged `macos` and
 verified on a Mac runs and must pass; a test with no flag runs everywhere. The
@@ -410,6 +410,50 @@ test, the most specific is its flag: its own name before a glob, a longer glob
 before a shorter. Changing the flags does not mean running everything again when
 the run already made covers it; flagging a test *for* this machine does, because
 there is no result for it yet.
+
+### Runs still owed after a push
+
+A push is verified on one machine. The tests it called for that are for another
+environment were not performed there, so nobody has run them against that change.
+The hub keeps each one as **owed**, until a machine it is for has run it:
+
+```
+hs tests pending
+3 test run(s) still owed, by the environment the tests are for (this machine: macos):
+  windows: 2 test(s)
+    pending pipeline/tests/test_jobs.py:JobTests.test_kill_tree
+            since 2026-12-20 14:02: left out by agent-a's push #k3f9q2 from macos
+    FAILED  pipeline/tests/test_jobs.py:JobTests.test_orphans
+            since 2026-12-20 14:02: left out by agent-a's push #k3f9q2 from macos
+            failed on windows, 2026-12-20 16:40, run by agent-w: AssertionError: 2 processes left
+  private-data,windows: 1 test(s)
+    ...
+```
+
+(Agents: the tool `hs_tests_pending`. On the hub's website: the project's **Owed
+runs** page.) Nothing has to be started by hand:
+
+1. **The push records them.** `hs push` says how many tests it left out; the hub
+   lists each with the push, who made it and from what machine.
+2. **A machine they are for runs them.** `hs status` there says that runs are owed
+   to it. Its next `hs verify`, once it has that push (`hs pull`), runs them along
+   with whatever it is verifying, and says what they did.
+3. **Passed:** the run is no longer owed. **Failed:** it stays on the list, marked
+   failed with what it said and where, and the agent that pushed is told
+   (`hs inbox`).
+
+| An owed test, run on a machine it is for | What happens |
+|---|---|
+| Passes, and the machine has nothing unpushed | Settled at once |
+| Passes, with unpushed changes of that agent's | Settled when those are pushed: the push carries the result |
+| Fails, and the agent's own change does not reach the test | **Not counted** against that agent's verification; recorded as failed; the pusher is told |
+| Fails, and the agent's own change reaches the test (it is linked to what was changed, or to something that calls it) | It is one of that change's own tests: the verification fails, as for any test |
+| The test no longer exists | Taken off the list |
+
+A test is owed once however many pushes left it out; the newest push is the one
+shown. Only tests that were **not performed** are tracked: a test that ran and
+passed on the machine that pushed is not also owed on the other systems it is
+flagged for.
 
 ### Tests known to fail
 
@@ -503,6 +547,7 @@ Open `http://<hub>:7420/ui` in a browser.
 | Commits | `/ui/p/<project>/commits` | Each commit: what changed, function by function, with test results and its review flag |
 | Work | `/ui/p/<project>/work` | Work in progress: who holds which locks, who is waiting, open requests |
 | Tests | `/ui/p/<project>/tests` | Test results per function |
+| Owed runs | `/ui/p/<project>/pending` | By environment: the tests pushes left out because they are for another environment, since when, whose push, and whether they failed where they were run |
 | Requirements | `/ui/p/<project>/requirements` | What was asked: each requirement's state and next piece of work, holder, difficulty, checks passed, who built, tested and evaluated it, date and commit; one in full with its prompt, checks with their tests and verdicts, brief, changes and scratch pad |
 | Access | `/ui/p/<project>/access` | Keys: who may change the project |
 | Help | `/ui/help` | This manual and the other documents, the commands, the tools, the downloads, and a search over all of it |

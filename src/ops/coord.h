@@ -230,6 +230,12 @@ class Coordination {
   // it. A home that keeps none (a hub from before them) throws "unknown
   // coordination call req".
   virtual nlohmann::json requirements(const nlohmann::json& call);
+
+  // Runs still owed (ops/owed.h): tests that pushes left out because they are
+  // for other environments than the machine that verified them. One call,
+  // {op, ...}, as owed_call takes it. A home that keeps none throws "unknown
+  // coordination call owed".
+  virtual nlohmann::json owed(const nlohmann::json& call);
 };
 
     inline bool checkout_names_overlap(const std::string& a,const std::string& b) {

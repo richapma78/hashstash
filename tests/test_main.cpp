@@ -6200,3 +6200,132 @@ TEST(tests_pass_in_the_environments_they_are_for) {
   std::error_code ec;
   fs::remove_all(dir, ec);
 }
+
+#include "ops/owed.h"
+
+// A push is verified on one machine. The tests it called for that are for
+// another environment were not performed there: each is owed a run where it is
+// for, the hub keeps the list, and a machine such a test is for runs it.
+TEST(runs_left_out_by_a_push_are_owed_where_the_tests_are_for) {
+  fs::path dir = temp_dir("owed");
+  {
+    auto backend = make_sqlite_backend(to_generic(dir / "hub"));
+    HubService svc(*backend);
+    svc.handle("demo", "create", {});
+    InProcessHub hub(svc, "demo");
+    set_lock_transport_override(&hub);
+    struct ClearTransport { ~ClearTransport() { set_lock_transport_override(nullptr); forget_requirement_gate(); } } clear_transport;
+    const auto npos = std::string::npos;
+    const std::string mul_test = "tests/test_ops.py:test_mul", here = host_platform();
+
+    // Two machines: a has nothing special; b has the lab.
+    auto open_as = [&](std::unique_ptr<Repo>& r, const char* agent, const std::string& command, bool lab) {
+      std::string config = read_file(r->hs_dir() / "config.toml");
+      config = config.substr(0, config.find("\n# machine\n"));
+      write_file(r->hs_dir() / "config.toml", config + "\n# machine\n[tests]\npython = \"" + command + "\"\n" +
+                                                  (lab ? "environments = [\"lab\"]\n" : ""));
+      r = Repo::open(r->root());
+      r->set_agent(agent);
+    };
+    auto change_mul = [&](Repo& r, const std::string& body, const std::string& message) {
+      IndexRow mul = resolve_name(r, "mul");
+      acquire_lock(r, mul.lineage, mul.qname);
+      Namespace ns = r.work_ns();
+      auto e = replace_def(r, ns, mul.qname, "def mul(a, b):\n    return " + body + "\n", "", message);
+      commit_edits(r, ns, {&e});
+      return commit_work(r, message);
+    };
+    auto a = Repo::init(dir / "a", "demo");
+    set_remote(*a, "origin", "http://unused/demo");
+    open_as(a, "agent-a", "echo {tests}", false);
+    import_path(*a, fs::path(HS_FIXTURES) / "sample_project");
+    autolink_tests(*a);
+    commit(*a, "import");
+    env_set(*a, {"test_mul"}, "lab", "needs the lab's multiplier");
+    commit(*a, "test_mul is for the lab");
+    CHECK(pending_runs(*a)["total"] == 0 && pending_runs(*a)["available"] == true);
+
+    // a's push could not perform it: the hub has it as owed, for the lab.
+    json v = verify(*a);
+    CHECK(v["status"] == "passed" && v["other_environments"].size() == 1 && !v.contains("owed_run"));
+    json pushed = push(*a, hub);
+    CHECK(pushed["owed"]["owed"] == 1);
+    json pending = pending_runs(*a);
+    CHECK(pending["total"] == 1 && pending["here"] == 0 && pending["environments"].size() == 1);
+    json env = pending["environments"][0], owed = env["tests"][0];
+    CHECK(env["env"] == "lab" && env["this_machine"] == false && env["count"] == 1);
+    CHECK(owed["test"] == mul_test && owed["status"] == "pending" && owed["by"] == "agent-a" && owed["from"] == here);
+    CHECK(owed["can_run_here"] == false && !owed.contains("run") && pending["next"].get<std::string>().find("None of them is for this machine") != npos);
+    // Nothing is run on a machine it is not for, by a verification of anything.
+    v = verify(*a);
+    CHECK(v["tests_run"].empty() && !v.contains("owed_run"));
+
+    // b can run it, once it has the push.
+    auto b = Repo::init(dir / "b", "demo");
+    set_remote(*b, "origin", "http://unused/demo");
+    open_as(b, "agent-b", fails_tests_named("test_mul"), true);
+    pending = pending_runs(*b);
+    CHECK(pending["total"] == 1 && pending["here"] == 0 && pending["environments"][0]["tests"][0]["needs_pull"] == true);
+    CHECK(pending["next"].get<std::string>().find("hs pull") != npos);
+    pull(*b, hub);
+    pending = pending_runs(*b);
+    CHECK(pending["here"] == 1 && pending["environments"][0]["this_machine"] == true && pending["environments"][0]["tests"][0]["can_run_here"] == true);
+
+    // b verifies with no change of its own: the owed test runs, fails, and that is not b's failure.
+    inbox(*a, true);
+    v = verify(*b);
+    CHECK(v["status"] == "passed" && v["failures"].empty() && v["tests_run"].size() == 1);
+    CHECK(v["tests_run"][0]["test"] == mul_test && v["tests_run"][0]["status"] == "failed" && v["tests_run"][0]["owed"] == true);
+    CHECK(v["owed_run"].size() == 1 && v["owed_run"][0]["status"] == "failed" && v["owed_run"][0]["counted"] == false);
+    CHECK(v["warnings"].dump().find("1 test run(s) owed to this environment were performed: 0 passed, 1 failed") != npos);
+    // It is on record as failed there, and the agent that pushed is told.
+    pending = pending_runs(*a);
+    owed = pending["environments"][0]["tests"][0];
+    CHECK(pending["total"] == 1 && pending["failed"] == 1 && owed["status"] == "failed" && owed["run"]["by"] == "agent-b");
+    CHECK(owed["run"]["machine"].get<std::string>().find("lab") != npos);
+    auto told = inbox(*a, true);
+    CHECK(has_event(told, "test_failed_elsewhere"));
+    std::string said = describe_event(told.back());
+    CHECK(said.find(mul_test + " failed on ") != npos && said.find("run by agent-b") != npos && said.find("it is for lab") != npos);
+    CHECK(inbox(*a, true).empty() || !has_event(inbox(*a, true), "test_failed_elsewhere"));
+    verify(*b);  // failing again: told once
+    CHECK(!has_event(inbox(*a, true), "test_failed_elsewhere"));
+
+    // When b's own change reaches the test, it is b's test and counts.
+    change_mul(*b, "a * b * 1", "mul: explicit");
+    v = verify(*b);
+    CHECK(v["status"] == "failed" && v["failures"].size() == 1 && v["failures"][0]["name"] == mul_test);
+    CHECK(v["owed_run"][0]["counted"] == true && !v["tests_run"][0].contains("owed"));
+    CHECK(throws([&] { push(*b, hub); }));
+    // Passing, and pushed: the run is no longer owed.
+    open_as(b, "agent-b", "echo {tests}", true);
+    v = verify(*b);
+    CHECK(v["status"] == "passed" && v["owed_run"][0]["status"] == "passed");
+    CHECK(v["warnings"].dump().find("these results stand once it is pushed") != npos);
+    CHECK(pending_runs(*b)["total"] == 1);  // b's commit is not on the hub yet: it stands when it is pushed
+    json b_pushed = push(*b, hub);
+    CHECK(b_pushed["owed"]["settled"] == 1 && pending_runs(*a)["total"] == 0);
+
+    // Owed again by a's next push; b, with nothing of its own, settles it by verifying what was pushed.
+    pull(*a, hub);
+    change_mul(*a, "b * a", "mul: operands swapped");
+    CHECK(verify(*a)["status"] == "passed");
+    CHECK(push(*a, hub)["owed"]["owed"] == 1 && pending_runs(*a)["total"] == 1);
+    CHECK(verify(*b)["tests_run"].empty());  // b does not have that push yet: nothing of it to run
+    pull(*b, hub);
+    v = verify(*b);
+    CHECK(v["status"] == "passed" && v["tests_run"].size() == 1 && v["owed_run"][0]["status"] == "passed");
+    pending = pending_runs(*a);
+    CHECK(pending["total"] == 0 && pending["next"].get<std::string>().find("No run is owed") != npos);
+    CHECK(verify(*b)["tests_run"].empty() && !verify(*b).contains("owed_run"));
+
+    // Through the tools, and for a page.
+    McpServer mcp(*a);
+    CHECK(McpServer::tool_list().dump().find("\"hs_tests_pending\"") != npos);
+    auto listed = tool_call(mcp, "hs_tests_pending", json::object());
+    CHECK(!listed.error && listed.value["total"] == 0 && listed.value["machine"][0] == here);
+    CHECK(owed_peek(backend->project("demo", false)->native_repo()->store())["owed"].empty());
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}

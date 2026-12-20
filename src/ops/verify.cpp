@@ -10,6 +10,7 @@
 #include "ops/diff.h"
 #include "ops/import_render.h"
 #include "ops/known.h"
+#include "ops/owed.h"
 #include "ops/query.h"
 #include "ops/scope.h"
 #include "ops/tests.h"
@@ -358,6 +359,11 @@ void keep_verification(Repo& repo, const Hash& scope_work, const Hash& ns, nlohm
                                                  ? ", " + std::to_string(report["other_environments"].size()) + " not performed here (for other environments)"
                                                  : "") + note);
   if (status == "passed") {
+    try {  // no hub: this is where a state is accepted, so what it left out is owed from here (ops/owed.h)
+      if (!coordinated_by_hub(repo)) owed_pushed(repo, report);
+    } catch (std::exception& e) {
+      report["warnings"].push_back({{"name", "owed runs"}, {"problem", std::string("could not record them: ") + e.what()}});
+    }
     try {  // no hub: requests resolved on this branch are done now their tests passed
       if (int n = land_verified(repo)) report["requests_done"] = n;
     } catch (std::exception& e) {
@@ -414,8 +420,8 @@ nlohmann::json carry_verification(Repo& repo, const Hash& from) {
     const KnownFailure* k = known_failure_of(known, name, platform);
     t.erase("known");
     if (failed && k) t["known"] = k->reason, known_failed.push_back({{"name", name}, {"reason", k->reason}});
-    else if (failed) failures.push_back({{"name", name}, {"problem", "test failed"}});
-    else if (k) fixed.push_back(name);
+    else if (failed && !t.value("owed", false)) failures.push_back({{"name", name}, {"problem", "test failed"}});
+    else if (!failed && k) fixed.push_back(name);
     ran.push_back(t);
   }
   report["tests_run"] = ran;
@@ -619,6 +625,28 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
     it = test_rows.erase(it);
   }
   forget_results(repo, elsewhere);
+  // Runs owed to this machine's environment (ops/owed.h): tests that pushes from machines they
+  // are not for left out. With that push here they are run now. One that is not among this
+  // change's own tests is only reported: its failure is not this agent's.
+  std::set<std::string> owed_here, owed_only;
+  nlohmann::json owed_results = nlohmann::json::array();
+  if (!tests_only && state.empty()) {
+    std::map<std::string, bool> has;
+    for (auto& o : owed_list(repo)) {
+      std::string name = o.value("test", ""), commit = o.value("commit", "");
+      if (!has.count(commit)) has[commit] = in_history(repo, commit);
+      if (!has[commit]) continue;  // the change it is owed for is not in this state yet: after a pull
+      const TestEnvironment* flag = environment_of(envs, name);
+      if (flag && !flag->passes_in(machine)) continue;
+      auto row = row_of(name);
+      if (!row || !is_test_def(row->file, row->qname, &repo.config())) {
+        owed_results.push_back({{"test", name}, {"status", "gone"}});  // the test is no more
+        continue;
+      }
+      owed_here.insert(name);
+      if (test_rows.emplace(name, *row).second) owed_only.insert(name);
+    }
+  }
   if (!test_rows.empty()) {
     fs::path tree = repo.hs_dir() / "verify" / "tree";
     render_to(repo, tree, work_hash);
@@ -705,12 +733,20 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
             if (!x.empty()) su.push_back(x);
           j["suites"] = su;
         }
+        const bool only_owed = owed_only.count(r->qname) > 0;
+        if (only_owed) j["owed"] = true;
         if (one.code != 0) {
           j["output"] = one.output;
           if (is_known) j["known"] = is_known->reason, known_failed.push_back({{"name", r->qname}, {"reason", is_known->reason}});
-          else failures.push_back({{"name", r->qname}, {"problem", "test failed"}});
+          else if (!only_owed) failures.push_back({{"name", r->qname}, {"problem", "test failed"}});
         } else if (is_known) {
           known_fixed.push_back(r->qname);
+        }
+        if (owed_here.count(r->qname)) {
+          nlohmann::json res = {{"test", r->qname}, {"status", status}};
+          if (one.code != 0) res["output"] = one.output;
+          if (is_known) res["known"] = is_known->reason;
+          owed_results.push_back(res);
         }
         ran.push_back(j);
         Stmt rec(s.db(),
@@ -744,6 +780,28 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
 
   note_known(report, warnings, known_failed, known_fixed);
   note_elsewhere(report, warnings, elsewhere, machine);
+  // The state under test is the shared one (what the hub has; without a hub, the last commit): what
+  // owed tests did on it stands. With changes of this agent's on top, their results stand once pushed.
+  const bool committed = coordinated_by_hub(repo) ? work_hash == verify_base(repo) : work_hash == repo.head_ns_hash();
+  if (!owed_results.empty()) {
+    int passed = 0, failed = 0, gone = 0;
+    nlohmann::json brief = nlohmann::json::array();
+    for (auto& o : owed_results) {
+      std::string st = o.value("status", "");
+      bool is_known = o.contains("known");
+      passed += st == "passed", gone += st == "gone", failed += st == "failed" && !is_known;
+      brief.push_back({{"test", o["test"]}, {"status", is_known && st == "failed" ? "known failure" : st},
+                       {"counted", st == "failed" && !owed_only.count(o.value("test", ""))}});
+    }
+    report["owed_run"] = brief;
+    std::string text = std::to_string(owed_results.size() - gone) + " test run(s) owed to this environment were performed: " +
+                       std::to_string(passed) + " passed, " + std::to_string(failed) + " failed. Pushes from machines "
+                       "these tests are not for left them out (hs tests pending).";
+    if (failed) text += " A failure among them is not counted against your change unless your change reaches the test; "
+                        "it is recorded, and whoever pushed is told.";
+    if (!committed) text += " This state has changes the hub does not have: these results stand once it is pushed.";
+    warnings.push_back({{"name", "owed runs"}, {"problem", text}});
+  }
   std::string status = failures.empty() ? "passed" : "failed";
   report["status"] = status;
   report["tests_run"] = ran;
@@ -751,6 +809,14 @@ nlohmann::json verify(Repo& repo, bool all, const std::vector<std::string>& only
   report["warnings"] = warnings;
   if (tests_only) return report;  // a run of tests, not a verification of the state
   keep_verification(repo, scope.work, work_hash, report);
+  if (committed && !owed_results.empty()) {
+    try {
+      auto head = repo.head_commit();
+      owed_ran(repo, owed_results, head ? *head : std::string());
+    } catch (std::exception& e) {
+      report["warnings"].push_back({{"name", "owed runs"}, {"problem", std::string("could not report them: ") + e.what()}});
+    }
+  }
   audit.annotate({{"status",status},{"tests",ran.size()},{"failures",failures.size()},{"warnings",warnings.size()}});
   if(status!="passed")audit.error("verification failed");
   return report;

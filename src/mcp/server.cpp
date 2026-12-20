@@ -21,6 +21,7 @@
 #include "ops/layout.h"
 #include "ops/locks.h"
 #include "ops/known.h"
+#include "ops/owed.h"
 #include "ops/publish.h"
 #include "ops/reqs.h"
 #include "ops/sync.h"
@@ -53,7 +54,9 @@ static const char* kInstructions =
     "hs_verify (tests must pass in the environments they are for: a test for another operating system, "
     "or one that needs what only some machines have, is flagged with hs_tests_env, is then not performed "
     "on other machines, and the result lists it as not run; a test with no flag must pass everywhere; a "
-    "test that should pass here and cannot yet is recorded with its reason by hs_tests_known; a project "
+    "test that should pass here and cannot yet is recorded with its reason by hs_tests_known; the runs a "
+    "push left out are owed where the tests are for, hs_verify there performs them, and hs_tests_pending "
+    "lists them; a project "
     "new to the hub runs its whole test suite before its first push); hs_commit with a description of what changed, check the diff it returns, then "
     "hs_review your commit. A commit takes only what you wrote: other agents' uncommitted changes "
     "stay out of it, and hs_verify tests that same state. Give hs_verify and hs_commit names to "
@@ -685,6 +688,15 @@ json McpServer::tool_list() {
       tool("hs_push", "Send verified commits to the hub (run hs_verify and hs_commit first). Your locks travel with it.",
            {{"remote", prop("string", "Remote name (default 'origin')")}}),
       tool("hs_remotes", "Configured hubs (remotes)."),
+      tool("hs_tests_pending",
+           "The test runs pushes left out, by the environment the tests are for. A change is verified on one "
+           "machine; the tests it called for that are for other environments (hs_tests_env) were not performed "
+           "there, so each is owed a run where it is for. For every one: since when, whose push left it out and from "
+           "what machine, whether it was run since and failed (with what it said), and can_run_here. hs_verify on a "
+           "machine a test is for, once it has that push (hs_pull), runs it and reports the result: passed on "
+           "committed code settles it; failed marks it and tells the agent that pushed. An owed test that fails does "
+           "not fail your verification unless your own change reaches it.",
+           json::object()),
       tool("hs_tests_env",
            "The environments tests should pass in. A test can be flagged with operating systems (macos, windows, "
            "linux) and with names of your own for what only some machines have (private-data, gpu; a machine "
@@ -1130,6 +1142,7 @@ json McpServer::call_tool(const std::string& t, const json& a) {
                   "the reason and then not counted (hs_tests_known add).";
     return v;
   }
+  if (t == "hs_tests_pending") return pending_runs(r);
   if (t == "hs_tests_env") {
     std::string act = a.value("action", "list");
     std::vector<std::string> tests;

@@ -64,7 +64,7 @@ std::string get(const std::map<std::string, std::string>& o, const std::string& 
 const std::set<std::string> kReadTools = {"hs_status", "hs_state", "hs_files", "hs_read_file", "hs_queue", "hs_find", "hs_list", "hs_view", "hs_context", "hs_graph",
                                           "hs_locks", "hs_tests", "hs_missing_tests", "hs_diff", "hs_show",
                                           "hs_reviews", "hs_test_summary", "hs_log", "hs_history", "hs_requests",
-                                          "hs_requirements", "hs_requirement",
+                                          "hs_requirements", "hs_requirement", "hs_tests_pending",
                                           "hs_remotes", "hs_inbox", "hs_cleanup_plan", "hs_deletions",
                                           "hs_version", "hs_update_check", "hs_client_setup"};
 

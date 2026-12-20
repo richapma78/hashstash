@@ -14,6 +14,7 @@
 #include "hub/workspace.h"
 #include "ops/publish.h"
 #include "ops/repo.h"
+#include "ops/owed.h"
 #include "ops/reqs.h"
 #include "ops/tests.h"
 #include "ops/verify.h"
@@ -170,6 +171,8 @@ json bind_identity(const std::string& op, json req, const Principal& who) {
       req["actor"] = w;
     } else if (m == "subscribe" || m == "unsubscribe" || m == "events") {
       req["agent"] = w;
+    } else if (m == "owed") {
+      req["agent"] = w;  // what it ran, it ran
     } else if (m == "req") {
       // Requirements (ops/reqs.h): a worker key is for one piece of work, so
       // the requirement it claims, keeps open and finishes is that one. It may
@@ -480,6 +483,14 @@ json HubService::push(const std::string& project, ProjectStore& p, const json& r
     throw std::runtime_error("push: " + branch + " moved on the hub; pull and retry");
   p.log_push(branch, old_head, new_head, agent);
   int done = p.coord().land(landed, new_head);
+  // The tests this push could not perform where it was verified are owed a run where they are
+  // for; the ones it did perform there are run (ops/owed.h).
+  json owed;
+  try {
+    owed = p.coord().owed({{"op", "pushed"}, {"report", json::parse(report, nullptr, false)}, {"commit", new_head}, {"agent", agent}});
+  } catch (std::exception&) {
+    // The push stands: the list is a record of it, not a condition.
+  }
 
   // This agent's locks become the set it sent (released ones go to whoever queued).
   std::vector<LockRec> keep;
@@ -491,7 +502,9 @@ json HubService::push(const std::string& project, ProjectStore& p, const json& r
   Workspace* ws = workspace(p.name());
   if (ws && ws->repo().branch() == branch && publish_on_push(ws->repo()))
     backend_.enqueue({0, p.name(), "publish", branch});
-  return {{"head", new_head}, {"branch", branch}, {"requests_done", done}};
+  json answer = {{"head", new_head}, {"branch", branch}, {"requests_done", done}};
+  if (owed.is_object()) answer["owed"] = owed;
+  return answer;
 }
 
 json HubService::handle(const std::string& project, const std::string& op, const json& req_in,
@@ -499,7 +512,8 @@ json HubService::handle(const std::string& project, const std::string& op, const
   if (op == "create") return handle_op(project, op, req_in, {});
   Principal who = access_.authenticate(project, key);
   bool writes = kWriteOps.count(op) || (op == "coord" && kWriteCoord.count(req_in.value("method", ""))) ||
-                (op == "coord" && req_in.value("method", "") == "req" && requirement_call_writes(req_in));
+                (op == "coord" && req_in.value("method", "") == "req" && requirement_call_writes(req_in)) ||
+                (op == "coord" && req_in.value("method", "") == "owed" && owed_call_writes(req_in));
   if (writes && who.role.empty() && access_.required(project))
     throw std::runtime_error("project " + project + " needs an access key to change anything: ask your orchestrator "
                              "for one and set HS_WORK_KEY");

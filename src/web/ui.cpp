@@ -14,6 +14,7 @@
 #include "ops/locks.h"
 #include "ops/query.h"
 #include "ops/repo.h"
+#include "ops/owed.h"
 #include "ops/reqs.h"
 #include "ops/review.h"
 #include "ops/sync.h"
@@ -159,6 +160,7 @@ std::string page(const std::string& title, const std::string& project, const std
     };
     tab("Overview", "", "overview"); tab("Source", "/source", "source");
     tab("Commits", "/commits", "commits"); tab("Uncommitted", "/work", "work"); tab("Tests", "/tests", "tests");
+    tab("Owed runs", "/pending", "pending");
     tab("Requirements", "/requirements", "requirements");
     if (g_access_nav) tab("Access", "/access", "access");
     nav += "</nav></div>";
@@ -317,6 +319,7 @@ std::string project_home_page(Repo& repo, const std::string& project) {
   shortcut("/commits", "View commits", "Browse this project's history, changes and reviews.");
   shortcut("/work", "Uncommitted changes", "Inspect changes in this project's working state.");
   shortcut("/tests", "Tests", "View test results for this project.");
+  shortcut("/pending", "Owed runs", "Tests that pushes left out because they are for another environment, and where each is still to be run.");
   shortcut("/requirements", "Requirements", "What was asked of this project, who is working on it and what is implemented.");
   o += "</div>";
   if (auto head = repo.head_commit()) {
@@ -529,6 +532,51 @@ std::string requirement_badge(const json& r) {
     return "<span class=\"badge\">open: " + std::string(piece(r.value("next_work", ""))) + " next</span>" +
            (r.value("round", 1) > 1 ? " <span class=\"badge bad\">sent back " + std::to_string(r.value("round", 1) - 1) + "x</span>" : "");
   return "<span class=\"badge\">" + esc(status) + "</span>";
+}
+
+// Runs still owed (ops/owed.h): by the environment the tests are for.
+std::string pending_page(Repo& repo, const std::string& project) {
+  std::string base = "/ui/p/" + url_enc(project);
+  json all = owed_peek(repo.store());
+  std::string o = "<h1>Owed runs</h1><p class=\"meta\">A change is verified on the machine it is pushed from. The tests it "
+                  "called for that are for another environment (another operating system, or something only some machines "
+                  "have) were not performed there. Each is listed here until a machine it is for has run it against that "
+                  "change and it passed: <code>hs pull</code>, then <code>hs verify</code>, on such a machine.</p>";
+  if (all["owed"].empty()) {
+    bool elsewhere = false;
+    try {
+      elsewhere = coordinated_by_hub(repo);
+    } catch (std::exception&) {
+    }
+    o += elsewhere ? "<p>This store keeps none: this project's owed runs are kept by its hub. See them on the hub's pages, or with <code>hs tests pending</code>.</p>"
+                   : "<p>No run is owed: every test a push called for was performed in an environment it is for.</p>";
+    return page("Owed runs", project, o, "pending");
+  }
+  std::map<std::string, std::vector<json>> by_env;
+  size_t failed = 0;
+  for (auto& t : all["owed"]) by_env[t.value("env", "")].push_back(t), failed += t.value("status", "") == "failed";
+  o += "<p>" + std::to_string(all["owed"].size()) + " test run(s) owed in " + std::to_string(by_env.size()) + " environment(s)" +
+       (failed ? ", <span class=\"badge bad\">" + std::to_string(failed) + " failed where run</span>" : "") + ".</p>";
+  for (auto& [env, tests] : by_env) {
+    o += "<h2>" + esc(env) + " <span class=\"meta\">" + std::to_string(tests.size()) + " test(s)</span></h2>"
+         "<table><tr><th>Test</th><th>State</th><th>Owed since</th><th>Left out by</th><th>Last run where it is for</th></tr>";
+    for (auto& t : tests) {
+      bool bad = t.value("status", "") == "failed";
+      std::string commit = t.value("commit", ""), run;
+      if (t.contains("run")) {
+        std::string out = t["run"].value("output", "");
+        run = "failed on " + esc(t["run"].value("machine", "")) + ", " + esc(t["run"].value("on", "")) + ", run by " +
+              esc(t["run"].value("by", "")) + (out.empty() ? "" : "<div class=\"meta\">" + esc(out.substr(0, std::min<size_t>(out.find('\n'), 300))) + "</div>");
+      }
+      o += "<tr><td>" + esc(t.value("test", "")) + "</td><td><span class=\"badge " + std::string(bad ? "bad\">failed" : "warn\">not run yet") +
+           "</span></td><td class=\"meta\">" + esc(t.value("since_on", "")) + "</td><td>" + esc(t.value("by", "")) + ", from " +
+           esc(t.value("from", "")) + ", <a href=\"" + base + "/commit/" + esc(commit) + "\">#" + esc(short_hash(commit)) + "</a>" +
+           (t.value("pushes", 1LL) > 1 ? " <span class=\"meta\">(" + std::to_string(t.value("pushes", 1LL)) + " pushes)</span>" : "") +
+           "</td><td>" + run + "</td></tr>";
+    }
+    o += "</table>";
+  }
+  return page("Owed runs", project, o, "pending");
 }
 
 std::string requirements_page(Repo& repo, const std::string& project) {
@@ -875,6 +923,9 @@ void mount_ui(httplib::Server& srv, const UiSite& site_in) {
   });
   srv.Get(P + "/work", [=](const httplib::Request& req, httplib::Response& res) {
     guarded(res, [&](const UiSite& view) { return work_page(need_repo(view, req.matches[1]), req.matches[1], req); });
+  });
+  srv.Get(P + "/pending", [=](const httplib::Request& req, httplib::Response& res) {
+    guarded(res, [&](const UiSite& view) { return pending_page(need_repo(view, req.matches[1]), req.matches[1]); });
   });
   srv.Get(P + "/requirements", [=](const httplib::Request& req, httplib::Response& res) {
     guarded(res, [&](const UiSite& view) { return requirements_page(need_repo(view, req.matches[1]), req.matches[1]); });

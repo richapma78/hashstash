@@ -160,7 +160,7 @@ hs push
 4. **Record what should pass here and cannot yet**, with the reason: `hs tests known add --failing "<glob>" --reason "..."`. Not a test your change broke.
 5. `hs commit`, `hs push`. The run already made counts with the new rules, so nothing runs twice.
 
-Do them in that order: once the first two are right, what still fails is what the rules are for. They are stored with the project (`hs-test-environments.txt`, `hs-known-failures.txt`), so every machine reads the same ones. On the machine the other tests are for, `hs verify --all` runs every test that is for it. See *Tests and the environments they pass in* and *Tests known to fail* in the [manual](MANUAL.md).
+Do them in that order: once the first two are right, what still fails is what the rules are for. They are stored with the project (`hs-test-environments.txt`, `hs-known-failures.txt`), so every machine reads the same ones. The tests a push leaves out are owed a run where they are for: the hub lists them (`hs tests pending`, the project's Owed runs page), and `hs verify` on such a machine, after `hs pull`, runs them and reports what they did. See *Tests and the environments they pass in* and *Tests known to fail* in the [manual](MANUAL.md).
 
 A large suite takes as long in `hs verify` as it does on its own; run it where a long command is not cut off (in the background, or from a terminal).
 

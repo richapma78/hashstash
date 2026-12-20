@@ -389,10 +389,12 @@ json push(Repo& repo, HubTransport& hub, const std::string& remote, const std::s
     if (st.human_reviewed) ++human;
     else if (st.ai_reviewed) ++ai;
   }
-  (void)res;
-  return {{"branch", branch}, {"head", *head}, {"uploaded", uploaded}, {"reviews_sent", sent},
-          {"commits", commits}, {"human_reviewed", human}, {"ai_reviewed_only", ai},
-          {"unreviewed", commits - human - ai}};
+  json out = {{"branch", branch}, {"head", *head}, {"uploaded", uploaded}, {"reviews_sent", sent},
+              {"commits", commits}, {"human_reviewed", human}, {"ai_reviewed_only", ai},
+              {"unreviewed", commits - human - ai}};
+  // Tests this push could not perform here, now owed a run where they are for (ops/owed.h).
+  if (res.contains("owed") && res["owed"].is_object()) out["owed"] = res["owed"];
+  return out;
 }
 
 json pull(Repo& repo, HubTransport& hub, const std::string& remote, const std::string& branch_in) {
