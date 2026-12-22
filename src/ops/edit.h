@@ -9,6 +9,8 @@
 //   # @hs:edit <qname> base=<hash prefix> key=<lock key>   replace a definition
 //   # @hs:new <file>[:<Container>] [after=<name>]   add definitions
 //   # @hs:delete <qname>                      delete a definition
+// What is not a definition - a text between definitions, a stored file that
+// is not split - is opened as an exact copy instead (ops/edit_texts.h).
 #include <string>
 #include <vector>
 
@@ -24,6 +26,8 @@ struct EditOutcome {
   std::string error;
   std::vector<std::string> changed;  // qualified names stored by this edit
   std::vector<std::string> removed;
+  std::vector<std::string> texts;    // texts between definitions and whole files stored by this edit
+  std::string note;                  // something to tell whoever ran it (a copy closed unchanged)
   std::vector<SizeWarning> size_warnings;
   std::vector<TestWarning> test_warnings;
 };
@@ -56,10 +60,17 @@ void commit_edits(Repo& repo, const Namespace& ns, std::vector<EditOutcome*> out
 
 // Locks the definitions and writes them into scratch files, each section with
 // the hash it was opened at and the key of its lock. Returns the files.
-// locks, if given, receives the lock taken for each name.
+// A name that is not a definition's (text:<id>, top:<file>, end:<file>, a
+// stored file that is not split) is locked and opened as an exact copy
+// (ops/edit_texts.h); its path is among the files returned.
+// locks, if given, receives the lock taken for each name; notes, what the
+// agent should be told (a copy put aside because the stored text changed).
 std::vector<fs::path> open_for_edit(Repo& repo, const std::vector<std::string>& names,
-                                    std::vector<LockInfo>* locks = nullptr);
-// Adds an empty "new" section for a file/container to the scratch file.
+                                    std::vector<LockInfo>* locks = nullptr,
+                                    std::vector<std::string>* notes = nullptr);
+// Adds an empty "new" section for a file/container to the scratch file. For a
+// file that is not code (no language splits it): an empty copy to write the
+// new file in.
 fs::path open_new(Repo& repo, const std::string& where, const std::string& after);
 
 struct ScratchResult {
@@ -69,6 +80,8 @@ struct ScratchResult {
 // reason is recorded as the change context of every definition it touches.
 // An edit section is stored only under the lock it was opened with: its key
 // must still be the key of the agent's lock, and its base the stored version.
+// The open copies (ops/edit_texts.h) are stored by the same call, under the
+// same two conditions.
 std::vector<ScratchResult> apply_scratch(Repo& repo, const std::string& reason = "");
 std::vector<fs::path> scratch_files(Repo& repo);
 

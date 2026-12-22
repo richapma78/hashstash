@@ -34,6 +34,10 @@ Code lives in the database. There is no checked-out working tree of source files
 2. `hs update` parses the scratch file, stores each changed definition under its
    new hash, and repoints its name. Nothing is ever overwritten: old hashes remain
    in history.
+   What is not a definition is opened by `hs edit` as an exact copy instead of a
+   section: a text between definitions (`text:<id>`, `top:<file>`, `end:<file>`)
+   and a stored file that is not split (`<file>`). See "Texts and whole files from
+   the command line" in section 6.
 3. `hs commit -m "..."` records the last commit plus what the committing agent wrote
    (section 7a): in a store with one agent, the new namespace state.
 4. `hs render` generates source files into an output folder for compilers, test
@@ -564,6 +568,51 @@ so they follow renames, roll back with history and sync with pushes.
   that carries the commit releases them (handing one on earlier would give the next
   agent the old text and get the push refused). A lock whose work was rolled back is
   released at once.
+
+### Texts and whole files from the command line
+
+`hs edit` opens two things that are not definitions (`src/ops/edit_texts.*`): a text
+between definitions, and a stored file that is not split. Neither fits a section of
+a scratch file. Their blank lines and line endings count, and a document has no
+comment syntax to carry a section header. So each is written out as an exact copy
+under the agent's scratch folder (`text/<file>.<id>.<ext>`, `files/<path>`), and
+`open.json` beside the copies keeps, for each, the hash of the text it was copied
+from and the key of its lock. `hs update` stores a copy under the same two
+conditions as a section: the key is the key of the agent's lock now, and the stored
+text is still the one the copy was made from. A refusal leaves the copy as the
+agent wrote it and says how to work the change into the new text; opening it again
+puts the agent's version aside as `<copy>.mine`.
+
+* **Naming.** `text:<id>` is a text row by the id `hs layout` shows. `top:<file>`
+  and `end:<file>` are the text before the first and after the last block of a
+  file, and stand for an empty new text when there is none.
+* **The lock on a text.** Its target is `text:` and a hash of the file, the
+  definition the text is in, and the text itself. A row's id would not do: every
+  store numbers its own rows, and two stores at the same commit must ask the hub
+  for the same lock. Its name is `<file>:<definition>#text:<id>`, so the rule that
+  keeps overlapping regions apart applies as it does to a fragment: a lock on the
+  definition the text is in, or on the whole file, covers it, and a lock on a
+  neighbouring definition does not. With a hub it is kept after a commit until the
+  push that carries the change, like the lock on a definition.
+* **A whole file** is locked as `file:<path>`, as `hs_write_blob` does.
+* **A text stays a text.** Before a text is stored, the file's language splits the
+  file as it is and as it would become. The two must hold the same definitions in
+  the same order, and every definition outside the text must be where and what it
+  was (the ones the text is in grow or shrink by the change). Otherwise the update
+  is refused and names the definition and the case: a definition written into the
+  text, one swallowed by it, a comment that would attach to the definition below,
+  or text written past the last line of the definition it is in. New definitions go
+  in with `@hs:new`. The check is by the language's own splitting, so a function
+  the language does not recognise and keeps as text can still be edited as text.
+* **What is written.** Only the text's row: the file's tree is changed at that one
+  place, every definition the text is in is rebuilt around it, and no other
+  definition is stored again. Several texts of one file in one update are applied
+  from the end of the file backwards, since where a text stands is read from the
+  rows as they are. Line endings follow the stored file.
+* **Not covered.** A text cannot be added between two definitions that have none
+  between them (other than at the top and end of the file). The MCP tools do not
+  open texts: over MCP a text between definitions is still changed by sending the
+  file with `hs_import_file`.
 
 ### Writing under a lock: key, original text, new text
 
@@ -1153,8 +1202,12 @@ hs find <text>                   search the index
 hs context <name>                code, notes, context history, tests, graph, changes
 hs edit <name>...                lock and open definitions in a scratch file (each section
                                  carries its lock's key; says how long the locks last)
-hs new <file>[:<Class>]          add a section for new code
-hs update [-m reason]            store edits from the scratch file
+hs edit text:<id> | top:<file> | end:<file>
+                                 lock and open a text between definitions as an exact copy
+hs edit <file>                   lock and open a stored file that is not split, whole
+hs new <file>[:<Class>]          add a section for new code; an empty copy for a new file
+                                 that is not code
+hs update [-m reason]            store edits from the scratch file and the open copies
 hs rm <name>                     delete a definition
 hs layout <file>                 the file's rows in order: definitions and the texts between them
 hs move <block>... --before <block> | --after <block> | --up[=n] | --down[=n]

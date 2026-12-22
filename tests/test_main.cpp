@@ -6330,3 +6330,306 @@ TEST(runs_left_out_by_a_push_are_owed_where_the_tests_are_for) {
   std::error_code ec;
   fs::remove_all(dir, ec);
 }
+
+#include "ops/edit_texts.h"
+
+// A stored file with exactly these bytes: split when a language handles its
+// path, whole when none does.
+static void store_test_file(Repo& repo, const std::string& file, const std::string& bytes) {
+  Namespace ns = repo.work_ns(), previous = ns;
+  ns.files[file] = store_file(repo.store(), file, bytes);
+  fix_lineage(repo.store(), ns, &previous);
+  repo.set_work_ns(ns, "import", "fixture");
+}
+
+static std::string file_text(Repo& repo, const std::string& file) {
+  return render_entry(repo.store(), repo.work_ns().files.at(file));
+}
+
+// The id of the text row of file whose text is this.
+static std::string text_row(Repo& repo, const std::string& file, const std::string& text) {
+  for (auto& r : work_rows_layout(repo, file))
+    if (r.type == 't' && r.text == text) return r.id;
+  return "";
+}
+
+TEST(edit_opens_the_texts_between_definitions) {
+  fs::path dir = temp_dir("edit_texts");
+  const std::string npos_text = "#include <string>\n\nnamespace app {\n\nint one() { return 1; }\n\nint two() {\n  return 2;\n}\n\n}  // namespace app\n";
+  {
+    auto r = Repo::init(dir, "texts");
+    r->set_agent("alice");
+    store_test_file(*r, "src/a.cpp", npos_text);
+    store_test_file(*r, "src/m.py", "def first():\n    return 1\n\n\ndef second():\n    return 2\n");
+    store_test_file(*r, "src/w.cpp", "int w() {\r\n  return 1;\r\n}\r\n\r\nint v() {\r\n  return 2;\r\n}\r\n");
+    commit(*r, "initial");
+    IndexRow one = resolve_name(*r, "src/a.cpp:app.one"), app = resolve_name(*r, "src/a.cpp:app");
+
+    // The text at the top of a file: its includes. It is opened as an exact copy.
+    std::vector<LockInfo> locks;
+    auto files = open_for_edit(*r, {"top:src/a.cpp"}, &locks);
+    CHECK(files.size() == 1 && locks.size() == 1 && read_file(files[0]) == "#include <string>\n\n");
+    CHECK(locks[0].holder == "alice" && starts_with(locks[0].target, "text:") && starts_with(locks[0].name, "src/a.cpp:#text:"));
+    CHECK(open_copies(*r) == files && scratch_files(*r).empty());
+    write_file(files[0], "#include <string>\n#include <vector>\n\n");
+    auto done = apply_scratch(*r, "vector is needed");
+    CHECK(done.size() == 1 && done[0].outcome.ok && done[0].outcome.texts.size() == 1 && done[0].outcome.changed.empty());
+    CHECK(file_text(*r, "src/a.cpp") == "#include <string>\n#include <vector>\n" + npos_text.substr(18));
+    CHECK(open_copies(*r).empty() && !fs::exists(files[0]));
+    // Nothing else of the file was written: its definitions are the ones they were.
+    CHECK(resolve_name(*r, "src/a.cpp:app.one").hash == one.hash && resolve_name(*r, "src/a.cpp:app.one").lineage == one.lineage);
+    CHECK(resolve_name(*r, "src/a.cpp:app").hash == app.hash);
+    CHECK(work_rows_check(*r).empty());
+
+    // A text inside a definition, by its id: the definition it is in changes with it, and keeps its lineage.
+    std::string closing = text_row(*r, "src/a.cpp", "\n}  // namespace app\n");
+    CHECK(!closing.empty());
+    files = open_for_edit(*r, {"text:" + closing}, &locks);
+    CHECK(read_file(files[0]) == "\n}  // namespace app\n" && locks.back().name == "src/a.cpp:app#text:" + closing);
+    write_file(files[0], "\n}  // app\n");
+    done = apply_scratch(*r, "shorter");
+    CHECK(done.size() == 1 && done[0].outcome.ok);
+    CHECK(ends_with(file_text(*r, "src/a.cpp"), "}\n\n}  // app\n"));
+    CHECK(resolve_name(*r, "src/a.cpp:app").hash != app.hash && resolve_name(*r, "src/a.cpp:app").lineage == app.lineage);
+    CHECK(resolve_name(*r, "src/a.cpp:app.one").hash == one.hash);
+    CHECK(text_row(*r, "src/a.cpp", "\n}  // app\n") == closing);  // the row is the same row
+
+    // A text holds no definitions and may not change the ones around it.
+    std::string between = text_row(*r, "src/a.cpp", "\n");
+    std::string before = file_text(*r, "src/a.cpp");
+    files = open_for_edit(*r, {"text:" + between});
+    write_file(files[0], "\nint extra() { return 3; }\n\n");
+    done = apply_scratch(*r, "a function in a text");
+    CHECK(done.size() == 1 && !done[0].outcome.ok && done[0].outcome.error.find("add the function extra") != std::string::npos);
+    CHECK(done[0].outcome.error.find("hs new src/a.cpp:app") != std::string::npos);
+    write_file(files[0], "\n/* never closed\n");
+    done = apply_scratch(*r, "a comment that swallows what follows");
+    CHECK(done.size() == 1 && !done[0].outcome.ok && done[0].outcome.error.find("take away the function two") != std::string::npos);
+    write_file(files[0], "\n// directly above two\n");  // its language makes that comment part of two
+    done = apply_scratch(*r, "a comment on the next definition");
+    CHECK(done.size() == 1 && !done[0].outcome.ok && done[0].outcome.error.find("become part of the function two") != std::string::npos);
+    CHECK(file_text(*r, "src/a.cpp") == before && fs::exists(files[0]));  // refused whole, and what was written is kept
+    write_file(files[0], "\n// two halves\n\n");
+    done = apply_scratch(*r, "a comment of its own");
+    CHECK(done.size() == 1 && done[0].outcome.ok);
+    CHECK(file_text(*r, "src/a.cpp").find("return 1; }\n\n// two halves\n\nint two() {") != std::string::npos);
+
+    // A copy that was not changed is closed and nothing is stored; one the agent deleted is given up.
+    files = open_for_edit(*r, {"top:src/a.cpp", "text:" + closing});
+    CHECK(files.size() == 2);
+    fs::remove(files[0]);
+    Hash state = r->work_ns_hash();
+    done = apply_scratch(*r, "nothing");
+    CHECK(done.size() == 1 && done[0].outcome.ok && done[0].outcome.texts.empty() && !done[0].outcome.note.empty());
+    CHECK(r->work_ns_hash() == state && open_copies(*r).empty());
+
+    // No text there yet: top: and end: open an empty one. Line endings follow the stored file, and a text
+    // ends its last line when something follows it.
+    files = open_for_edit(*r, {"top:src/w.cpp", "end:src/m.py"});
+    CHECK(files.size() == 2 && read_file(files[0]).empty() && read_file(files[1]).empty());
+    for (auto& p : files) {
+      if (ends_with(to_generic(p), ".py")) write_file(p, "\n\nif __name__ == \"__main__\":\n    print(second())\n");
+      else write_file(p, "#include <x>");
+    }
+    done = apply_scratch(*r, "an include and module code");
+    CHECK(done.size() == 2 && done[0].outcome.ok && done[1].outcome.ok);
+    CHECK(starts_with(file_text(*r, "src/w.cpp"), "#include <x>\r\nint w() {\r\n"));
+    CHECK(ends_with(file_text(*r, "src/m.py"), "    return 2\n\n\nif __name__ == \"__main__\":\n    print(second())\n"));
+    CHECK(work_rows_check(*r).empty());
+    // Now there is one: the same names open it.
+    files = open_for_edit(*r, {"end:src/m.py"});
+    CHECK(starts_with(read_file(files[0]), "\n\nif __name__"));
+    // The last lines of a definition are a text inside it: what is written after them would stand outside it.
+    auto inside = open_for_edit(*r, {"text:" + closing});
+    write_file(inside[0], "\n}  // app\n// after the namespace\n");
+    done = apply_scratch(*r, "past the end");
+    CHECK(done.size() == 2 && !done[1].outcome.ok && done[1].outcome.error.find("reach past the end of the namespace app") != std::string::npos);
+    // Three texts of one file in one update, one of them new.
+    auto more = open_for_edit(*r, {"top:src/a.cpp", "text:" + closing, "end:src/a.cpp"});
+    CHECK(more.size() == 3);
+    for (auto& p : more) {
+      std::string t = read_file(p);
+      write_file(p, starts_with(t, "#include") ? "#include <map>\n" + t : t.empty() ? "// end of file\n" : "\n}  // the app\n");
+    }
+    done = apply_scratch(*r, "three texts");
+    CHECK(done.size() == 3 && done[0].outcome.ok && done[1].outcome.ok && done[2].outcome.ok);
+    CHECK(starts_with(file_text(*r, "src/a.cpp"), "#include <map>\n#include <string>\n"));
+    CHECK(ends_with(file_text(*r, "src/a.cpp"), "}\n\n}  // the app\n// end of file\n"));
+    CHECK(work_rows_check(*r).empty() && commit(*r, "texts").commit.size() > 0);
+
+    // What hs edit says to a name that is a split file, and to a text that is not there.
+    std::string said;
+    try { open_for_edit(*r, {"src/a.cpp"}); } catch (std::exception& e) { said = e.what(); }
+    CHECK(said.find("split into definitions") != std::string::npos && said.find("top:src/a.cpp") != std::string::npos);
+    said.clear();
+    try { open_for_edit(*r, {"text:Tnone"}); } catch (std::exception& e) { said = e.what(); }
+    CHECK(said.find("hs layout") != std::string::npos);
+
+    // What a change would do to the definitions, by itself.
+    const Language& cpp = *language_for_path("x.cpp");
+    std::string src = "int a() { return 1; }\n\nint b() { return 2; }\n";
+    CHECK(definitions_changed_by(cpp, src, "int a() { return 1; }\n\n// note\n\nint b() { return 2; }\n", 22, 1).empty());
+    CHECK(definitions_changed_by(cpp, src, "int a() { return 1; }\nint b() { return 2; }\n", 22, 1).empty());
+    CHECK(definitions_changed_by(cpp, src, "int a() { return 1; }\nint c() { return 3; }\nint b() { return 2; }\n", 22, 1).find("add the function c") != std::string::npos);
+  }
+  fs::remove_all(dir);
+}
+
+TEST(edit_opens_stored_files_that_are_not_split) {
+  fs::path dir = temp_dir("edit_files");
+  {
+    auto r = Repo::init(dir, "files");
+    r->set_agent("alice");
+    store_test_file(*r, "docs/NOTES.md", "# Title\n\nSome text.\n");
+    store_test_file(*r, "data/blob.bin", std::string("\x00\x01\x02 not text", 12));
+    store_test_code(*r, "calc.py", "def one():\n    return 1\n");
+    commit(*r, "initial");
+
+    std::vector<LockInfo> locks;
+    auto files = open_for_edit(*r, {"docs/NOTES.md"}, &locks);
+    CHECK(files.size() == 1 && read_file(files[0]) == "# Title\n\nSome text.\n" && ends_with(to_generic(files[0]), "/files/docs/NOTES.md"));
+    CHECK(locks.size() == 1 && locks[0].target == "file:docs/NOTES.md" && locks[0].name == "docs/NOTES.md");
+    write_file(files[0], "# Title\n\nSome text.\n\nMore.\n");
+    auto done = apply_scratch(*r, "more");
+    CHECK(done.size() == 1 && done[0].outcome.ok && done[0].outcome.texts == std::vector<std::string>{"docs/NOTES.md"});
+    CHECK(file_text(*r, "docs/NOTES.md") == "# Title\n\nSome text.\n\nMore.\n" && open_copies(*r).empty());
+
+    // With a definition's section in the same update.
+    files = open_for_edit(*r, {"one", "docs/NOTES.md"});
+    CHECK(files.size() == 2);
+    for (auto& p : files) {
+      std::string t = read_file(p);
+      if (ends_with(to_generic(p), "NOTES.md")) write_file(p, t + "\nAnd one is two now.\n");
+      else write_file(p, t.replace(t.find("return 1"), 8, "return 2"));
+    }
+    done = apply_scratch(*r, "one is two");
+    CHECK(done.size() == 2 && done[0].outcome.ok && done[1].outcome.ok);
+    CHECK(ends_with(file_text(*r, "docs/NOTES.md"), "More.\n\nAnd one is two now.\n"));
+    CHECK(render_def(r->store(), resolve_name(*r, "one").hash) == "def one():\n    return 2\n");
+    commit(*r, "two");
+
+    // While alice has it open nobody else can open it. Once her lock has run out bob changes it, and her
+    // copy, made from the text before his, is refused and kept.
+    files = open_for_edit(*r, {"docs/NOTES.md"});
+    write_file(files[0], "# Title\n\nAlice's version.\n");
+    r->set_agent("bob");
+    bool blocked = false;
+    try { open_for_edit(*r, {"docs/NOTES.md"}); } catch (const LockedError&) { blocked = true; }
+    CHECK(blocked);
+    expire_lock(*r, "file:docs/NOTES.md");
+    auto bobs = open_for_edit(*r, {"docs/NOTES.md"});
+    CHECK(bobs[0] != files[0]);
+    write_file(bobs[0], "# Title\n\nBob's version.\n");
+    done = apply_scratch(*r, "bob");
+    CHECK(done.size() == 1 && done[0].outcome.ok);
+    commit(*r, "bob");
+    r->set_agent("alice");
+    done = apply_scratch(*r, "alice");
+    CHECK(done.size() == 1 && !done[0].outcome.ok && done[0].outcome.error.find("not the text it was when you opened it") != std::string::npos);
+    CHECK(file_text(*r, "docs/NOTES.md") == "# Title\n\nBob's version.\n" && read_file(files[0]) == "# Title\n\nAlice's version.\n");
+    // Opening it again gives her the text as it is now, and what she wrote beside it.
+    std::vector<std::string> notes;
+    auto again = open_for_edit(*r, {"docs/NOTES.md"}, nullptr, &notes);
+    fs::path mine = again[0];
+    mine += ".mine";
+    CHECK(again == files && read_file(again[0]) == "# Title\n\nBob's version.\n");
+    CHECK(notes.size() == 1 && fs::exists(mine) && read_file(mine) == "# Title\n\nAlice's version.\n");
+    write_file(again[0], "# Title\n\nBob's version, and Alice's.\n");
+    // Stored only under the lock it was opened with: a key from an earlier hold is refused.
+    release_lock(*r, "file:docs/NOTES.md");
+    acquire_lock(*r, "file:docs/NOTES.md", "docs/NOTES.md");
+    age_lock(*r, "file:docs/NOTES.md", 60);  // a hold taken at another time: another key
+    done = apply_scratch(*r, "both");
+    CHECK(done.size() == 1 && !done[0].outcome.ok && done[0].outcome.error.find("from an earlier lock") != std::string::npos);
+    open_for_edit(*r, {"docs/NOTES.md"});  // the copy stays as she wrote it and gets the key of the lock held now
+    CHECK(read_file(again[0]) == "# Title\n\nBob's version, and Alice's.\n");
+    done = apply_scratch(*r, "both");
+    CHECK(done.size() == 1 && done[0].outcome.ok && file_text(*r, "docs/NOTES.md") == "# Title\n\nBob's version, and Alice's.\n");
+    fs::remove(mine);
+
+    // A new file that is not code: written in an empty copy.
+    fs::path fresh = open_new(*r, "docs/NEW.md", "");
+    CHECK(read_file(fresh).empty() && apply_scratch(*r, "nothing yet").empty() && fs::exists(fresh));
+    write_file(fresh, "# New\n");
+    done = apply_scratch(*r, "a new document");
+    CHECK(done.size() == 1 && done[0].outcome.ok && file_text(*r, "docs/NEW.md") == "# New\n");
+    CHECK(lock_on(*r, "file:docs/NEW.md").has_value() && open_copies(*r).empty());
+    std::string said;
+    try { open_new(*r, "docs/NEW.md", ""); } catch (std::exception& e) { said = e.what(); }
+    CHECK(said.find("stored already") != std::string::npos);
+
+    // Not text: nothing to edit in place.
+    said.clear();
+    try { open_for_edit(*r, {"data/blob.bin"}); } catch (std::exception& e) { said = e.what(); }
+    CHECK(said.find("is not text") != std::string::npos && !lock_on(*r, "file:data/blob.bin").has_value());
+  }
+  fs::remove_all(dir);
+}
+
+TEST(a_text_lock_and_the_locks_around_it) {
+  fs::path dir = temp_dir("edit_text_locks");
+  {
+    auto r = Repo::init(dir, "locks");
+    r->set_agent("alice");
+    store_test_file(*r, "src/a.cpp", "#include <string>\n\nnamespace app {\n\nint one() { return 1; }\n\nint two() { return 2; }\n\n}  // namespace app\n");
+    commit(*r, "initial");
+    std::string opening = text_row(*r, "src/a.cpp", "namespace app {\n\n");
+    IndexRow app = resolve_name(*r, "src/a.cpp:app"), one = resolve_name(*r, "src/a.cpp:app.one");
+    auto taken = [&](const std::string& target, const std::string& name) {
+      try {
+        acquire_lock(*r, target, name);
+      } catch (const LockedError&) {
+        return false;
+      }
+      release_lock(*r, target);
+      return true;
+    };
+    // Alice has a text inside app open.
+    open_for_edit(*r, {"text:" + opening});
+    CopyLock held = copy_lock(*r, "text:" + opening);
+    CHECK(held.name == "src/a.cpp:app#text:" + opening && held.handle == "text:" + opening);
+    CHECK(copy_lock(*r, held.name).target == held.target && names_copy_lock(*r, held.name) && !names_copy_lock(*r, "src/a.cpp:app.one"));
+    r->set_agent("bob");
+    bool blocked = false;
+    try { open_for_edit(*r, {"text:" + opening}); } catch (const LockedError& e) { blocked = e.name == held.name; }
+    CHECK(blocked);
+    CHECK(!taken(app.lineage, app.qname));          // the definition the text is in: its whole text is out
+    CHECK(!taken("file:src/a.cpp", "src/a.cpp"));   // the whole file
+    CHECK(taken(one.lineage, one.qname));           // a definition beside it
+    CopyLock top = copy_lock(*r, "top:src/a.cpp");
+    CHECK(top.target != held.target && taken(top.target, top.name));  // another text of the file
+    // And the other way round: bob holds app, so alice cannot open a text inside it; a text outside it she can.
+    r->set_agent("alice");
+    release_lock(*r, held.target);
+    r->set_agent("bob");
+    acquire_lock(*r, app.lineage, app.qname);
+    r->set_agent("alice");
+    blocked = false;
+    try { open_for_edit(*r, {"text:" + opening}); } catch (const LockedError&) { blocked = true; }
+    CHECK(blocked);
+    CHECK(open_for_edit(*r, {"top:src/a.cpp"}).size() == 1);
+  }
+  fs::remove_all(dir);
+}
+
+TEST(new_code_is_indented_like_the_definition_it_follows) {
+  fs::path dir = temp_dir("edit_new_indent");
+  {
+    auto r = Repo::init(dir, "indent");
+    r->set_agent("alice");
+    // The first member of the namespace is indented, the others are not.
+    store_test_file(*r, "src/n.cpp", "namespace n {\n\n    int odd() { return 0; }\n\nint plain() { return 1; }\n\n}  // namespace n\n");
+    Namespace ns = r->work_ns();
+    auto added = add_def(*r, ns, "src/n.cpp", "n", "plain", "int after_plain() { return 2; }\n", "next to plain");
+    CHECK(added.ok);
+    commit_edits(*r, ns, {&added});
+    ns = r->work_ns();
+    auto second = add_def(*r, ns, "src/n.cpp", "n", "odd", "int after_odd() { return 3; }\n", "next to odd");
+    CHECK(second.ok);
+    commit_edits(*r, ns, {&second});
+    std::string text = file_text(*r, "src/n.cpp");
+    CHECK(text.find("\nint after_plain() { return 2; }\n") != std::string::npos);
+    CHECK(text.find("\n    int after_odd() { return 3; }\n") != std::string::npos);
+  }
+  fs::remove_all(dir);
+}

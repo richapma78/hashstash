@@ -344,6 +344,12 @@ bool covers_unpushed(const Unpushed& u, const LockInfo& l) {
     if ((a == u.hub.files.end()) != (b == u.work.files.end())) return true;
     return a != u.hub.files.end() && (a->second.kind != b->second.kind || a->second.hash != b->second.hash);
   }
+  if (starts_with(l.target, "text:")) {
+    // A text between definitions (ops/edit_texts.h), named "<file>:<definition>#text:<id>": texts of its file changed.
+    std::string file = l.name.substr(0, l.name.find(':'));
+    for (auto& f : u.diff.files_glue_changed)
+      if (f == file) return true;
+  }
   for (auto& c : u.diff.defs)
     if (c.lineage == l.target || checkout_names_overlap(c.old_name, l.name) || checkout_names_overlap(c.new_name, l.name))
       return true;

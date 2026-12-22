@@ -36,10 +36,21 @@ Browse
 Edit (code lives in the store; edits happen in scratch files)
   hs edit <name>...                   lock definitions and open them for editing; says how long
                                       the locks last (store your edits within that time)
-  hs new <file>[:<Class>] [--after n] add a section for new code
-  hs update [-m reason]               store the edits from the scratch files: each is stored only
-                                      under the lock it was opened with (its key is in the section
-                                      header) and if the definition is still as it was opened
+  hs edit text:<id> | top:<file> | end:<file>
+                                      the same for a text between definitions (includes, imports,
+                                      comments, constants, module code): opened as an exact copy
+                                      to change in place. hs layout <file> lists the ids; top: and
+                                      end: are the text before the first and after the last
+                                      definition, empty when there is none yet. A text may not
+                                      add, remove or move definitions
+  hs edit <file>                      the same for a stored file that is not split into
+                                      definitions (a document, a build file): the whole file
+  hs new <file>[:<Class>] [--after n] add a section for new code; for a file that is not code, an
+                                      empty copy to write the new file in
+  hs update [-m reason]               store the edits from the scratch files and the copies: each
+                                      is stored only under the lock it was opened with (its key is
+                                      in the section header, a copy's beside it in open.json) and
+                                      if what it was opened from is still what is stored
   hs rm <name>                        delete a definition
   hs rm --file <path>...              delete whole files (or every file under a folder)
   hs layout <file>                    the file's rows in order: definitions, and the texts between

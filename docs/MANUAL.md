@@ -166,7 +166,9 @@ on the command line (`hs find`, `hs graph`), for agents (`hs_find`, `hs_context`
 
 To change a block, an agent first takes its **lock**.
 
-* A lock covers one block (a definition or a fragment), never a whole file.
+* A lock covers one block (a definition, a fragment, or a text between
+  definitions), never a whole file. Only a file that is not split into blocks, such
+  as a document, is locked whole.
 * A lock lasts a **fixed time** from the moment it is taken — five minutes unless
   the project says otherwise — and is never renewed or extended. An agent is told
   the real end time and must write, verify, commit and push inside it. A crashed
@@ -254,6 +256,56 @@ the matching tools:
 A person editing by hand uses a *scratch file*: `hs edit net.parse_header` locks
 the function and writes it to a small file; you edit that file in any editor;
 `hs update` reads it back and stores what changed.
+
+### Editing what is not a definition
+
+Two things are not definitions, and `hs edit` opens them too. Each is locked and
+given to you as an **exact copy** in your scratch folder, which you change in place
+with any editor; `hs update` stores it.
+
+| What | How to open it |
+|---|---|
+| A text between definitions: includes, imports, comments, constants, module code, the first and last lines of a class | `hs edit text:<id>`, with the id `hs layout <file>` shows |
+| The text at the top of a file, before its first definition | `hs edit top:<file>` |
+| The text at the end of a file, after its last definition | `hs edit end:<file>` |
+| A stored file that is not split into definitions: a document, a build file, JSON | `hs edit <file>` |
+| A new file that is not code | `hs new <file>` |
+
+`top:` and `end:` give you an empty copy when the file has no text there yet, so
+an include can be added to a file that starts with a function, and module code to
+one that ends with one.
+
+The same rules hold as for a definition:
+
+* The copy is stored only under the lock it was opened with, and only if the stored
+  text is still the one it was copied from. If someone changed it meanwhile, the
+  update is refused and says what to do: open it again (your version is kept beside
+  the new copy as `<copy>.mine`), see what changed, work your change in, update.
+* A lock on a text covers that text only. Other agents keep editing the functions
+  around it. A lock on a definition covers the texts inside it, and a lock on a
+  whole file covers everything in it.
+* If another agent holds it, you are put in the queue and told when to look again.
+
+A text holds no definitions, and changing it may not add, remove or move any. The
+update checks this by splitting the file as it would become, and refuses with the
+reason. Three cases come up:
+
+* You wrote a new function into a text. Put it in an `@hs:new` section instead
+  (`hs new <file>`), so it becomes a definition with its own lock, tests and history.
+* You wrote a comment directly above a definition. In most languages that comment
+  belongs to the definition: write it there (`hs edit <name>`), or leave a blank
+  line after it.
+* You wrote after the last line of a class or namespace, in the text that closes
+  it. What follows belongs outside: open the next text in `hs layout`, or
+  `end:<file>`.
+
+Line endings follow the stored file: text you write with other line endings is
+converted. A file that is not text, such as an image or a PDF, is not opened:
+replace it whole with `hs import`.
+
+To give up a copy, delete it. A copy you did not change is closed by the next
+`hs update` and nothing is stored. `hs status` lists what is open, and
+`hs unlock <name>` lets a lock go early, with the name `hs locks` shows.
 
 ### Requirements: what the code is built from
 
@@ -615,8 +667,10 @@ apply the same rules, and the commit pages show when a rule changed.
 | Written by `hs render` (a local build may need it) | yes | yes |
 | Published to git (on push, nightly, `hs publish`) | **no** | yes |
 
-Files are brought in with `hs import <path>` or written by an agent with
-`hs_write_blob`; they are changed under a lock on `file:<path>`. A file that was
+Files are brought in with `hs import <path>`, written with `hs new <file>` and
+`hs edit <file>` (see [Editing what is not a definition](#editing-what-is-not-a-definition)),
+or written by an agent with `hs_write_blob`; they are changed under a lock on
+`file:<path>`. A file that was
 published before its rule existed is removed from the branch by the next publish,
 but git history already pushed still has it: change any secret that got out.
 A working copy's own `.gitignore` plays no part in what is published.

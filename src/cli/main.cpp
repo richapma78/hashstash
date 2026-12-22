@@ -15,6 +15,7 @@
 #include "ops/context.h"
 #include "ops/diff.h"
 #include "ops/edit.h"
+#include "ops/edit_texts.h"
 #include "ops/history.h"
 #include "ops/import_render.h"
 #include "ops/layout.h"
@@ -468,6 +469,7 @@ int cmd_status(Repo& repo, const Args&) {
   auto d = diff_namespaces(s, load_namespace(s, repo.head_ns_hash()), repo.work_ns());
   auto locks = list_locks(repo);
   auto scratch = scratch_files(repo);
+  for (auto& p : open_copies(repo)) scratch.push_back(p);
   std::string verified = verification_status(repo, repo.work_ns_hash());
   // Whose each uncommitted change is: a commit takes only its own agent's.
   std::vector<WorkChange> others;
@@ -624,35 +626,71 @@ json lock_json(const LockInfo& l) {
           {"until", format_time(l.expires)}, {"waiting", l.waiting}};
 }
 
+// hs edit or hs lock found the lock of a text between definitions, or of a
+// whole file, taken (ops/edit_texts.h): the agent joins the queue for it.
+int blocked_copy(Repo& repo, const Args& a, const LockedError& e, const CopyLock& wanted) {
+  LockWait wait = queue_for_lock(repo, wanted.target, wanted.name, e.held);
+  std::string retry = "run hs " + a.pos[0] + " " + wanted.handle + " again";
+  if (g_json) {
+    json j = wait.to_json();
+    j["next"] = wait.instructions(retry);
+    return out_json(j), 5;
+  }
+  std::cout << "Not locked. " << wait.instructions(retry) << "\n";
+  return 5;
+}
+
 int cmd_edit(Repo& repo, const Args& a) {
   need(a, 2, "edit <name>...");
   std::vector<std::string> names(a.pos.begin() + 1, a.pos.end());
   std::vector<fs::path> files;
   std::vector<LockInfo> locks;
+  std::vector<std::string> notes;
   try {
-    files = open_for_edit(repo, names, &locks);
+    files = open_for_edit(repo, names, &locks, &notes);
   } catch (LockedError& e) {
+    for (auto& n : names)
+      if (opens_as_copy(repo, n))
+        if (CopyLock wanted = copy_lock(repo, n); wanted.name == e.name) return blocked_copy(repo, a, e, wanted);
     return blocked_checkout(repo, a, e);
   }
+  auto copies = open_copies(repo);
+  auto is_copy = [&](const fs::path& p) { return std::find(copies.begin(), copies.end(), p) != copies.end(); };
   if (g_json) {
-    json f = json::array(), l = json::array();
+    json f = json::array(), l = json::array(), c = json::array();
     for (auto& p : files) f.push_back(to_generic(p));
+    for (auto& p : files)
+      if (is_copy(p)) c.push_back(to_generic(p));
     for (auto& k : locks) l.push_back(lock_json(k));
-    return out_json({{"scratch", f}, {"locks", l}}), 0;
+    return out_json({{"scratch", f}, {"copies", c}, {"locks", l}, {"notes", notes}}), 0;
   }
-  for (auto& p : files) std::cout << "Opened for editing in " << to_generic(p) << "\n";
+  bool any_copy = false;
+  for (auto& p : files) {
+    any_copy = any_copy || is_copy(p);
+    std::cout << "Opened for editing in " << to_generic(p) << (is_copy(p) ? " (an exact copy: change it in place)" : "")
+              << "\n";
+  }
+  for (auto& n : notes) std::cout << n << "\n";
   long long left = 0;
   for (auto& k : locks) left = left ? std::min(left, lock_seconds_left(k)) : lock_seconds_left(k);
   std::cout << "Locked for " << left << " seconds: make your edits and run hs update within that time. The time "
             << "is fixed (nothing renews it). Each section is stored only under the lock it was opened with (its key "
             << "is in the section header); once that lock has run out, hs edit again takes a new one.\n";
+  if (any_copy)
+    std::cout << "A copy is stored under the lock it was opened with too, and only if the stored text is still the "
+              << "one it was copied from. It holds a text between definitions or a whole file: it may not add, "
+              << "remove or move definitions.\n";
   return 0;
 }
 
 int cmd_new(Repo& repo, const Args& a) {
   need(a, 2, "new <file>[:<Class>] [--after name]");
   fs::path p = open_new(repo, a.pos[1], a.get("--after"));
-  std::cout << "Write the new code under the @hs:new line in " << to_generic(p) << ", then: hs update\n";
+  auto copies = open_copies(repo);
+  if (std::find(copies.begin(), copies.end(), p) != copies.end())
+    std::cout << "Write the new file's text in " << to_generic(p) << ", then: hs update\n";
+  else
+    std::cout << "Write the new code under the @hs:new line in " << to_generic(p) << ", then: hs update\n";
   return 0;
 }
 
@@ -663,6 +701,7 @@ int cmd_update(Repo& repo, const Args& a) {
     for (auto& r : results)
       arr.push_back({{"section", r.header}, {"ok", r.outcome.ok}, {"error", r.outcome.error},
                      {"stored", r.outcome.changed}, {"removed", r.outcome.removed},
+                     {"stored_text", r.outcome.texts}, {"note", r.outcome.note},
                      {"warnings", warnings_json(r.outcome.size_warnings, r.outcome.test_warnings)}});
     return out_json(arr), 0;
   }
@@ -676,9 +715,11 @@ int cmd_update(Repo& repo, const Args& a) {
     }
     for (auto& q : r.outcome.changed) std::cout << "stored  " << q << "\n";
     for (auto& q : r.outcome.removed) std::cout << "removed " << q << "\n";
+    for (auto& q : r.outcome.texts) std::cout << "stored  " << q << "\n";
+    if (!r.outcome.note.empty()) std::cout << r.outcome.note << "\n";
     print_warnings(r.outcome.size_warnings, r.outcome.test_warnings);
   }
-  if (failed) std::cout << failed << " section(s) left in the scratch file; fix them and run hs update again.\n";
+  if (failed) std::cout << failed << " section(s) or copies were not stored and are left as you wrote them; fix them and run hs update again.\n";
   return failed ? 1 : 0;
 }
 
@@ -1027,6 +1068,28 @@ int cmd_lock(Repo& repo, const Args& a, bool lock) {
       std::cout << "Locked " << target << " for " << j["expires_in_seconds"] << " seconds (until "
                 << j["until"].get<std::string>() << "). Key: " << j["key"].get<std::string>() << "\n"
                 << layout_text({{"file", file}, {"rows", j["layout"]}});
+      continue;
+    }
+    if (names_copy_lock(repo, a.pos[i])) {
+      // A text between definitions, or a file that is not split (ops/edit_texts.h).
+      CopyLock c = copy_lock(repo, a.pos[i]);
+      if (!lock) {
+        bool ok = release_lock(repo, c.target, a.has("--force"));
+        std::cout << (ok ? "Unlocked " : "Was not locked: ") << c.name << "\n";
+        continue;
+      }
+      LockInfo l;
+      try {
+        l = acquire_lock(repo, c.target, c.name);
+      } catch (LockedError& e) {
+        return blocked_copy(repo, a, e, c);
+      }
+      taken.push_back(lock_json(l));
+      terms = lock_terms(repo, l);
+      if (!g_json)
+        std::cout << "Locked " << c.name << " for " << lock_seconds_left(l) << " seconds (until "
+                  << format_time(l.expires) << "). Key: " << lock_key(l) << "\n"
+                  << "hs edit " << c.handle << " opens it for editing under this lock.\n";
       continue;
     }
     IndexRow r = resolve_name(repo, a.pos[i]);

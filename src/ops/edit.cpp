@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "ops/build.h"
+#include "ops/edit_texts.h"
 #include "ops/import_render.h"
 #include "ops/index.h"
 #include "ops/locks.h"
@@ -382,11 +383,6 @@ EditOutcome add_def(Repo& repo, Namespace& ns_io, const std::string& file,
           s, lang, trail.parts, cq.comps, cq.comps.size(), 0, Container{"file", ""},
           [&](std::vector<Part>& parts, const Container& c) {
             bool in_class = c.kind == "class";
-            Built b = build_text(s, lang, clean, c.indent, eol, in_class, true);
-            if (b.defs.empty()) throw std::runtime_error("no definition found in the new code");
-            std::string err;
-            if (!max_lines_ok(s, repo, b.defs, err)) throw std::runtime_error(err);
-            new_defs = b.defs;
             // Insert after the named member, else after the last definition.
             int at = -1;
             if (!after.empty()) {
@@ -399,6 +395,14 @@ EditOutcome add_def(Repo& repo, Namespace& ns_io, const std::string& file,
                   break;
                 }
             }
+            // Indented like the definition it follows: the members of one container are not always
+            // indented alike, and the first of them is not the one the new code stands next to.
+            std::string indent = at < 0 ? c.indent : leading_ws(render_def(s, parts[at].hash));
+            Built b = build_text(s, lang, clean, indent, eol, in_class, true);
+            if (b.defs.empty()) throw std::runtime_error("no definition found in the new code");
+            std::string err;
+            if (!max_lines_ok(s, repo, b.defs, err)) throw std::runtime_error(err);
+            new_defs = b.defs;
             std::string sep = from_lf(c.kind == "file" ? "\n\n" : "\n", eol);
             std::vector<Part> ins;
             if (at < 0) {  // no definitions yet: append at the end
@@ -491,6 +495,7 @@ void commit_edits(Repo& repo, const Namespace& ns, std::vector<EditOutcome*> out
     if (!o->ok) continue;
     for (auto& q : o->changed) summary += (summary.empty() ? "" : "; ") + std::string("stored ") + q;
     for (auto& q : o->removed) summary += (summary.empty() ? "" : "; ") + std::string("removed ") + q;
+    for (auto& q : o->texts) summary += (summary.empty() ? "" : "; ") + std::string("stored ") + q;
   }
   if (summary.size() > 500) summary = summary.substr(0, 497) + "...";
   // Saved as its difference from the state the edit started on: the rows of
@@ -574,12 +579,29 @@ static void refresh_section_key(Repo& repo, const Language& lang, const std::str
   if (changed) write_file(p, out);
 }
 
-std::vector<fs::path> open_for_edit(Repo& repo, const std::vector<std::string>& names, std::vector<LockInfo>* locks) {
+std::vector<fs::path> open_for_edit(Repo& repo, const std::vector<std::string>& names, std::vector<LockInfo>* locks,
+                                    std::vector<std::string>* notes) {
   std::set<fs::path> files;
   Store& s = repo.store();
   for (auto& n : names) {
+    if (opens_as_copy(repo, n)) {  // a text between definitions, or a file that is not split
+      LockInfo held;
+      std::string note;
+      files.insert(open_copy(repo, n, &held, &note));
+      if (locks) locks->push_back(held);
+      if (notes && !note.empty()) notes->push_back(note);
+      continue;
+    }
+    if (std::string file = trim(n); repo.work_ns().files.count(file))
+      throw std::runtime_error(file + " is split into definitions, and hs edit opens it by its parts: a definition "
+                               "by its name (hs search, hs layout " + file + "), a text between definitions by "
+                               "text:<id> (hs layout " + file + " lists them), the text at its top or end by top:" +
+                               file + " or end:" + file + ".");
     IndexRow r = resolve_name(repo, n);
-    if (r.kind == "module") throw std::runtime_error("can't edit module code yet: " + r.qname);
+    if (r.kind == "module")
+      throw std::runtime_error(r.qname + " is module code: it is the text between the file's definitions. Open "
+                               "that text: hs layout <file> lists the texts with their ids, hs edit text:<id> "
+                               "opens one (top:<file> and end:<file> the first and last).");
     LockInfo held = acquire_lock(repo, r.lineage, r.qname);
     if (locks) locks->push_back(held);
     const Language* lang = language_by_name(r.lang);
@@ -597,16 +619,24 @@ std::vector<fs::path> open_for_edit(Repo& repo, const std::vector<std::string>& 
 fs::path open_new(Repo& repo, const std::string& where, const std::string& after) {
   std::string file = where.substr(0, where.find(':'));
   const Language* lang = language_for_path(file);
-  if (!lang) throw std::runtime_error("no language adapter for " + file);
+  if (!lang) {  // not code: the new file is written whole, in a copy
+    if (where.find(':') != std::string::npos || !after.empty())
+      throw std::runtime_error(file + " is not code: it has no definitions to add one in or after (hs new " + file + ")");
+    return open_new_file(repo, file);
+  }
   std::string header = lang->comment_prefix() + " @hs:new " + where + (after.empty() ? "" : " after=" + after);
   append_section(repo, *lang, header, "");
   return scratch_for(repo, *lang);
 }
 
 std::vector<ScratchResult> apply_scratch(Repo& repo, const std::string& reason) {
-  std::vector<ScratchResult> results;
   Namespace ns = repo.work_ns();
+  // The open copies first: where a text stands is read from the stored rows,
+  // before the sections change the files they are in.
+  std::vector<std::string> closed;
+  std::vector<ScratchResult> results = apply_copies(repo, ns, reason, &closed);
   bool any_ok = false;
+  for (auto& r : results) any_ok = any_ok || (r.outcome.ok && !r.outcome.texts.empty());
   std::vector<std::pair<fs::path, std::string>> rewrites;
 
   for (auto& path : scratch_files(repo)) {
@@ -689,6 +719,7 @@ std::vector<ScratchResult> apply_scratch(Repo& repo, const std::string& reason) 
     if (text.empty()) fs::remove(p);
     else write_file(p, text);
   }
+  close_copies(repo, closed);
   return results;
 }
 
